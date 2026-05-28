@@ -1,0 +1,541 @@
+# regime-trader
+
+**HMM Volatility-Regime Algorithmic Trading System**
+
+---
+
+## Philosophy
+
+Most retail algorithmic trading systems try to predict price direction.
+This system does not.
+
+**regime-trader** is built on a single empirical observation: the market
+alternates between distinct *volatility environments*, and the correct
+portfolio response depends on which environment you are in — not on which
+way prices will move next.
+
+A Hidden Markov Model (HMM) detects these environments from a rolling
+window of 10 technical features (returns, realised volatility, volume,
+momentum, mean-reversion). It classifies each bar as belonging to a
+LOW, MID, or HIGH volatility regime. Strategy rules then translate that
+classification into portfolio allocation and leverage:
+
+- **LOW volatility** — calm markets trend upward ~70 % of the time.
+  Be fully invested at 95 % equity with 1.25× leverage.
+- **MID volatility** — stay invested if the trend is intact (price >
+  EMA50), reduce to 60 % when it breaks. No leverage.
+- **HIGH volatility** — V-shaped recoveries wipe out short gains instantly.
+  Stay LONG at 60 % allocation. Never short. No leverage.
+
+The HMM is *not* a crystal ball. It will be 2-3 bars late detecting a
+regime change, and it will occasionally flicker between states. The
+stability filter, flicker detection, and circuit breakers are designed
+to handle these imperfections gracefully without catastrophic losses.
+
+**ALWAYS LONG, NEVER SHORT.** Shorting destroys compounded returns because
+the market has long-term upward drift. The correct response to high
+volatility is *reducing allocation*, not reversing direction.
+
+---
+
+## Architecture
+
+```
+OHLCV bars (Alpaca REST / WebSocket)
+         │
+         ▼
+  FeatureEngineer          14 features: log_ret_1/5/20, realized_vol_20,
+  data/feature_engineering.py   vol_ratio, vol_norm, adx_14, rsi_14_zscore,
+         │                  dist_sma200, roc_10/20, atr_norm_14, sma50_slope
+         │                  All features are CAUSAL — no future data used.
+         ▼
+    HMMEngine              Forward algorithm (NOT Viterbi).
+    core/hmm_engine.py     P(state_t | obs_{0:t}) — strictly causal.
+         │                 BIC model selection (n=3..7 states).
+         │                 Stability filter: 3-bar confirmation.
+         │                 Flicker detection: count in 20-bar window.
+         ▼
+  VolRegime: LOW | MID | HIGH
+         │
+         ▼
+  StrategyOrchestrator     Maps regime_id → LowVolBull / MidVolCautious /
+  core/regime_strategies.py   HighVolDefensive based on volatility RANK
+         │                 (independent of return-based label).
+         │                 Uncertainty mode: halves size when flickering
+         │                 or posterior probability < min_confidence (0.55).
+         ▼
+  SignalGenerator          Portfolio-level: REBALANCE | HOLD | REDUCE | HALT.
+  core/signal_generator.py 200-bar trend filter (always LONG default).
+         │
+         ▼
+  RiskManager              10-step validation pipeline:
+  core/risk_manager.py     1. Lock file / HALT_ALL
+                           2. Circuit breaker level
+                           3. Daily trade limit
+                           4. Stop-loss present
+                           5. Position sizing (1% risk rule)
+                           6. Gap-risk overnight cap
+                           7. Leverage rules (7 in priority order)
+                           8. Portfolio exposure limits
+                           9. Correlation check (0.85 / 0.70 thresholds)
+                          10. Order validation (buying power, spread, dedup)
+         │
+         ▼
+  OrderExecutor            LIMIT ±0.1% from mid, 30-s cancel timer.
+  broker/order_executor.py Bracket orders (OTO / BRACKET).
+         │                 Stop tightening only (never widens).
+         │                 UUID trade_id links signal → fill.
+         ▼
+  PositionTracker          Live position state, regime tracking, fill events.
+  broker/position_tracker.py Syncs with Alpaca REST on startup and on fills.
+         │
+         ▼
+  Dashboard + Alerts       Rich 6-panel terminal dashboard (5-s refresh).
+  monitoring/              SMTP email + Slack/Discord webhook.
+                           Rate-limited: 1 alert per event type per 15 min.
+```
+
+### File map
+
+```
+regime-trader/
+├── config/
+│   ├── settings.yaml          — all tunable parameters
+│   └── credentials.yaml.example
+├── core/
+│   ├── hmm_engine.py          — HMM fit, forward algorithm, stability filter
+│   ├── regime_strategies.py   — LowVol / MidVol / HighVol strategies
+│   ├── risk_manager.py        — CircuitBreaker, RiskManager, PortfolioState
+│   └── signal_generator.py    — portfolio-level signal pipeline
+├── broker/
+│   ├── alpaca_client.py       — Alpaca REST + WebSocket client
+│   ├── order_executor.py      — order lifecycle management
+│   └── position_tracker.py   — live position state
+├── data/
+│   ├── feature_engineering.py — 14 causal features, z-score normalisation
+│   └── market_data.py         — bar fetch, stream, cache, gap detection
+├── monitoring/
+│   ├── logger.py              — 4 rotating JSON log files
+│   ├── dashboard.py           — Rich terminal dashboard
+│   └── alerts.py              — multi-channel alert dispatcher
+├── backtest/
+│   ├── backtester.py          — walk-forward engine, fill simulation
+│   ├── performance.py         — Sharpe, Sortino, Calmar, regime breakdown
+│   └── stress_test.py         — crash injection, MC simulation (100 runs)
+├── tests/
+│   ├── test_hmm.py            — HMM engine (38 tests)
+│   ├── test_look_ahead.py     — MANDATORY look-ahead bias (18 tests)
+│   ├── test_strategies.py     — strategy layer (88 tests)
+│   ├── test_risk.py           — risk manager (86 tests)
+│   └── test_orders.py         — order executor + position tracker (29 tests)
+└── main.py                    — CLI entry point
+```
+
+---
+
+## Quick Start
+
+### 1. Clone and create virtual environment
+
+```bash
+git clone <repo-url>
+cd regime-trader
+python -m venv .venv
+
+# macOS / Linux
+source .venv/bin/activate
+
+# Windows (PowerShell)
+.venv\Scripts\Activate.ps1
+```
+
+### 2. Install dependencies
+
+```bash
+pip install -r requirements.txt
+```
+
+### 3. Set Alpaca credentials
+
+Create a `.env` file in the project root:
+
+```bash
+cp .env.example .env
+```
+
+Edit `.env`:
+
+```
+APCA_API_KEY_ID=your_paper_api_key
+APCA_API_SECRET_KEY=your_paper_api_secret
+```
+
+> **Never commit `.env` to version control.**
+> Paper trading is the default. Live trading requires an explicit
+> confirmation string at startup.
+
+### 4. Configure optional alerts
+
+```bash
+cp config/credentials.yaml.example config/credentials.yaml
+```
+
+Edit `config/credentials.yaml` to add SMTP and/or webhook credentials
+for email/Slack alerts. Leave blank to disable.
+
+### 5. Review settings
+
+Open [`config/settings.yaml`](config/settings.yaml) and adjust the
+symbol universe, HMM parameters, risk limits, and backtest settings.
+
+### 6. Run the mandatory look-ahead test first
+
+```bash
+python -m pytest tests/test_look_ahead.py -v
+```
+
+**All tests in this file must pass before you trust any backtest result.**
+A failure here means a feature or the HMM forward pass is using future data.
+
+---
+
+## CLI Reference
+
+```
+python main.py [OPTIONS]
+```
+
+| Option | Description |
+|---|---|
+| *(no options)* | Live paper trading (default) |
+| `--mode live` | Live trading — requires `paper_trading: false` + confirmation |
+| `--mode backtest` | Walk-forward backtest |
+| `--mode stress` | Stress test (crash injection + Monte Carlo) |
+| `--dry-run` | Start live loop but never submit orders; logs signals only |
+| `--train-only` | Fit HMM and exit; saves model to `config/` |
+| `--dashboard` | Show terminal dashboard (polls `state_snapshot.json`) |
+| `--start DATE` | Backtest start date (YYYY-MM-DD) |
+| `--end DATE` | Backtest end date (YYYY-MM-DD) |
+| `--symbols S [S …]` | Override symbol universe |
+| `--compare` | Run buy-and-hold and 60/40 benchmarks alongside backtest |
+| `--stress-test` | Append Monte Carlo crash injection to backtest output |
+| `--export PATH` | Write backtest results to CSV/JSON at PATH |
+
+### Examples
+
+```bash
+# Paper trading (default mode)
+python main.py
+
+# Dry run — logs signals, submits no orders
+python main.py --dry-run
+
+# Walk-forward backtest, SPY + QQQ, 2018-2024
+python main.py --mode backtest --symbols SPY QQQ --start 2018-01-01 --end 2024-01-01 --compare
+
+# Stress test with 100 MC simulations
+python main.py --mode stress --start 2018-01-01 --end 2024-01-01
+
+# Train HMM and exit (saves model)
+python main.py --train-only
+
+# Dashboard from another terminal while bot is running
+python main.py --dashboard
+```
+
+---
+
+## Configuration Guide
+
+All parameters live in [`config/settings.yaml`](config/settings.yaml).
+
+### `broker`
+
+```yaml
+broker:
+  symbols:          [SPY, QQQ, AAPL, MSFT, AMZN]
+  timeframe:        1Day          # bar resolution
+  paper_trading:    true          # ALWAYS true unless you know the risks
+  live_confirmation: "YES I UNDERSTAND THE RISKS"
+```
+
+### `hmm`
+
+```yaml
+hmm:
+  n_candidates:     [3, 4, 5]     # state counts to try (BIC selects best)
+  n_init:           5             # random restarts per candidate
+  covariance_type:  full          # full | diag | spherical | tied
+  min_train_bars:   504           # ~2 years of daily bars
+  stability_bars:   3             # consecutive bars before regime confirmed
+  flicker_window:   20            # look-back window for flicker count
+  flicker_threshold: 4            # flicker count that triggers uncertainty mode
+  min_confidence:   0.55          # posterior below this → uncertainty mode
+```
+
+### `strategy`
+
+```yaml
+strategy:
+  low_vol_leverage:       1.25
+  rebalance_threshold:    0.10    # 10 % deviation before rebalancing
+  uncertainty_size_mult:  0.50    # halve size when uncertain
+  min_confidence:         0.55
+```
+
+### `risk`
+
+```yaml
+risk:
+  max_risk_per_trade:   0.01   # 1 % equity per trade
+  max_exposure:         0.80   # 80 % gross long exposure
+  max_leverage:         1.25
+  max_single_position:  0.15   # 15 % per symbol
+  max_concurrent:       5      # simultaneous open positions
+  max_daily_trades:     20
+  daily_dd_reduce:      0.02   # -2 % → 50 % size reduction
+  daily_dd_halt:        0.03   # -3 % → trading halt
+  weekly_dd_reduce:     0.05
+  weekly_dd_halt:       0.07
+  max_dd_from_peak:     0.10   # -10 % from peak → HALT_ALL
+```
+
+### `backtest`
+
+```yaml
+backtest:
+  initial_capital:  100000
+  slippage_pct:     0.0005     # 5 bps per side
+  train_window:     504        # bars of in-sample HMM training
+  test_window:      126        # bars of out-of-sample evaluation
+  step_size:        63         # fold step (quarterly)
+  risk_free_rate:   0.045      # for Sharpe ratio
+  fill_delay_bars:  1          # simulated execution delay
+```
+
+---
+
+## Testing
+
+Run the full test suite:
+
+```bash
+python -m pytest tests/ -v
+```
+
+Run only mandatory look-ahead tests:
+
+```bash
+python -m pytest tests/test_look_ahead.py -v
+```
+
+Run paper-trading integration tests (requires live paper credentials):
+
+```bash
+export APCA_API_KEY_ID=...
+export APCA_API_SECRET_KEY=...
+export RUN_PAPER_TRADING_TESTS=1
+python -m pytest tests/test_orders.py::TestPaperTrading -v
+```
+
+### Test counts (expected)
+
+| File | Tests | Coverage |
+|---|---|---|
+| `test_hmm.py` | 44 | HMM engine, BIC, forward algorithm, stability |
+| `test_look_ahead.py` | 18 | Feature causality, forward vs Viterbi, determinism |
+| `test_strategies.py` | 88 | All strategy classes, orchestrator, uncertainty mode |
+| `test_risk.py` | 86 | Circuit breaker, position sizing, correlation, orders |
+| `test_orders.py` | 29 + 6 skipped | Order executor, position tracker, paper trading |
+| **Total** | **265 + 6 skipped** | |
+
+---
+
+## End-to-End Integration Test
+
+After `python -m pytest tests/` passes, verify the full pipeline manually:
+
+```bash
+# 1. Dry run: starts the live loop but never submits orders
+python main.py --dry-run
+```
+
+Expected output:
+- `HMM fitted` log line within ~30 s
+- `Regime: LOW | MID | HIGH` logged per bar
+- `Signal generated` logged per bar
+- `[DRY RUN] Signal approved — no order submitted` logged
+- Dashboard panels all show data (no "N/A")
+- No `ERROR` or `CRITICAL` log lines
+
+```bash
+# 2. Recovery test: kill the process and restart
+# Start the bot, then press Ctrl+C after ~2 minutes
+python main.py --dry-run
+# ^C
+
+# Verify state_snapshot.json was written
+cat state_snapshot.json
+
+# Restart — it should reload the snapshot and resume
+python main.py --dry-run
+```
+
+Expected output on restart:
+- `Loaded state snapshot from state_snapshot.json` log line
+- Regime state and position values restored
+
+---
+
+## Pre-flight Checklist
+
+**Do NOT proceed to live trading until every checkbox is ticked.**
+
+```
+[ ] 1. All 259 unit tests pass: python -m pytest tests/ -q
+
+[ ] 2. Mandatory look-ahead tests pass:
+       python -m pytest tests/test_look_ahead.py -v
+       All 18 tests PASSED.
+
+[ ] 3. Paper-trading integration tests pass:
+       export RUN_PAPER_TRADING_TESTS=1
+       python -m pytest tests/test_orders.py::TestPaperTrading -v
+       All 6 tests PASSED.
+
+[ ] 4. Dry-run completes at least 30 bars without errors:
+       python main.py --dry-run
+       Review logs/ — no ERROR or CRITICAL lines.
+
+[ ] 5. Walk-forward backtest reviewed:
+       python main.py --mode backtest --start 2018-01-01 --end 2024-01-01 --compare
+       Out-of-sample Sharpe > 0.5. Max drawdown < 20 %.
+
+[ ] 6. Stress test completed:
+       python main.py --mode stress --start 2018-01-01 --end 2024-01-01
+       System survives all 100 MC crash scenarios (no infinite loss).
+
+[ ] 7. Recovery test passed (kill + restart + state restored).
+       state_snapshot.json present and valid JSON after Ctrl+C.
+
+[ ] 8. `.env` contains paper API credentials:
+       APCA_API_KEY_ID and APCA_API_SECRET_KEY set.
+       paper_trading: true in config/settings.yaml.
+
+[ ] 9. `.env` and `config/credentials.yaml` are in `.gitignore`:
+       grep -r "APCA_API_KEY_ID" .git/    # must return nothing
+
+[ ] 10. Circuit-breaker test: confirm lock file behaviour:
+        python -c "
+        from core.risk_manager import CircuitBreaker
+        import pathlib, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            import core.risk_manager as m
+            m._HALT_LOCK_FILE = pathlib.Path(d) / 'trading_halted.lock'
+            cb = CircuitBreaker({'max_dd_from_peak': 0.10, ...})
+        "
+        (Passes if no exception raised.)
+
+[ ] 11. Alert channels tested (if configured):
+        python -c "
+        from monitoring.alerts import AlertDispatcher
+        d = AlertDispatcher(config={})
+        d.trigger_hmm_retrained(n_states=3, log_likelihood=-1500, duration_secs=12.5)
+        "
+        Console alert appears. Email/webhook delivered if configured.
+
+[ ] 12. Symbol universe confirmed tradeable in Alpaca paper account.
+        python -c "
+        import os; from broker.alpaca_client import build_client_from_settings
+        c = build_client_from_settings({'broker': {'paper_trading': True, ...}})
+        print(c.get_snapshot('SPY'))
+        "
+
+[ ] 13. Final review of config/settings.yaml:
+        - paper_trading: true
+        - max_dd_from_peak: 0.10 (hard limit)
+        - max_risk_per_trade: 0.01 (1 % rule)
+        - All dollar figures appropriate for account size
+```
+
+---
+
+## FAQ
+
+**Q: Why use the forward algorithm instead of Viterbi?**
+
+Viterbi is a global sequence decoder — it processes the entire observation
+sequence and uses future data to revise past state estimates. In backtesting
+or live trading this introduces look-ahead bias: your HMM would have known
+the future. The forward algorithm computes P(state_t | obs_{0:t}) using
+*only* data up to bar t. The `tests/test_look_ahead.py::test_no_look_ahead_bias`
+test proves this property holds.
+
+**Q: The HMM assigned BEAR when the market was rising. Is it broken?**
+
+Regime labels (BEAR, BULL, etc.) are sorted by mean return of the HMM
+emission distribution — not by what the market does tomorrow. The strategy
+layer ignores the label entirely and uses only the *volatility rank*
+(LOW/MID/HIGH). A "BEAR" regime with low volatility still triggers
+LowVolBullStrategy (full allocation, 1.25× leverage).
+
+**Q: Why does the system stay long in a crash?**
+
+V-shaped recoveries in volatility regimes happen fast. The system reduces
+allocation to 60 % in HIGH volatility, which limits drawdown, but maintains
+a long position to capture the recovery. Historically, going to cash after
+a crash materially underperforms staying 60 % invested.
+
+**Q: How long does HMM training take?**
+
+On 2 years of daily bars (~504 rows) for 3-state candidates with 5
+random restarts: approximately 15-45 seconds depending on hardware. Weekly
+retraining runs in a daemon thread and doesn't block the main trading loop.
+
+**Q: How do I add a new symbol?**
+
+Edit `config/settings.yaml`:
+```yaml
+broker:
+  symbols: [SPY, QQQ, AAPL, MSFT, AMZN, GOOG]  # add here
+```
+The HMM is trained jointly on all symbols. Adding many symbols increases
+training time roughly linearly but improves regime robustness through
+cross-sectional information.
+
+**Q: What happens if the API connection drops?**
+
+The `AlpacaClient` has exponential-backoff retry (3 attempts, 1/2/4 s
+delays). If the connection cannot be restored, `AlertDispatcher` triggers
+a `DATA_FEED_DOWN` alert (email + webhook if configured). The live loop
+pauses bar processing but does not close positions — they are protected by
+existing stop-loss orders already submitted to Alpaca.
+
+---
+
+## Disclaimer
+
+> **This software is provided for educational and research purposes only.**
+>
+> Algorithmic trading involves substantial risk of loss. Past performance
+> of a backtested strategy is not indicative of future results. Backtests
+> are inherently optimistic due to survivorship bias, execution assumptions,
+> and regime stationarity.
+>
+> The authors make no representation that any strategy will achieve
+> profits or avoid losses. You should not risk capital you cannot afford
+> to lose.
+>
+> Before running this system with real money:
+> - Consult a qualified financial advisor.
+> - Understand every line of code that will execute.
+> - Start with the minimum position size your broker allows.
+> - Monitor the system continuously during initial deployment.
+>
+> The `paper_trading: true` default exists for a reason. Respect it.
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE) for details.

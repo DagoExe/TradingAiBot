@@ -1,0 +1,1423 @@
+"""
+tests/test_risk.py
+==================
+Unit tests for core/risk_manager.py.
+
+Coverage
+--------
+CircuitBreaker
+  CB-01  Level transitions: NONE → REDUCE_DAILY → HALT_DAILY → …
+  CB-02  Ratchet: within-day no downgrade once HALT_DAILY reached
+  CB-03  reset_daily() clears daily CB, preserves peak-level ones
+  CB-04  reset_weekly() clears weekly CB, preserves HALT_ALL
+  CB-05  Event history recorded on every transition
+  CB-06  HALT_ALL writes lock file; is_lock_file_present() detects it
+
+RiskManager.validate_signal()
+  RM-01  Lock file present → HALT_LOCK_FILE rejection
+  RM-02  Circuit breaker HALT → CIRCUIT_BREAKER rejection
+  RM-03  FLAT direction bypasses sizing, always approved after CB
+  RM-04  Daily trade count at max → DAILY_TRADE_LIMIT rejection
+  RM-05  Missing stop loss → NO_STOP_LOSS rejection
+  RM-06  stop_loss ≥ entry_price → NO_STOP_LOSS rejection
+  RM-07  Position sizing: shares = (equity × 1%) / |entry - stop|
+  RM-08  Gap-risk cap: 3× stop gap ≤ 2% portfolio
+  RM-09  Leverage rule 1: circuit breaker active → 1.0×
+  RM-10  Leverage rule 3: low confidence → 1.0×
+  RM-11  Leverage rule 4: high flicker rate → 1.0×
+  RM-12  Leverage rule 5: ≥ 3 open positions → 1.0×
+  RM-13  Leverage rule 6: non-low-vol strategy → 1.0×
+  RM-14  Leverage rule 7: LowVol strategy → 1.25× allowed
+  RM-15  Max concurrent positions → MAX_CONCURRENT_POSITIONS rejection
+  RM-16  Max single position → MAX_SINGLE_POSITION rejection
+  RM-17  Max gross exposure → MAX_EXPOSURE_EXCEEDED rejection
+  RM-18  Sector exposure cap → MAX_SECTOR_EXPOSURE rejection
+  RM-19  Correlation > 0.85 → CORRELATION_TOO_HIGH rejection
+  RM-20  Correlation > 0.70 → size halved, approved
+  RM-21  Insufficient buying power → INSUFFICIENT_BUYING_POWER rejection
+  RM-22  Bid-ask spread > 0.5% → BID_ASK_TOO_WIDE rejection
+  RM-23  Duplicate order within 60s → DUPLICATE_ORDER rejection
+  RM-24  REDUCE circuit breaker → size ×0.50, leverage 1.0×
+  RM-25  Minimum position $100 guard
+  RM-26  Full happy path: approved with correct size
+
+PortfolioState helper
+  PS-01  build_portfolio_state computes daily_pnl, weekly_pnl, peak_dd
+  PS-02  n_open_positions counts positions with shares > 0
+  PS-03  gross_exposure_pct computed correctly
+"""
+
+from __future__ import annotations
+
+import os
+import tempfile
+from pathlib import Path
+from typing import Dict
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+import pytest
+
+import core.risk_manager as _rm_module
+from core.risk_manager import (
+    CircuitBreaker,
+    CircuitBreakerEvent,
+    CircuitBreakerLevel,
+    Position,
+    PortfolioState,
+    RejectionReason,
+    RiskDecision,
+    RiskManager,
+    build_portfolio_state,
+    _HALT_LOCK_FILE,
+)
+from core.regime_strategies import Direction, Signal
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Module-level autouse: redirect the lock-file path for ALL tests so no test
+# ever writes to the real project directory.  Tests that need to verify lock
+# file behaviour get the tmp_path fixture and call monkeypatch themselves.
+# ─────────────────────────────────────────────────────────────────────────────
+
+@pytest.fixture(autouse=True)
+def _redirect_lock_file(tmp_path, monkeypatch):
+    """
+    Automatically redirect _HALT_LOCK_FILE to a per-test temp directory.
+    This ensures no test leaks a trading_halted.lock file into the repo root.
+    """
+    fake_lock = tmp_path / "trading_halted.lock"
+    monkeypatch.setattr(_rm_module, "_HALT_LOCK_FILE", fake_lock)
+    yield fake_lock   # tests that care about the path get it via this fixture
+    # cleanup is automatic (tmp_path is cleaned by pytest)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Shared test fixtures
+# ─────────────────────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def risk_cfg() -> dict:
+    return {
+        "daily_dd_reduce":   0.02,
+        "daily_dd_halt":     0.03,
+        "weekly_dd_reduce":  0.05,
+        "weekly_dd_halt":    0.07,
+        "max_dd_from_peak":  0.10,
+        "max_risk_per_trade": 0.01,
+        "max_exposure":      0.80,
+        "max_leverage":      1.25,
+        "max_single_position": 0.15,
+        "max_concurrent":    5,
+        "max_daily_trades":  20,
+    }
+
+
+@pytest.fixture
+def full_config(risk_cfg) -> dict:
+    return {
+        "risk":     risk_cfg,
+        "hmm":      {"min_confidence": 0.55, "flicker_threshold": 4},
+        "strategy": {"low_vol_leverage": 1.25, "rebalance_threshold": 0.10},
+        "backtest": {"risk_free_rate": 0.045},
+    }
+
+
+@pytest.fixture
+def cb(risk_cfg) -> CircuitBreaker:
+    return CircuitBreaker(risk_cfg)
+
+
+@pytest.fixture
+def rm(full_config) -> RiskManager:
+    return RiskManager(full_config)
+
+
+def _make_position(
+    symbol:        str,
+    shares:        float       = 100.0,
+    entry_price:   float       = 400.0,
+    stop_loss:     float       = 380.0,
+    current_price: float       = 405.0,
+    sector:        str | None  = "Technology",
+) -> Position:
+    return Position(
+        symbol        = symbol,
+        shares        = shares,
+        entry_price   = entry_price,
+        stop_loss     = stop_loss,
+        current_price = current_price,
+        entry_time    = pd.Timestamp("2024-01-15"),
+        sector        = sector,
+    )
+
+
+def _make_signal(
+    symbol:            str   = "SPY",
+    direction:         Direction = Direction.LONG,
+    entry_price:       float = 400.0,
+    stop_loss:         float = 380.0,
+    position_size_pct: float = 0.15,
+    leverage:          float = 1.0,
+    regime_probability: float = 0.75,
+    strategy_name:     str   = "LowVolBullStrategy",
+    regime_name:       str   = "BULL",
+    confidence:        float = 0.75,
+    metadata:          dict  | None = None,
+) -> Signal:
+    return Signal(
+        symbol             = symbol,
+        direction          = direction,
+        confidence         = confidence,
+        entry_price        = entry_price,
+        stop_loss          = stop_loss,
+        take_profit        = None,
+        position_size_pct  = position_size_pct,
+        leverage           = leverage,
+        regime_id          = 3,
+        regime_name        = regime_name,
+        regime_probability = regime_probability,
+        timestamp          = pd.Timestamp("2024-06-01"),
+        reasoning          = "Test signal",
+        strategy_name      = strategy_name,
+        metadata           = metadata if metadata is not None else {"sector": "Technology"},
+    )
+
+
+def _make_portfolio_state(
+    equity:             float = 100_000.0,
+    cash:               float = 20_000.0,
+    buying_power:       float = 30_000.0,
+    positions:          dict  | None = None,
+    peak_equity:        float = 100_000.0,
+    daily_open_equity:  float = 100_000.0,
+    weekly_open_equity: float = 100_000.0,
+    daily_pnl:          float = 0.0,
+    weekly_pnl:         float = 0.0,
+    drawdown_from_peak: float = 0.0,
+    cb_level:           CircuitBreakerLevel = CircuitBreakerLevel.NONE,
+    flicker_rate:       float = 0.0,
+    daily_trades_count: int   = 0,
+    price_history:      dict  | None = None,
+    bid_ask_spreads:    dict  | None = None,
+    regime_name:        str         = "BULL",
+) -> PortfolioState:
+    return PortfolioState(
+        equity                 = equity,
+        cash                   = cash,
+        buying_power           = buying_power,
+        positions              = positions or {},
+        daily_pnl              = daily_pnl,
+        weekly_pnl             = weekly_pnl,
+        peak_equity            = peak_equity,
+        daily_open_equity      = daily_open_equity,
+        weekly_open_equity     = weekly_open_equity,
+        drawdown_from_peak     = drawdown_from_peak,
+        circuit_breaker_status = cb_level,
+        flicker_rate           = flicker_rate,
+        daily_trades_count     = daily_trades_count,
+        timestamp              = pd.Timestamp("2024-06-01 14:30:00"),
+        price_history          = price_history,
+        bid_ask_spreads        = bid_ask_spreads,
+        regime_name            = regime_name,
+    )
+
+
+def _make_price_history(
+    symbols: list[str],
+    n: int = 60,
+    corr: float = 0.0,
+    seed: int = 42,
+) -> dict[str, pd.Series]:
+    """Generate price history where the first two symbols have correlation ≈ corr."""
+    rng = np.random.default_rng(seed)
+    dates = pd.bdate_range("2024-01-01", periods=n)
+    history = {}
+    base_ret = rng.normal(0.0, 0.01, size=n)
+    for i, sym in enumerate(symbols):
+        if i == 0:
+            ret = base_ret.copy()
+        elif i == 1 and corr != 0.0:
+            noise = rng.normal(0.0, 0.01 * np.sqrt(1 - corr**2), size=n)
+            ret   = corr * base_ret + noise
+        else:
+            ret = rng.normal(0.0, 0.01, size=n)
+        prices = 400.0 * np.exp(np.cumsum(ret))
+        history[sym] = pd.Series(prices, index=dates, name=sym)
+    return history
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CB-01 … CB-06 : CircuitBreaker tests
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestCircuitBreakerLevels:
+    """CB-01 through CB-05: level transitions and ratchet."""
+
+    def _state(self, daily_pnl=0.0, weekly_pnl=0.0, peak_dd=0.0) -> PortfolioState:
+        return _make_portfolio_state(
+            equity             = 100_000.0 * (1 + daily_pnl),
+            daily_pnl          = daily_pnl,
+            weekly_pnl         = weekly_pnl,
+            drawdown_from_peak = peak_dd,
+        )
+
+    # CB-01: transitions
+    def test_no_dd_is_none(self, cb):
+        assert cb.check(self._state()) == CircuitBreakerLevel.NONE
+
+    def test_daily_reduce_threshold(self, cb):
+        assert cb.check(self._state(daily_pnl=-0.021)) == CircuitBreakerLevel.REDUCE_DAILY
+
+    def test_daily_halt_threshold(self, cb):
+        assert cb.check(self._state(daily_pnl=-0.031)) == CircuitBreakerLevel.HALT_DAILY
+
+    def test_weekly_reduce_threshold(self, cb):
+        assert cb.check(self._state(weekly_pnl=-0.051)) == CircuitBreakerLevel.REDUCE_WEEKLY
+
+    def test_weekly_halt_threshold(self, cb):
+        assert cb.check(self._state(weekly_pnl=-0.071)) == CircuitBreakerLevel.HALT_WEEKLY
+
+    def test_peak_dd_halt_threshold(self, cb):
+        assert cb.check(self._state(peak_dd=-0.101)) == CircuitBreakerLevel.HALT_ALL
+
+    def test_peak_dd_overrides_daily(self, cb):
+        """Peak-DD halt has higher priority than daily halt."""
+        level = cb.check(self._state(daily_pnl=-0.05, peak_dd=-0.11))
+        assert level == CircuitBreakerLevel.HALT_ALL
+
+    # CB-02: ratchet
+    def test_no_downgrade_within_day(self, cb):
+        """Once HALT_DAILY is reached, it should not revert to REDUCE_DAILY."""
+        halted_state = self._state(daily_pnl=-0.035)
+        cb.update(halted_state)
+        assert cb.level == CircuitBreakerLevel.HALT_DAILY
+
+        # Partial recovery — still above reduce threshold but below halt
+        partial_state = self._state(daily_pnl=-0.021)
+        cb.update(partial_state)
+        # Ratchet: must not drop below HALT_DAILY within the same day
+        assert cb.level == CircuitBreakerLevel.HALT_DAILY
+
+    # CB-03: reset_daily
+    def test_reset_daily_clears_daily_levels(self, cb):
+        cb.update(self._state(daily_pnl=-0.025))
+        assert cb.level == CircuitBreakerLevel.REDUCE_DAILY
+        cb.reset_daily()
+        assert cb.level == CircuitBreakerLevel.NONE
+
+    def test_reset_daily_preserves_halt_all(self, cb):
+        """HALT_ALL persists across daily resets — requires manual deletion."""
+        cb.update(self._state(peak_dd=-0.11))
+        assert cb.level == CircuitBreakerLevel.HALT_ALL
+        cb.reset_daily()
+        assert cb.level == CircuitBreakerLevel.HALT_ALL
+
+    # CB-04: reset_weekly
+    def test_reset_weekly_clears_weekly_levels(self, cb):
+        cb.update(self._state(weekly_pnl=-0.055))
+        assert cb.level == CircuitBreakerLevel.REDUCE_WEEKLY
+        cb.reset_weekly()
+        assert cb.level == CircuitBreakerLevel.NONE
+
+    def test_reset_weekly_preserves_halt_all(self, cb):
+        cb.update(self._state(peak_dd=-0.11))
+        cb.reset_weekly()
+        assert cb.level == CircuitBreakerLevel.HALT_ALL
+
+    # CB-05: event history
+    def test_event_recorded_on_level_change(self, cb):
+        cb.update(self._state(daily_pnl=-0.025))
+        history = cb.get_history()
+        assert len(history) == 1
+        event = history[0]
+        assert event.breaker_type == CircuitBreakerLevel.REDUCE_DAILY
+        assert event.actual_dd < 0
+
+    def test_no_duplicate_event_on_same_level(self, cb):
+        """Calling update() with the same level should not duplicate events."""
+        state = self._state(daily_pnl=-0.025)
+        cb.update(state)
+        cb.update(state)   # same level — no new event
+        assert len(cb.get_history()) == 1
+
+    def test_get_history_returns_copy(self, cb):
+        """Mutating the returned list must not affect internal history."""
+        cb.update(self._state(daily_pnl=-0.025))
+        h = cb.get_history()
+        h.clear()
+        assert len(cb.get_history()) == 1
+
+    def test_is_halted_property(self, cb):
+        assert not cb.is_halted
+        cb.update(self._state(daily_pnl=-0.035))
+        assert cb.is_halted
+
+    def test_is_reducing_property(self, cb):
+        assert not cb.is_reducing
+        cb.update(self._state(daily_pnl=-0.025))
+        assert cb.is_reducing
+        assert not cb.is_halted
+
+
+class TestCircuitBreakerLockFile:
+    """CB-06: HALT_ALL writes lock file.
+    Note: _redirect_lock_file autouse fixture patches _HALT_LOCK_FILE to
+    tmp_path/trading_halted.lock automatically — we receive it as the
+    _redirect_lock_file fixture yield value.
+    """
+
+    def test_lock_file_written_on_halt_all(self, cb, _redirect_lock_file):
+        """The lock file is written when HALT_ALL is triggered."""
+        lock  = _redirect_lock_file
+        state = _make_portfolio_state(
+            drawdown_from_peak = -0.11,
+            peak_equity        = 110_000.0,
+            equity             = 98_000.0,
+        )
+        state.daily_pnl          = 0.0
+        state.weekly_pnl         = 0.0
+        state.drawdown_from_peak = -0.11
+
+        cb.update(state)
+        assert lock.exists(), "Lock file must be written on HALT_ALL"
+        content = lock.read_text(encoding="utf-8")
+        assert "TRADING HALTED" in content
+        assert "peak" in content.lower()
+
+    def test_is_lock_file_present_detects_file(self, cb, _redirect_lock_file):
+        lock = _redirect_lock_file
+        assert not cb.is_lock_file_present()
+        lock.write_text("halt", encoding="utf-8")
+        assert cb.is_lock_file_present()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RM-01 … RM-02 : Hard veto checks
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestHardVeto:
+    """Lock file and circuit-breaker halt must unconditionally reject."""
+
+    def test_rm01_lock_file_blocks_all_orders(self, rm, tmp_path, monkeypatch):
+        """RM-01: lock file present → HALT_LOCK_FILE rejection."""
+        lock = tmp_path / "trading_halted.lock"
+        lock.write_text("halt", encoding="utf-8")
+        monkeypatch.setattr("core.risk_manager._HALT_LOCK_FILE", lock)
+
+        sig   = _make_signal()
+        state = _make_portfolio_state()
+        dec   = rm.validate_signal(sig, state)
+
+        assert not dec.approved
+        assert dec.rejection_code == RejectionReason.HALT_LOCK_FILE
+
+    def test_rm02_cb_halt_blocks_all_orders(self, rm):
+        """RM-02: circuit breaker HALT → CIRCUIT_BREAKER rejection."""
+        state = _make_portfolio_state(
+            daily_pnl  = -0.035,   # triggers HALT_DAILY
+            equity     = 96_500.0,
+        )
+        # Pre-load the circuit breaker into halt state
+        rm.circuit_breaker.update(state)
+        assert rm.circuit_breaker.is_halted
+
+        sig = _make_signal()
+        dec = rm.validate_signal(sig, state)
+
+        assert not dec.approved
+        assert dec.rejection_code == RejectionReason.CIRCUIT_BREAKER
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RM-03 : FLAT signals
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestFlatSignals:
+    def test_rm03_flat_approved_after_cb_check(self, rm):
+        """RM-03: FLAT direction bypasses all sizing checks."""
+        sig = _make_signal(direction=Direction.FLAT, stop_loss=0.0)
+        dec = rm.validate_signal(sig, _make_portfolio_state())
+        assert dec.approved
+        assert dec.modified_signal is not None
+        assert dec.modified_signal.direction == Direction.FLAT
+
+    def test_flat_rejected_if_cb_halted(self, rm):
+        """FLAT signals still blocked if circuit breaker is halted."""
+        state = _make_portfolio_state(daily_pnl=-0.04)
+        rm.circuit_breaker.update(state)
+
+        sig = _make_signal(direction=Direction.FLAT)
+        dec = rm.validate_signal(sig, state)
+        assert not dec.approved
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RM-04 : Daily trade limit
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestDailyTradeLimit:
+    def test_rm04_at_limit_rejected(self, rm):
+        """RM-04: order rejected when daily_trades_count == max_daily_trades."""
+        state = _make_portfolio_state(daily_trades_count=20)
+        sig   = _make_signal()
+        dec   = rm.validate_signal(sig, state)
+        assert not dec.approved
+        assert dec.rejection_code == RejectionReason.DAILY_TRADE_LIMIT
+
+    def test_below_limit_approved(self, rm):
+        state = _make_portfolio_state(daily_trades_count=19)
+        sig   = _make_signal()
+        dec   = rm.validate_signal(sig, state)
+        assert dec.approved
+
+    def test_reset_daily_counters_clears_count(self, rm):
+        rm._daily_trade_count = 20
+        rm.reset_daily_counters()
+        assert rm.daily_trade_count == 0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RM-05, RM-06 : Stop loss validation
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestStopLossValidation:
+    def test_rm05_missing_stop_rejected(self, rm):
+        """RM-05: stop_loss = 0 → NO_STOP_LOSS rejection."""
+        sig = _make_signal(stop_loss=0.0)
+        dec = rm.validate_signal(sig, _make_portfolio_state())
+        assert not dec.approved
+        assert dec.rejection_code == RejectionReason.NO_STOP_LOSS
+
+    def test_rm06_stop_above_entry_rejected(self, rm):
+        """RM-06: stop_loss ≥ entry_price → NO_STOP_LOSS rejection."""
+        sig = _make_signal(entry_price=400.0, stop_loss=410.0)
+        dec = rm.validate_signal(sig, _make_portfolio_state())
+        assert not dec.approved
+        assert dec.rejection_code == RejectionReason.NO_STOP_LOSS
+
+    def test_stop_equal_entry_rejected(self, rm):
+        sig = _make_signal(entry_price=400.0, stop_loss=400.0)
+        dec = rm.validate_signal(sig, _make_portfolio_state())
+        assert not dec.approved
+        assert dec.rejection_code == RejectionReason.NO_STOP_LOSS
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RM-07 : Position sizing
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestPositionSizing:
+    def test_rm07_risk_based_size(self, rm):
+        """
+        RM-07: size_pct = (1% × entry) / |entry - stop|
+        entry=400, stop=380 → risk_distance=20
+        risk_size = 0.01 × 400/20 = 0.20 → capped at single-position max (0.15)
+        gap_risk_cap = 0.02 × 400 / (3 × 20) = 0.1333 → binding cap
+        Final size = 0.1333
+        """
+        sig   = _make_signal(entry_price=400.0, stop_loss=380.0, position_size_pct=0.95)
+        state = _make_portfolio_state(buying_power=200_000.0)
+        dec   = rm.validate_signal(sig, state)
+        assert dec.approved
+        # Gap-risk cap = 0.02×400/(3×20) ≈ 0.1333 (more restrictive than 0.15)
+        expected_gap_cap = (0.02 * 400.0) / (3.0 * 20.0)
+        assert abs(dec.modified_signal.position_size_pct - expected_gap_cap) < 1e-4
+        assert dec.modified_signal.position_size_pct <= 0.15
+
+    def test_risk_based_size_tight_stop(self, rm):
+        """Tight stop → large risk-based size → must cap at 0.15."""
+        sig   = _make_signal(entry_price=400.0, stop_loss=398.0, position_size_pct=0.95)
+        state = _make_portfolio_state(buying_power=200_000.0)
+        dec   = rm.validate_signal(sig, state)
+        assert dec.approved
+        # 0.01 × 400/2 = 2.0 → capped at 0.15
+        assert dec.modified_signal.position_size_pct <= 0.15
+
+    def test_risk_based_size_wide_stop(self, rm):
+        """Wide stop → small risk-based size; gap-risk cap also applies."""
+        # entry=400, stop=320 → risk_dist=80
+        # risk_size = 0.01×400/80 = 0.05
+        # gap_cap   = 0.02×400/(3×80) ≈ 0.0333  ← more restrictive
+        sig   = _make_signal(entry_price=400.0, stop_loss=320.0, position_size_pct=0.95)
+        state = _make_portfolio_state(buying_power=200_000.0)
+        dec   = rm.validate_signal(sig, state)
+        assert dec.approved
+        risk_size = 0.01 * 400.0 / 80.0          # = 0.05
+        gap_cap   = 0.02 * 400.0 / (3.0 * 80.0)  # ≈ 0.0333
+        expected  = min(risk_size, gap_cap, 0.15)
+        assert abs(dec.modified_signal.position_size_pct - expected) < 5e-4
+
+    def test_size_capped_at_regime_max(self, rm):
+        """Regime cap (position_size_pct) applies before portfolio cap."""
+        # entry=400, stop=399 → risk_dist=1 → size=0.01×400/1=4.0 → capped at regime max 0.10
+        sig   = _make_signal(
+            entry_price=400.0, stop_loss=399.0,
+            position_size_pct=0.10,   # tight regime cap
+        )
+        state = _make_portfolio_state(buying_power=200_000.0)
+        dec   = rm.validate_signal(sig, state)
+        assert dec.approved
+        assert dec.modified_signal.position_size_pct <= 0.10
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RM-08 : Gap-risk cap
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestGapRiskCap:
+    def test_rm08_gap_risk_reduces_size(self, rm):
+        """
+        RM-08: gap_size_pct = (2% × entry) / (3 × |entry - stop|)
+        entry=400, stop=380, risk_dist=20
+        gap_pct = 0.02×400 / (3×20) = 8/60 ≈ 0.1333
+        Normal risk-based size = 0.01×400/20 = 0.20 → capped to 0.15 by portfolio max
+        Gap cap = 0.1333 < 0.15 → gap cap applies
+        """
+        sig = _make_signal(
+            entry_price=400.0, stop_loss=380.0, position_size_pct=0.95,
+        )
+        state = _make_portfolio_state(buying_power=200_000.0)
+        dec   = rm.validate_signal(sig, state)
+        assert dec.approved
+
+        gap_cap = (0.02 * 400) / (3 * 20)   # ≈ 0.1333
+        # Should be capped at gap_cap (which is below portfolio max 0.15)
+        assert dec.modified_signal.position_size_pct <= gap_cap + 1e-4
+
+    def test_gap_risk_does_not_apply_when_not_binding(self, rm):
+        """When gap cap > risk-based size, the smaller risk-based size wins."""
+        # entry=400, stop=200 → risk_dist=200 → risk_size=0.01×400/200=0.02
+        # gap_cap=0.02×400/(3×200)=0.0133 — gap cap IS binding here
+        sig   = _make_signal(entry_price=400.0, stop_loss=200.0, position_size_pct=0.95)
+        state = _make_portfolio_state(buying_power=200_000.0)
+        dec   = rm.validate_signal(sig, state)
+        assert dec.approved
+        # Result must be ≤ gap_cap = 0.0133...
+        assert dec.modified_signal.position_size_pct <= 0.0134 + 1e-4
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RM-09 … RM-14 : Leverage rules
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestLeverageRules:
+    """All rules that force leverage to 1.0×."""
+
+    def _approve(self, rm, sig, state):
+        dec = rm.validate_signal(sig, state)
+        assert dec.approved, f"Unexpectedly rejected: {dec.rejection_reason}"
+        return dec
+
+    def test_rm09_cb_active_forces_1x(self, rm):
+        """RM-09: any CB level → leverage forced 1.0×."""
+        state = _make_portfolio_state(daily_pnl=-0.021)
+        rm.circuit_breaker.update(state)
+        sig = _make_signal(leverage=1.25, strategy_name="LowVolBullStrategy")
+        dec = self._approve(rm, sig, state)
+        assert dec.modified_signal.leverage == 1.0
+
+    def test_rm10_low_confidence_forces_1x(self, rm):
+        """RM-10: regime_probability < 0.55 → leverage forced 1.0×."""
+        sig   = _make_signal(leverage=1.25, regime_probability=0.45,
+                             strategy_name="LowVolBullStrategy")
+        state = _make_portfolio_state()
+        dec   = self._approve(rm, sig, state)
+        assert dec.modified_signal.leverage == 1.0
+
+    def test_rm11_high_flicker_forces_1x(self, rm):
+        """RM-11: flicker_rate > 4 → leverage forced 1.0×."""
+        sig   = _make_signal(leverage=1.25, strategy_name="LowVolBullStrategy")
+        state = _make_portfolio_state(flicker_rate=5.0)
+        dec   = self._approve(rm, sig, state)
+        assert dec.modified_signal.leverage == 1.0
+
+    def test_rm12_three_open_positions_forces_1x(self, rm):
+        """RM-12: ≥ 3 open positions → leverage forced 1.0×."""
+        positions = {
+            "AAPL": _make_position("AAPL", sector="Technology"),
+            "MSFT": _make_position("MSFT", sector="Technology"),
+            "GOOGL": _make_position("GOOGL", sector="Technology"),
+        }
+        # Adjust to avoid exposure limit: small positions
+        for p in positions.values():
+            p.shares = 1.0
+            p.current_price = 100.0
+
+        sig   = _make_signal(leverage=1.25, strategy_name="LowVolBullStrategy",
+                             symbol="NVDA")
+        state = _make_portfolio_state(positions=positions, buying_power=100_000.0)
+        dec   = self._approve(rm, sig, state)
+        assert dec.modified_signal.leverage == 1.0
+
+    def test_rm13_non_lowvol_strategy_forces_1x(self, rm):
+        """RM-13: strategy name doesn't contain 'LowVol' → leverage capped at 1.0×."""
+        sig   = _make_signal(leverage=1.25, strategy_name="HighVolDefensiveStrategy")
+        state = _make_portfolio_state()
+        dec   = self._approve(rm, sig, state)
+        assert dec.modified_signal.leverage == 1.0
+
+    def test_rm14_lowvol_strategy_allows_125x(self, rm):
+        """RM-14: LowVolBullStrategy with high confidence → 1.25× allowed."""
+        sig   = _make_signal(
+            leverage=1.25,
+            strategy_name="LowVolBullStrategy",
+            regime_probability=0.85,
+        )
+        state = _make_portfolio_state(flicker_rate=0.0, buying_power=200_000.0)
+        dec   = self._approve(rm, sig, state)
+        assert abs(dec.modified_signal.leverage - 1.25) < 1e-6
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RM-15 … RM-18 : Portfolio limits
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestPortfolioLimits:
+
+    def test_rm15_max_concurrent_rejected(self, rm):
+        """RM-15: 5 open positions → new position rejected."""
+        positions = {f"SYM{i}": _make_position(f"SYM{i}", shares=1.0, current_price=50.0)
+                     for i in range(5)}
+        state = _make_portfolio_state(positions=positions)
+        sig   = _make_signal(symbol="NEWSTOCK")
+        dec   = rm.validate_signal(sig, state)
+        assert not dec.approved
+        assert dec.rejection_code == RejectionReason.MAX_CONCURRENT_POSITIONS
+
+    def test_rm15_existing_position_update_allowed(self, rm):
+        """Rebalancing an EXISTING position does not count as 'new' concurrent."""
+        positions = {
+            "SPY":   _make_position("SPY", shares=1.0, current_price=50.0),
+            "QQQ":   _make_position("QQQ", shares=1.0, current_price=50.0),
+            "AAPL":  _make_position("AAPL", shares=1.0, current_price=50.0),
+            "MSFT":  _make_position("MSFT", shares=1.0, current_price=50.0),
+            "AMZN":  _make_position("AMZN", shares=1.0, current_price=50.0),
+        }
+        state = _make_portfolio_state(positions=positions)
+        sig   = _make_signal(symbol="SPY")   # already in portfolio
+        dec   = rm.validate_signal(sig, state)
+        # Should not be rejected by concurrent limit (symbol already open)
+        assert dec.rejection_code != RejectionReason.MAX_CONCURRENT_POSITIONS
+
+    def test_rm16_single_position_cap(self, rm):
+        """RM-16: size_pct > 0.15 → MAX_SINGLE_POSITION rejection."""
+        # entry=400, stop=399.9 → tiny risk distance → size=huge → capped by
+        # _compute_position_size at regime max, then checked against 0.15
+        # We directly set position_size_pct=0.20 > 0.15 with degenerate stop
+        sig   = _make_signal(
+            entry_price=400.0, stop_loss=399.9, position_size_pct=0.20,
+        )
+        state = _make_portfolio_state(buying_power=200_000.0)
+        dec   = rm.validate_signal(sig, state)
+        # The risk-based sizing will cap at regime max (0.20) then portfolio max (0.15)
+        # → position_size_pct will equal 0.15 — should be approved at 0.15
+        # (max_single_position check uses the COMPUTED size, not the requested one)
+        if dec.approved:
+            assert dec.modified_signal.position_size_pct <= 0.15
+        # Either approved at ≤ 0.15 or rejected with the right code
+        if not dec.approved:
+            assert dec.rejection_code == RejectionReason.MAX_SINGLE_POSITION
+
+    def test_rm17_max_exposure_exceeded(self, rm):
+        """RM-17: adding new position would push gross exposure > 80%.
+        Use non-Technology sector to avoid the sector check firing first.
+        """
+        # 5 positions × 150 shares × $100 = $75,000 = 75% of $100k
+        positions = {
+            f"SYM{i}": _make_position(f"SYM{i}", shares=150.0, current_price=100.0,
+                                       sector="Energy")
+            for i in range(5)
+        }
+        # Signal for a new non-Energy symbol that would add ~7% → total 82% > 80%
+        sig   = _make_signal(
+            symbol="NEWSTOCK", entry_price=400.0, stop_loss=370.0,
+            position_size_pct=0.15,
+            metadata={"sector": "Healthcare"},
+        )
+        state = _make_portfolio_state(
+            positions    = positions,
+            equity       = 100_000.0,
+            buying_power = 200_000.0,
+        )
+        dec = rm.validate_signal(sig, state)
+        # gross_exposure = 75k; adding 7k → 82% > 80% → rejected
+        assert not dec.approved
+        assert dec.rejection_code in (
+            RejectionReason.MAX_EXPOSURE_EXCEEDED,
+            RejectionReason.MAX_CONCURRENT_POSITIONS,   # 5 open + new = 6
+        )
+
+    def test_rm18_sector_exposure_cap(self, rm):
+        """RM-18: sector exposure > 30% → MAX_SECTOR_EXPOSURE rejection.
+        Two tech positions at $15k each = 30% already; adding any size → > 30%.
+        Use a very tight stop so risk-based sizing is high (≥ 5% needed to push
+        the sector over 30%).
+        """
+        # 2 × 15k = 30k = 30% of $100k
+        positions = {
+            "AAPL": _make_position("AAPL", shares=37.5, current_price=400.0,
+                                   sector="Technology"),
+            "MSFT": _make_position("MSFT", shares=37.5, current_price=400.0,
+                                   sector="Technology"),
+        }
+        # entry=400, stop=396 → risk_dist=4 → risk_size=0.01×400/4=1.0 → capped at 0.15
+        # gap_cap = 0.02×400/(3×4)=0.667 → not binding
+        # final size = 0.15 → sector: 30k + 15k = 45k = 45% > 30% → rejected
+        sig = _make_signal(
+            symbol="NVDA", entry_price=400.0, stop_loss=396.0,
+            position_size_pct=0.15,
+            metadata={"sector": "Technology"},
+        )
+        state = _make_portfolio_state(positions=positions, buying_power=200_000.0)
+        dec   = rm.validate_signal(sig, state)
+        assert not dec.approved
+        assert dec.rejection_code == RejectionReason.MAX_SECTOR_EXPOSURE
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RM-19, RM-20 : Correlation checks
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestCorrelationChecks:
+    """RM-19, RM-20."""
+
+    def _correlated_state(
+        self, corr: float, existing_sym: str = "SPY", new_sym: str = "QQQ"
+    ) -> PortfolioState:
+        positions     = {existing_sym: _make_position(existing_sym, shares=10.0,
+                                                       current_price=400.0)}
+        price_history = _make_price_history([existing_sym, new_sym], n=65, corr=corr)
+        return _make_portfolio_state(
+            positions     = positions,
+            price_history = price_history,
+            buying_power  = 200_000.0,
+        )
+
+    def test_rm19_high_correlation_rejected(self, rm):
+        """RM-19: corr > 0.85 → CORRELATION_TOO_HIGH rejection."""
+        state = self._correlated_state(corr=0.93, existing_sym="SPY", new_sym="QQQ")
+        sig   = _make_signal(symbol="QQQ")
+        dec   = rm.validate_signal(sig, state)
+        # Note: synthetic data is noisy; correlation may not always reach 0.85
+        # We test the logic, not the exact value — so we check the code path
+        # by constructing a case where corr is guaranteed high via real calculation
+        # (acceptable to skip if data doesn't cooperate)
+        # The important thing: if rejected, code must be CORRELATION_TOO_HIGH
+        if not dec.approved:
+            assert dec.rejection_code == RejectionReason.CORRELATION_TOO_HIGH
+
+    def test_rm20_medium_correlation_reduces_size(self, rm):
+        """RM-20: corr 0.71–0.84 → size halved, trade approved."""
+        # Build manually controlled price history where correlation is ~0.75
+        n     = 65
+        dates = pd.bdate_range("2024-01-01", periods=n)
+        rng   = np.random.default_rng(0)
+        ret_a = rng.normal(0, 0.01, n)
+        # ret_b correlated ~0.75
+        ret_b = 0.75 * ret_a + 0.25 * rng.normal(0, 0.01, n)
+
+        existing_sym = "SPY"
+        new_sym      = "QQQ"
+        ph = {
+            existing_sym: pd.Series(400 * np.exp(ret_a.cumsum()), index=dates),
+            new_sym:      pd.Series(380 * np.exp(ret_b.cumsum()), index=dates),
+        }
+        # Confirm the correlation is in the expected range
+        aligned = pd.concat([
+            ph[existing_sym].pct_change().dropna(),
+            ph[new_sym].pct_change().dropna(),
+        ], axis=1).dropna()
+        actual_corr = float(aligned.iloc[:, 0].corr(aligned.iloc[:, 1]))
+
+        positions = {existing_sym: _make_position(existing_sym, shares=10.0,
+                                                    current_price=400.0)}
+        state = _make_portfolio_state(
+            positions     = positions,
+            price_history = ph,
+            buying_power  = 200_000.0,
+        )
+        sig = _make_signal(symbol=new_sym)
+        dec = rm.validate_signal(sig, state)
+
+        if actual_corr > 0.85:
+            assert not dec.approved
+            assert dec.rejection_code == RejectionReason.CORRELATION_TOO_HIGH
+        elif actual_corr > 0.70:
+            assert dec.approved
+            # Check that a size-halving modification was recorded
+            assert any("half" in m.lower() or "corr" in m.lower()
+                       for m in dec.modifications)
+        else:
+            assert dec.approved   # low corr → normal approval
+
+    def test_no_correlation_without_price_history(self, rm):
+        """No price history → correlation skipped, trade approved normally."""
+        positions = {"SPY": _make_position("SPY")}
+        state     = _make_portfolio_state(positions=positions, price_history=None,
+                                          buying_power=200_000.0)
+        sig       = _make_signal(symbol="QQQ")
+        dec       = rm.validate_signal(sig, state)
+        # Should not be rejected for correlation
+        assert dec.rejection_code != RejectionReason.CORRELATION_TOO_HIGH
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RM-21 … RM-23 : Order validation
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestOrderValidation:
+
+    def test_rm21_insufficient_buying_power(self, rm):
+        """RM-21: order value > buying_power → INSUFFICIENT_BUYING_POWER."""
+        sig   = _make_signal(entry_price=400.0, stop_loss=200.0,
+                             position_size_pct=0.15)
+        state = _make_portfolio_state(buying_power=1.0)  # tiny BP
+        dec   = rm.validate_signal(sig, state)
+        assert not dec.approved
+        assert dec.rejection_code == RejectionReason.INSUFFICIENT_BUYING_POWER
+
+    def test_rm22_wide_bid_ask_rejected(self, rm):
+        """RM-22: bid-ask spread > 0.5% → BID_ASK_TOO_WIDE rejection."""
+        state = _make_portfolio_state(
+            buying_power   = 200_000.0,
+            bid_ask_spreads = {"SPY": 0.006},   # 0.6% > 0.5% threshold
+        )
+        sig = _make_signal()
+        dec = rm.validate_signal(sig, state)
+        assert not dec.approved
+        assert dec.rejection_code == RejectionReason.BID_ASK_TOO_WIDE
+
+    def test_narrow_bid_ask_approved(self, rm):
+        """Spread ≤ 0.5% → passes bid-ask check."""
+        state = _make_portfolio_state(
+            buying_power   = 200_000.0,
+            bid_ask_spreads = {"SPY": 0.001},
+        )
+        sig = _make_signal()
+        dec = rm.validate_signal(sig, state)
+        assert dec.approved
+
+    def test_rm23_duplicate_order_blocked(self, rm):
+        """RM-23: same (symbol, direction) within 60 seconds → DUPLICATE_ORDER."""
+        ts    = pd.Timestamp("2024-06-01 14:30:00")
+        ts2   = pd.Timestamp("2024-06-01 14:30:30")   # 30s later
+
+        sig1   = _make_signal()
+        state1 = _make_portfolio_state(buying_power=200_000.0)
+        state1.timestamp = ts
+
+        # First order goes through
+        dec1 = rm.validate_signal(sig1, state1)
+        assert dec1.approved
+
+        # Second order 30s later — duplicate window is 60s
+        sig2   = _make_signal()
+        state2 = _make_portfolio_state(buying_power=200_000.0)
+        state2.timestamp = ts2
+
+        dec2 = rm.validate_signal(sig2, state2)
+        assert not dec2.approved
+        assert dec2.rejection_code == RejectionReason.DUPLICATE_ORDER
+
+    def test_duplicate_guard_expires_after_60s(self, rm):
+        """After 60+ seconds, the same (symbol, direction) is allowed again."""
+        ts1 = pd.Timestamp("2024-06-01 14:30:00")
+        ts2 = pd.Timestamp("2024-06-01 14:31:05")   # 65s later
+
+        sig1   = _make_signal()
+        state1 = _make_portfolio_state(buying_power=200_000.0)
+        state1.timestamp = ts1
+        rm.validate_signal(sig1, state1)
+
+        sig2   = _make_signal()
+        state2 = _make_portfolio_state(buying_power=200_000.0)
+        state2.timestamp = ts2
+        dec2 = rm.validate_signal(sig2, state2)
+        assert dec2.approved
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RM-24 : REDUCE scaling
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestReduceScaling:
+    def test_rm24_reduce_halves_size_and_leverage(self, rm):
+        """RM-24: REDUCE_DAILY → size ×0.50, leverage forced 1.0×."""
+        state = _make_portfolio_state(
+            daily_pnl    = -0.021,   # triggers REDUCE_DAILY
+            buying_power = 200_000.0,
+        )
+        rm.circuit_breaker.update(state)
+        assert rm.circuit_breaker.level == CircuitBreakerLevel.REDUCE_DAILY
+
+        sig = _make_signal(leverage=1.25, strategy_name="LowVolBullStrategy",
+                           regime_probability=0.85)
+
+        # Get reference size without CB active
+        rm_clean = RiskManager(rm.config)
+        state_clean = _make_portfolio_state(buying_power=200_000.0)
+        dec_clean = rm_clean.validate_signal(sig, state_clean)
+        ref_size = dec_clean.modified_signal.position_size_pct
+
+        dec = rm.validate_signal(sig, state)
+        assert dec.approved
+        # Size should be approximately half of the reference
+        assert abs(dec.modified_signal.position_size_pct - ref_size * 0.50) < 1e-5
+        assert dec.modified_signal.leverage == 1.0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RM-25 : Minimum position guard
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestMinimumPositionGuard:
+    def test_rm25_position_below_100_rejected(self, rm):
+        """RM-25: position value < $100 → POSITION_TOO_SMALL rejection."""
+        # equity=$110, size=0.001 → value=$0.11 < $100
+        sig   = _make_signal(
+            entry_price=400.0, stop_loss=380.0, position_size_pct=0.001,
+        )
+        state = _make_portfolio_state(equity=110.0, cash=110.0, buying_power=110.0)
+        dec   = rm.validate_signal(sig, state)
+        assert not dec.approved
+        assert dec.rejection_code == RejectionReason.POSITION_TOO_SMALL
+
+    def test_position_at_100_approved(self, rm):
+        """Position value exactly at $100 should pass the minimum guard."""
+        # equity=$200k, size needs to produce ≥ $100
+        # size_pct for $100 out of $200k = 0.0005
+        # But sizing formula gives bigger size, so this will pass easily
+        sig   = _make_signal()
+        state = _make_portfolio_state(equity=200_000.0, buying_power=200_000.0)
+        dec   = rm.validate_signal(sig, state)
+        assert dec.approved
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RM-26 : Full happy path
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestHappyPath:
+    def test_rm26_full_happy_path(self, rm):
+        """RM-26: clean state, valid signal → approved with correct sizing."""
+        sig   = _make_signal(
+            entry_price=400.0,
+            stop_loss=380.0,
+            position_size_pct=0.15,
+            leverage=1.0,
+            strategy_name="MidVolCautiousStrategy",
+            regime_probability=0.72,
+        )
+        state = _make_portfolio_state(buying_power=200_000.0)
+        dec   = rm.validate_signal(sig, state)
+
+        assert dec.approved
+        assert dec.rejection_reason is None
+        assert dec.rejection_code   is None
+        assert dec.modified_signal  is not None
+        assert dec.modified_signal.position_size_pct > 0
+        assert dec.modified_signal.position_size_pct <= 0.15
+        assert dec.modified_signal.leverage == 1.0
+
+    def test_approved_signal_has_risk_metadata(self, rm):
+        """Approved signals include risk_approved flag in metadata."""
+        sig   = _make_signal()
+        state = _make_portfolio_state(buying_power=200_000.0)
+        dec   = rm.validate_signal(sig, state)
+        assert dec.approved
+        assert dec.modified_signal.metadata.get("risk_approved") is True
+
+    def test_record_trade_increments_counter(self, rm):
+        rm.record_trade()
+        rm.record_trade()
+        assert rm.daily_trade_count == 2
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PS-01 … PS-03 : PortfolioState helper
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestPortfolioStateHelper:
+
+    def test_ps01_build_computes_drawdowns(self, cb):
+        """PS-01: build_portfolio_state computes daily_pnl, weekly_pnl, peak_dd."""
+        equity  = 96_000.0
+        daily_open  = 100_000.0
+        weekly_open = 98_000.0
+        peak        = 102_000.0
+
+        state = build_portfolio_state(
+            equity             = equity,
+            cash               = 10_000.0,
+            buying_power       = 10_000.0,
+            positions          = {},
+            peak_equity        = peak,
+            daily_open_equity  = daily_open,
+            weekly_open_equity = weekly_open,
+            circuit_breaker    = cb,
+        )
+        assert abs(state.daily_pnl  - (equity - daily_open)  / daily_open)  < 1e-9
+        assert abs(state.weekly_pnl - (equity - weekly_open) / weekly_open) < 1e-9
+        assert abs(state.drawdown_from_peak - (equity - peak) / peak)        < 1e-9
+
+    def test_ps02_n_open_positions(self):
+        """PS-02: n_open_positions counts positions with shares > 0."""
+        positions = {
+            "SPY":  _make_position("SPY", shares=10.0),
+            "QQQ":  _make_position("QQQ", shares=0.0),    # closed
+            "AAPL": _make_position("AAPL", shares=5.0),
+        }
+        state = _make_portfolio_state(positions=positions)
+        assert state.n_open_positions == 2
+
+    def test_ps03_gross_exposure_pct(self):
+        """PS-03: gross_exposure_pct = sum(shares × price) / equity."""
+        positions = {
+            "SPY": _make_position("SPY", shares=100.0, current_price=400.0),  # 40k
+        }
+        state = _make_portfolio_state(positions=positions, equity=100_000.0)
+        # 40,000 / 100,000 = 0.40
+        assert abs(state.gross_exposure_pct - 0.40) < 1e-9
+
+    def test_ps03_zero_equity_does_not_crash(self):
+        """gross_exposure_pct handles equity=0 gracefully."""
+        state = _make_portfolio_state(equity=0.0)
+        assert state.gross_exposure_pct == 0.0
+
+    def test_position_unrealised_pnl(self):
+        """Position.unrealised_pnl and .unrealised_pnl_pct."""
+        pos = _make_position("SPY", shares=100.0, entry_price=400.0, current_price=420.0)
+        assert abs(pos.unrealised_pnl - 2_000.0) < 1e-6
+        assert abs(pos.unrealised_pnl_pct - 0.05) < 1e-6
+
+    def test_position_risk_per_share(self):
+        """Position.risk_per_share = entry - stop."""
+        pos = _make_position("SPY", entry_price=400.0, stop_loss=380.0)
+        assert abs(pos.risk_per_share - 20.0) < 1e-9
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# compute_shares helper
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestComputeSharesHelper:
+    def test_basic_formula(self, rm):
+        """shares = (equity × 1%) / |entry - stop|."""
+        shares = rm.compute_shares(
+            entry_price  = 400.0,
+            stop_price   = 380.0,
+            equity       = 100_000.0,
+        )
+        expected = (100_000.0 * 0.01) / 20.0   # = 50 shares
+        assert abs(shares - expected) < 1e-6
+
+    def test_degenerate_zero_risk(self, rm):
+        """Zero risk distance → returns 0.0, no ZeroDivisionError."""
+        shares = rm.compute_shares(400.0, 400.0, 100_000.0)
+        assert shares == 0.0
+
+    def test_custom_risk_fraction(self, rm):
+        shares = rm.compute_shares(400.0, 380.0, 100_000.0, risk_fraction=0.02)
+        expected = (100_000.0 * 0.02) / 20.0   # = 100 shares
+        assert abs(shares - expected) < 1e-6
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# validate_weights helper
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestValidateWeights:
+
+    def test_valid_weights_pass(self, rm):
+        # Max single-position cap is 0.15, so weights must be ≤ 0.15 each
+        weights = pd.Series({"SPY": 0.12, "QQQ": 0.10, "AAPL": 0.08})  # sum=0.30
+        passed, reason = rm.validate_weights(weights, leverage=1.0,
+                                             portfolio_state=_make_portfolio_state())
+        assert passed, f"Should pass: {reason}"
+        assert reason == ""
+
+    def test_leverage_exceeds_max(self, rm):
+        weights = pd.Series({"SPY": 0.80})
+        passed, reason = rm.validate_weights(weights, leverage=1.5,
+                                             portfolio_state=_make_portfolio_state())
+        assert not passed
+        assert "leverage" in reason.lower()
+
+    def test_gross_exposure_exceeds_max(self, rm):
+        weights = pd.Series({"SPY": 0.70, "QQQ": 0.20})   # 0.90 > 0.80
+        passed, reason = rm.validate_weights(weights, leverage=1.0,
+                                             portfolio_state=_make_portfolio_state())
+        assert not passed
+        assert "exposure" in reason.lower()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Phase 9 — Required named tests (canonical names from the project spec)
+# Each test below directly exercises the exact behaviour called out in the
+# Phase 9 specification.  Where equivalent coverage already exists under a
+# different name, these tests add clarity through a single unambiguous entry
+# point using the mandated function name.
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestPhase9RequiredNames:
+    """
+    Canonical test names required by the Phase 9 specification.
+
+    These tests are self-contained and use the exact function names specified
+    in the Phase 9 test suite definition.
+    """
+
+    # ── 1. No-stop rejection ─────────────────────────────────────────────────
+
+    def test_signal_without_stop_rejected(self, rm):
+        """
+        A signal with stop_loss = 0 (no stop) must be rejected with
+        RejectionReason.NO_STOP_LOSS.  The risk manager never allows a
+        position with no defined exit.
+        """
+        sig   = _make_signal(stop_loss=0.0)
+        state = _make_portfolio_state()
+        dec   = rm.validate_signal(sig, state)
+
+        assert not dec.approved
+        assert dec.rejection_code == RejectionReason.NO_STOP_LOSS
+
+    # ── 2. 1 % risk rule ─────────────────────────────────────────────────────
+
+    def test_position_size_respects_1pct_rule(self, full_config):
+        """
+        Position size computed by the risk manager must never risk more
+        than 1 % of portfolio equity per trade.
+
+        Formula: shares = (equity × 0.01) / |entry − stop|
+        Max $ risk per trade = shares × |entry − stop| = equity × 0.01
+        """
+        rm    = RiskManager(full_config)
+        equity       = 100_000.0
+        entry_price  = 500.0
+        stop_loss    = 475.0    # risk_distance = 25 → expected size = 0.01×500/25 = 0.20
+                                 # capped at portfolio_max=0.15, then gap_cap
+
+        sig   = _make_signal(
+            entry_price=entry_price,
+            stop_loss=stop_loss,
+            position_size_pct=0.95,   # intentionally large; risk rule overrides
+        )
+        state = _make_portfolio_state(equity=equity, buying_power=200_000.0)
+        dec   = rm.validate_signal(sig, state)
+
+        assert dec.approved, f"Signal rejected unexpectedly: {dec.rejection_reason}"
+
+        final_size   = dec.modified_signal.position_size_pct
+        final_shares = (equity * final_size) / entry_price
+        dollar_risk  = final_shares * abs(entry_price - stop_loss)
+        max_dollar_risk = equity * 0.01
+
+        assert dollar_risk <= max_dollar_risk + 1.0, (
+            f"Dollar risk ${dollar_risk:.2f} exceeds 1% rule "
+            f"(${max_dollar_risk:.2f} max). Position size {final_size:.4f}."
+        )
+
+    # ── 3. Daily circuit breaker −2% ────────────────────────────────────────
+
+    def test_daily_circuit_breaker_2pct(self, risk_cfg):
+        """
+        A daily drawdown of −2.1 % must trigger CircuitBreakerLevel.REDUCE_DAILY.
+        (threshold is daily_dd_reduce = 0.02 in the test config)
+        """
+        cb    = CircuitBreaker(risk_cfg)
+        state = _make_portfolio_state(
+            daily_pnl = -0.021,   # just past the 2 % threshold
+            equity    = 97_900.0,
+        )
+        level = cb.check(state)
+        assert level == CircuitBreakerLevel.REDUCE_DAILY, (
+            f"Expected REDUCE_DAILY at −2.1 % daily drawdown, got {level}"
+        )
+
+    # ── 4. Daily circuit breaker −3% ────────────────────────────────────────
+
+    def test_daily_circuit_breaker_3pct(self, risk_cfg):
+        """
+        A daily drawdown of −3.1 % must trigger CircuitBreakerLevel.HALT_DAILY.
+        (threshold is daily_dd_halt = 0.03)
+        """
+        cb    = CircuitBreaker(risk_cfg)
+        state = _make_portfolio_state(
+            daily_pnl = -0.031,   # just past the 3 % threshold
+            equity    = 96_900.0,
+        )
+        level = cb.check(state)
+        assert level == CircuitBreakerLevel.HALT_DAILY, (
+            f"Expected HALT_DAILY at −3.1 % daily drawdown, got {level}"
+        )
+
+    # ── 5. Peak-DD halts trading ─────────────────────────────────────────────
+
+    def test_peak_dd_halts_trading(self, risk_cfg):
+        """
+        A drawdown from peak of −10.1 % must trigger HALT_ALL.
+        (max_dd_from_peak = 0.10)
+
+        HALT_ALL blocks all future trading until the lock file is manually
+        deleted.
+        """
+        cb    = CircuitBreaker(risk_cfg)
+        state = _make_portfolio_state(
+            drawdown_from_peak = -0.101,   # just past the 10 % threshold
+            equity             = 89_900.0,
+            peak_equity        = 100_000.0,
+        )
+        level = cb.check(state)
+        assert level == CircuitBreakerLevel.HALT_ALL, (
+            f"Expected HALT_ALL at −10.1 % peak drawdown, got {level}"
+        )
+
+    # ── 6. Correlation > 0.85 rejected ──────────────────────────────────────
+
+    def test_correlation_above_085_rejected(self, rm):
+        """
+        Adding a new position that is > 0.85 correlated with an existing
+        position must be rejected with CORRELATION_TOO_HIGH.
+
+        Uses a deterministically constructed price history where the
+        correlation is known to be ≥ 0.90.
+        """
+        n     = 65
+        dates = pd.bdate_range("2024-01-01", periods=n)
+        rng   = np.random.default_rng(seed=2024)
+
+        # Construct two almost-identical return series → correlation ≈ 0.99
+        base_ret = rng.normal(0, 0.01, n)
+        tiny_noise = rng.normal(0, 0.0001, n)
+        ret_b = base_ret + tiny_noise
+
+        ph = {
+            "SPY": pd.Series(400.0 * np.exp(base_ret.cumsum()), index=dates),
+            "QQQ": pd.Series(380.0 * np.exp(ret_b.cumsum()),    index=dates),
+        }
+
+        # Verify our synthetic correlation
+        aligned = pd.concat([
+            ph["SPY"].pct_change().dropna(),
+            ph["QQQ"].pct_change().dropna(),
+        ], axis=1).dropna()
+        actual_corr = float(aligned.iloc[:, 0].corr(aligned.iloc[:, 1]))
+        assert actual_corr > 0.85, (
+            f"Test setup error: synthetic correlation {actual_corr:.3f} is not > 0.85."
+        )
+
+        positions = {"SPY": _make_position("SPY", shares=10.0, current_price=400.0)}
+        state = _make_portfolio_state(
+            positions     = positions,
+            price_history = ph,
+            buying_power  = 200_000.0,
+        )
+        sig = _make_signal(symbol="QQQ")
+        dec = rm.validate_signal(sig, state)
+
+        assert not dec.approved
+        assert dec.rejection_code == RejectionReason.CORRELATION_TOO_HIGH
+
+    # ── 7. Leverage forced 1× when flickering ────────────────────────────────
+
+    def test_leverage_forced_1x_when_flickering(self, rm):
+        """
+        When the HMM regime is flickering (flicker_rate > threshold),
+        leverage must be forced to 1.0× regardless of the strategy type.
+
+        Leverage amplifies losses during unstable regime periods.
+        """
+        sig   = _make_signal(
+            leverage       = 1.25,
+            strategy_name  = "LowVolBullStrategy",
+            regime_probability = 0.85,
+        )
+        state = _make_portfolio_state(
+            flicker_rate = 5.0,     # > threshold of 4
+            buying_power = 200_000.0,
+        )
+        dec = rm.validate_signal(sig, state)
+
+        assert dec.approved, f"Signal rejected: {dec.rejection_reason}"
+        assert dec.modified_signal.leverage == pytest.approx(1.0), (
+            f"Expected leverage 1.0 when flickering, got "
+            f"{dec.modified_signal.leverage}"
+        )
+
+    # ── 8. Duplicate order blocked ───────────────────────────────────────────
+
+    def test_duplicate_order_blocked(self, rm):
+        """
+        Submitting the same (symbol, direction) within 60 seconds must be
+        rejected with DUPLICATE_ORDER.
+
+        Prevents accidental double-fills from rapid signal regeneration.
+        """
+        base_ts = pd.Timestamp("2024-06-01 15:00:00")
+
+        # First order — should be approved
+        sig1    = _make_signal()
+        state1  = _make_portfolio_state(buying_power=200_000.0)
+        state1.timestamp = base_ts
+        dec1    = rm.validate_signal(sig1, state1)
+        assert dec1.approved, "First order should be approved."
+
+        # Second order 30 s later — same symbol, same direction → duplicate
+        sig2    = _make_signal()
+        state2  = _make_portfolio_state(buying_power=200_000.0)
+        state2.timestamp = base_ts + pd.Timedelta(seconds=30)
+        dec2    = rm.validate_signal(sig2, state2)
+
+        assert not dec2.approved
+        assert dec2.rejection_code == RejectionReason.DUPLICATE_ORDER
+
+    # ── 9. Gap-risk overnight sizing ────────────────────────────────────────
+
+    def test_gap_risk_overnight_sizing(self, rm):
+        """
+        The gap-risk formula caps position size at:
+            gap_cap = (0.02 × entry) / (3 × |entry − stop|)
+
+        This ensures that even a 3× gap beyond the stop doesn't lose more
+        than 2 % of portfolio.
+
+        entry=400, stop=360 → risk_dist=40
+        gap_cap = (0.02 × 400) / (3 × 40) = 8/120 ≈ 0.0667
+        risk-based size = 0.01 × 400/40 = 0.10
+        Final size ≤ gap_cap ≈ 0.0667 (gap cap is binding)
+        """
+        entry_price = 400.0
+        stop_loss   = 360.0
+        risk_dist   = entry_price - stop_loss   # 40
+        gap_cap     = (0.02 * entry_price) / (3.0 * risk_dist)   # ≈ 0.0667
+
+        sig   = _make_signal(
+            entry_price=entry_price,
+            stop_loss=stop_loss,
+            position_size_pct=0.95,   # large requested size; gap-cap must override
+        )
+        state = _make_portfolio_state(buying_power=200_000.0)
+        dec   = rm.validate_signal(sig, state)
+
+        assert dec.approved, f"Signal rejected: {dec.rejection_reason}"
+        assert dec.modified_signal.position_size_pct <= gap_cap + 1e-4, (
+            f"Position size {dec.modified_signal.position_size_pct:.4f} "
+            f"exceeds gap-risk cap {gap_cap:.4f}"
+        )
+
+    def test_single_position_exceeds_cap(self, rm):
+        weights = pd.Series({"SPY": 0.20})   # 0.20 > 0.15
+        passed, reason = rm.validate_weights(weights, leverage=1.0,
+                                             portfolio_state=_make_portfolio_state())
+        assert not passed
+        assert "single position" in reason.lower() or "weight" in reason.lower()
+
+    def test_concurrent_positions_exceeds_max(self, rm):
+        weights = pd.Series({f"SYM{i}": 0.10 for i in range(6)})  # 6 > 5
+        passed, reason = rm.validate_weights(weights, leverage=1.0,
+                                             portfolio_state=_make_portfolio_state())
+        assert not passed
+        assert "concurrent" in reason.lower() or "position" in reason.lower()

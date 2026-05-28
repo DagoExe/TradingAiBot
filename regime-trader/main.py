@@ -1,0 +1,1583 @@
+"""
+main.py
+=======
+Entry point for regime-trader.
+
+Usage
+-----
+Live / paper trading (default):
+    python main.py
+    python main.py --dry-run
+    python main.py --symbols SPY QQQ
+
+Offline modes:
+    python main.py --train-only
+    python main.py --backtest  --start 2019-01-01 --end 2024-12-31
+    python main.py --backtest  --start 2019-01-01 --end 2024-12-31 --compare
+    python main.py --stress-test
+    python main.py --dashboard
+
+Options
+-------
+--dry-run       Full signal + risk pipeline, no orders submitted.
+--train-only    Train (or retrain) the HMM and exit immediately.
+--backtest      Walk-forward back-test mode.
+--stress-test   Run all crash-injection / gap / misclassification scenarios.
+--compare       Add buy-and-hold / SMA200 / random benchmarks to back-test.
+--dashboard     Attach to a running instance and display its state snapshot.
+--config PATH   Path to settings.yaml (default: config/settings.yaml).
+--start DATE    Back-test / stress start date (ISO-8601).
+--end   DATE    Back-test / stress end date (ISO-8601).
+--scenario NAME Specific stress scenario (default: all).
+--n-sims N      Monte-Carlo simulation count (default: 100).
+--symbols SYM … Override symbol universe from settings.yaml.
+--export DIR    Export CSV results to directory.
+--verbose       Enable DEBUG-level logging.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import datetime
+import json
+import logging
+import os
+import queue
+import signal
+import sys
+import threading
+import time
+import traceback
+from pathlib import Path
+from typing import Deque, Dict, List, Optional
+
+import pandas as pd
+from dotenv import load_dotenv
+
+# ─── Project root on sys.path (script-mode support) ──────────────────────────
+ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+# ─── Module-level logger (set properly in main()) ────────────────────────────
+logger: logging.Logger = logging.getLogger("regime-trader")
+
+# ─── Paths ────────────────────────────────────────────────────────────────────
+_MODELS_DIR      = ROOT / "models"
+_SNAPSHOT_PATH   = ROOT / "state_snapshot.json"
+_HMM_MAX_AGE_DAYS = 7           # retrain if model file is older than this
+_BAR_BUFFER_SIZE  = 600         # rolling bars kept per symbol (>252 for features)
+_FEATURE_MIN_BARS = 252         # bars needed before HMM inference
+_RETRAIN_DOW      = 0           # Monday = 0 (weekly retrain day)
+_SHUTDOWN_TIMEOUT = 15          # seconds to wait for clean shutdown
+_DASHBOARD_POLL   = 3.0         # seconds between dashboard file-watch refreshes
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# CLI
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="regime-trader",
+        description="HMM volatility-regime trading system.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__,
+    )
+
+    # ── Operating modes (mutually exclusive flags, not --mode sub-command) ───
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--backtest",    action="store_true", help="Walk-forward back-test.")
+    mode.add_argument("--stress-test", dest="stress_test",  action="store_true",
+                      help="Crash / gap / misclassification stress scenarios.")
+    mode.add_argument("--train-only",  dest="train_only",   action="store_true",
+                      help="Train HMM and exit.")
+    mode.add_argument("--dashboard",   action="store_true",
+                      help="Display live state from a running instance.")
+
+    # ── Live modifiers ────────────────────────────────────────────────────────
+    p.add_argument("--dry-run", dest="dry_run", action="store_true",
+                   help="Full pipeline, no orders submitted.")
+
+    # ── Config / symbols ──────────────────────────────────────────────────────
+    p.add_argument("--config",   default="config/settings.yaml",
+                   metavar="PATH", help="Path to settings.yaml.")
+    p.add_argument("--symbols",  nargs="+", metavar="SYM",
+                   help="Override symbol universe from settings.yaml.")
+
+    # ── Date range ────────────────────────────────────────────────────────────
+    p.add_argument("--start",    metavar="DATE",
+                   help="Start date (ISO-8601, e.g. 2019-01-01).")
+    p.add_argument("--end",      metavar="DATE",
+                   help="End date (ISO-8601, e.g. 2024-12-31).")
+
+    # ── Back-test / stress options ────────────────────────────────────────────
+    p.add_argument("--compare",  action="store_true",
+                   help="Include benchmark comparison in back-test output.")
+    p.add_argument("--scenario", default="all",
+                   help="Stress scenario name or 'all' (default).")
+    p.add_argument("--n-sims",   dest="n_sims", type=int, default=100,
+                   help="Monte-Carlo simulation count (default: 100).")
+    p.add_argument("--export",   metavar="DIR",
+                   help="Export CSV results to directory.")
+
+    # ── Verbosity ─────────────────────────────────────────────────────────────
+    p.add_argument("--verbose",  action="store_true",
+                   help="Enable DEBUG-level logging.")
+
+    return p
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Configuration
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def load_config(config_path: str) -> dict:
+    import yaml
+    path = Path(config_path)
+    if not path.exists():
+        path = ROOT / config_path
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Configuration file not found: {config_path}\n"
+            f"Expected at: {path.resolve()}"
+        )
+    with open(path, encoding="utf-8") as fh:
+        config = yaml.safe_load(fh)
+    if not isinstance(config, dict):
+        raise ValueError(f"Invalid configuration file: {config_path}")
+    required = ["broker", "hmm", "strategy", "risk", "backtest"]
+    missing  = [s for s in required if s not in config]
+    if missing:
+        raise ValueError(f"Missing required config sections: {missing}")
+    return config
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# State snapshot  (persist session state across restarts)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _save_snapshot(state: dict, path: Path = _SNAPSHOT_PATH) -> None:
+    """Atomically write state_snapshot.json."""
+    tmp = path.with_suffix(".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2, default=str)
+        tmp.replace(path)
+        logger.debug("State snapshot saved → %s", path)
+    except Exception as exc:
+        logger.error("Failed to save state snapshot: %s", exc)
+
+
+def _load_snapshot(path: Path = _SNAPSHOT_PATH) -> Optional[dict]:
+    """Load state_snapshot.json; return None if absent or corrupt."""
+    if not path.exists():
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        logger.info("Loaded state snapshot from %s  (saved=%s)",
+                    path, data.get("saved_at", "?"))
+        return data
+    except Exception as exc:
+        logger.warning("Could not parse state snapshot: %s", exc)
+        return None
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# HMM model helpers
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _latest_model_path() -> Optional[Path]:
+    """Return the newest *.pkl model in models/, or None."""
+    _MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    pkls = sorted(_MODELS_DIR.glob("hmm_*.pkl"), key=lambda p: p.stat().st_mtime)
+    return pkls[-1].with_suffix("") if pkls else None
+
+
+def _model_is_fresh(base_path: Path) -> bool:
+    """True if the model file is younger than _HMM_MAX_AGE_DAYS."""
+    pkl = Path(f"{base_path}.pkl")
+    if not pkl.exists():
+        return False
+    age = datetime.datetime.utcnow() - datetime.datetime.utcfromtimestamp(pkl.stat().st_mtime)
+    return age.days < _HMM_MAX_AGE_DAYS
+
+
+def _model_save_path() -> str:
+    """Build a timestamped model base path."""
+    ts = datetime.datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+    return str(_MODELS_DIR / f"hmm_{ts}")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Data loading helpers (shared by live + backtest)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _load_bars(
+    symbols:  List[str],
+    start:    Optional[str],
+    end:      Optional[str],
+    config:   dict,
+    verbose:  bool = False,
+) -> pd.DataFrame:
+    """
+    Fetch OHLCV bars from MarketData, falling back to synthetic GBM data.
+    Returns multi-index (symbol, timestamp) or single-index DataFrame.
+    """
+    try:
+        from data.market_data import MarketData
+        md   = MarketData(config)
+        bars = md.get_bars(
+            symbols   = symbols,
+            start     = start,
+            end       = end,
+            timeframe = config.get("broker", {}).get("timeframe", "1Day"),
+        )
+        if verbose:
+            logger.info("Loaded %d bars from MarketData.", len(bars))
+        return bars
+    except Exception as exc:
+        logger.warning("MarketData unavailable (%s) — using synthetic bars.", exc)
+        return _generate_synthetic_bars(symbols, start, end)
+
+
+def _generate_synthetic_bars(
+    symbols: List[str],
+    start:   Optional[str],
+    end:     Optional[str],
+) -> pd.DataFrame:
+    """GBM synthetic OHLCV (mu=10%/yr, sigma=18%/yr, seed=42)."""
+    import numpy as np
+    start_dt = pd.Timestamp(start) if start else pd.Timestamp("2019-01-01")
+    end_dt   = pd.Timestamp(end)   if end   else pd.Timestamp("2024-12-31")
+    dates = pd.bdate_range(start=start_dt, end=end_dt)
+    n     = len(dates)
+    rng   = np.random.default_rng(seed=42)
+    mu    = 0.10 / 252
+    sig   = 0.18 / (252 ** 0.5)
+    lr    = rng.normal(mu - 0.5 * sig**2, sig, size=n)
+    close = 400.0 * np.exp(np.cumsum(lr))
+    dr    = rng.uniform(0.005, 0.015, size=n) * close
+    df0   = pd.DataFrame({
+        "open":   close * np.exp(rng.normal(0, 0.003, n)),
+        "high":   close + dr * 0.6,
+        "low":    close - dr * 0.4,
+        "close":  close,
+        "volume": rng.integers(30_000_000, 100_000_000, n).astype(float),
+    }, index=dates)
+    if len(symbols) == 1:
+        return df0
+    frames = []
+    for sym in symbols:
+        sdf = df0.copy()
+        noise = np.random.default_rng(hash(sym) % 2**32).normal(0, 0.01, n)
+        for col in ("open", "high", "low", "close"):
+            sdf[col] *= 1.0 + np.cumsum(noise) / n
+        sdf.index = pd.MultiIndex.from_tuples(
+            [(sym, ts) for ts in dates], names=["symbol", "timestamp"]
+        )
+        frames.append(sdf)
+    return pd.concat(frames)
+
+
+def _bars_for_symbol(bars: pd.DataFrame, symbol: str) -> pd.DataFrame:
+    """Extract single-symbol DataFrame from multi-index or plain index."""
+    if isinstance(bars.index, pd.MultiIndex):
+        try:
+            return bars.xs(symbol, level="symbol").sort_index()
+        except KeyError:
+            return pd.DataFrame()
+    return bars.sort_index()
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# LiveTrader
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class LiveTrader:
+    """
+    Orchestrates the full live (or paper) trading lifecycle.
+
+    Startup sequence
+    ----------------
+    1. Connect to Alpaca; verify account active.
+    2. Check market hours; wait if pre-market, exit if weekend.
+    3. Load or retrain HMM (stale if > _HMM_MAX_AGE_DAYS).
+    4. Initialise RiskManager + CircuitBreaker from current portfolio.
+    5. Sync PositionTracker against Alpaca's authoritative positions.
+    6. Recover prior session from state_snapshot.json if present.
+    7. Subscribe WebSocket data + trade-update feeds; start daemon threads.
+    8. Log "System online".
+
+    Main loop (per bar close)
+    -------------------------
+    Each incoming bar is pushed onto a queue.Queue by the WebSocket thread;
+    the main thread consumes it and runs the 11-step pipeline.
+
+    Parameters
+    ----------
+    config  : dict
+    dry_run : bool  No orders submitted when True.
+    verbose : bool
+    """
+
+    # ── Construction ──────────────────────────────────────────────────────────
+
+    def __init__(self, config: dict, dry_run: bool = False, verbose: bool = False) -> None:
+        self.config   = config
+        self.dry_run  = dry_run
+        self.verbose  = verbose
+
+        self._broker_cfg   = config.get("broker",   {})
+        self._hmm_cfg      = config.get("hmm",      {})
+        self._strategy_cfg = config.get("strategy", {})
+        self._risk_cfg     = config.get("risk",     {})
+
+        self.symbols: List[str] = self._broker_cfg.get("symbols", ["SPY"])
+
+        # ── Core components (set during startup) ──────────────────────────────
+        self.alpaca_client   = None
+        self.market_data     = None
+        self.feature_eng     = None
+        self.hmm_engine      = None
+        self.hmm_fit_result  = None
+        self.regime_strats   = None   # RegimeStrategies
+        self.orchestrator    = None   # StrategyOrchestrator
+        self.risk_manager    = None
+        self.circuit_breaker = None
+        self.position_tracker = None
+        self.order_executor   = None
+
+        # ── Live state ────────────────────────────────────────────────────────
+        self._bar_queue: queue.Queue = queue.Queue(maxsize=2000)
+        self._shutdown  = threading.Event()
+
+        # Rolling bar buffers: symbol → deque[dict]
+        self._bar_buffers: Dict[str, Deque[dict]] = {
+            sym: collections.deque(maxlen=_BAR_BUFFER_SIZE)
+            for sym in self.symbols
+        }
+
+        # Regime tracking
+        self._current_regime_state = None      # RegimeState | None
+        self._last_regime_name: str = "UNKNOWN"
+        self._regime_history: List[dict]  = []
+
+        # Session counters (restored from snapshot)
+        self._daily_trades       = 0
+        self._daily_open_equity  = 0.0
+        self._weekly_open_equity = 0.0
+        self._peak_equity        = 0.0
+        self._last_train_date: Optional[datetime.date] = None
+        self._session_start = datetime.datetime.utcnow()
+
+        # Feed health
+        self._feed_healthy = True
+        self._last_bar_ts: Optional[pd.Timestamp] = None
+
+        # Dashboard refresh counter
+        self._bar_count = 0
+
+        if dry_run:
+            logger.warning("⚠️  DRY-RUN MODE — signal pipeline active; NO orders will be sent.")
+
+    # ── Startup ───────────────────────────────────────────────────────────────
+
+    def startup(self) -> None:
+        """
+        Full startup sequence (steps 1–8).
+
+        Raises SystemExit on any fatal failure so main() gets a clean exit code.
+        """
+        logger.info("═══ regime-trader startup (%s) ═══",
+                    "DRY-RUN" if self.dry_run else
+                    ("PAPER" if self._broker_cfg.get("paper_trading", True) else "LIVE"))
+
+        # ── 1. Connect + verify account ────────────────────────────────────────
+        logger.info("[1/8] Connecting to Alpaca …")
+        self._init_broker()
+
+        # ── 2. Market hours ────────────────────────────────────────────────────
+        logger.info("[2/8] Checking market hours …")
+        self._check_market_hours()
+
+        # ── 3. Load / train HMM ────────────────────────────────────────────────
+        logger.info("[3/8] Loading HMM model …")
+        self._load_or_train_hmm()
+
+        # ── 4. RiskManager ────────────────────────────────────────────────────
+        logger.info("[4/8] Initialising RiskManager …")
+        self._init_risk_manager()
+
+        # ── 5. PositionTracker sync ────────────────────────────────────────────
+        logger.info("[5/8] Syncing positions from Alpaca …")
+        self.position_tracker.sync()
+
+        # ── 6. Recover snapshot ────────────────────────────────────────────────
+        logger.info("[6/8] Checking for session recovery snapshot …")
+        self._recover_snapshot()
+
+        # ── 7. WebSocket feeds ────────────────────────────────────────────────
+        logger.info("[7/8] Starting WebSocket data + trade-update feeds …")
+        self._start_feeds()
+
+        # ── 8. System online ──────────────────────────────────────────────────
+        self._print_system_state()
+        logger.info("[8/8] ✅  System online — waiting for bars …")
+
+    # ── Main loop ─────────────────────────────────────────────────────────────
+
+    def run(self) -> None:
+        """Block and process bars until _shutdown is set."""
+        refresh_secs = self.config.get("monitoring", {}).get(
+            "dashboard_refresh_seconds", 5
+        )
+
+        while not self._shutdown.is_set():
+            try:
+                bar = self._bar_queue.get(timeout=1.0)
+            except queue.Empty:
+                # No new bar — check feed health, update dashboard on timer
+                self._check_feed_health()
+                continue
+
+            try:
+                self._process_bar(bar)
+            except Exception:
+                logger.exception("Unhandled error in _process_bar — saving state")
+                self._save_snapshot_now()
+                # Continue — don't kill the loop on a single bad bar
+                time.sleep(0.1)
+
+        logger.info("Main loop exited cleanly.")
+
+    # ── Shutdown ──────────────────────────────────────────────────────────────
+
+    def shutdown(self) -> None:
+        """
+        Graceful shutdown:
+        * Close WebSocket connections.
+        * Do NOT close positions (stops remain in place).
+        * Save state_snapshot.json.
+        * Print session summary.
+        """
+        logger.info("Shutting down …")
+        self._shutdown.set()
+
+        # Stop streams
+        if self.market_data is not None:
+            try:
+                self.market_data.stop_stream()
+            except Exception as exc:
+                logger.warning("stop_stream error: %s", exc)
+
+        # Cancel unfilled limit orders (stops stay — they're broker-side)
+        if self.order_executor is not None:
+            try:
+                cancelled = self.order_executor.cancel_all_open_orders()
+                if cancelled:
+                    logger.info("Cancelled %d open orders on shutdown.", len(cancelled))
+            except Exception as exc:
+                logger.warning("cancel_all_open_orders error: %s", exc)
+
+        # Save state
+        self._save_snapshot_now()
+
+        # Session summary
+        self._print_session_summary()
+        logger.info("Shutdown complete.")
+
+    # ── Signal handling ───────────────────────────────────────────────────────
+
+    def install_signal_handlers(self) -> None:
+        """Register SIGINT / SIGTERM handlers that trigger graceful shutdown."""
+        def _handler(signum, frame):  # noqa: ANN001
+            logger.info("Signal %s received — initiating graceful shutdown.", signum)
+            self._shutdown.set()
+
+        signal.signal(signal.SIGINT,  _handler)
+        signal.signal(signal.SIGTERM, _handler)
+
+    # ── Private — startup helpers ─────────────────────────────────────────────
+
+    def _init_broker(self) -> None:
+        from broker.alpaca_client    import build_client_from_settings
+        from broker.order_executor   import OrderExecutor
+        from broker.position_tracker import PositionTracker
+        from data.market_data        import MarketData
+
+        self.alpaca_client = build_client_from_settings(
+            self.config,
+            skip_live_confirmation=False,
+        )
+        if not self.alpaca_client.health_check():
+            logger.error("Alpaca health check FAILED — aborting startup.")
+            sys.exit(1)
+
+        account = self.alpaca_client.get_account()
+        logger.info(
+            "Account: id=%s  status=%s  equity=%.2f  paper=%s",
+            account.get("id", "?"),
+            account.get("status", "?"),
+            account.get("equity", 0),
+            self._broker_cfg.get("paper_trading", True),
+        )
+
+        self.market_data      = MarketData(self.alpaca_client, self.config)
+        self.position_tracker = PositionTracker(self.alpaca_client, self.config)
+        # order_executor wired after risk_manager is ready (step 4)
+
+    def _check_market_hours(self) -> None:
+        clock = self.alpaca_client.get_clock()
+        now   = pd.Timestamp.utcnow()
+        logger.info(
+            "Clock: is_open=%s  next_open=%s  next_close=%s",
+            clock["is_open"],
+            clock.get("next_open", "?"),
+            clock.get("next_close", "?"),
+        )
+        if not clock["is_open"]:
+            next_open = clock.get("next_open")
+            if next_open:
+                wait = (pd.Timestamp(next_open) - now).total_seconds()
+                if wait > 0:
+                    if wait > 3600:
+                        logger.warning(
+                            "Market closed; next open in %.1f hours — consider "
+                            "running --backtest or waiting until market open.",
+                            wait / 3600,
+                        )
+                    else:
+                        logger.info(
+                            "Market opens in %.0f minutes — waiting …", wait / 60
+                        )
+                        self._sleep_until_open(wait)
+            else:
+                logger.warning("Market closed and next_open unknown — proceeding anyway.")
+
+    def _sleep_until_open(self, wait_secs: float) -> None:
+        """Wait until market open, checking shutdown every 30 s."""
+        deadline = time.monotonic() + wait_secs
+        while time.monotonic() < deadline and not self._shutdown.is_set():
+            remaining = deadline - time.monotonic()
+            logger.info("Waiting for market open … %.0f min remaining", remaining / 60)
+            self._shutdown.wait(timeout=min(30.0, remaining))
+
+    def _load_or_train_hmm(self) -> None:
+        from core.hmm_engine        import HMMEngine
+        from core.regime_strategies import RegimeStrategies
+        from data.feature_engineering import FeatureEngineer
+
+        self.feature_eng = FeatureEngineer(self.config)
+        self.hmm_engine  = HMMEngine(self.config.get("hmm", {}))
+
+        base_path = _latest_model_path()
+        loaded    = False
+
+        if base_path and _model_is_fresh(base_path):
+            try:
+                self.hmm_fit_result = self.hmm_engine.load_model(str(base_path))
+                self._last_train_date = datetime.datetime.utcfromtimestamp(
+                    Path(f"{base_path}.pkl").stat().st_mtime
+                ).date()
+                logger.info("Loaded HMM model from %s.pkl  (n_states=%d)",
+                            base_path, self.hmm_fit_result.n_states)
+                loaded = True
+            except Exception as exc:
+                logger.warning("Failed to load cached model: %s — retraining.", exc)
+
+        if not loaded:
+            self._train_hmm()
+
+        # Initialise strategy layer with fitted regime_infos
+        self.regime_strats = RegimeStrategies(self.config, self.symbols)
+        self.regime_strats.initialise(self.hmm_fit_result.regime_infos)
+
+        from core.regime_strategies import StrategyOrchestrator
+        self.orchestrator = StrategyOrchestrator(
+            self.config, self.hmm_fit_result.regime_infos, self.symbols
+        )
+
+    def _train_hmm(self) -> None:
+        """Fetch historical bars, compute features, and fit the HMM."""
+        logger.info("Training HMM on historical data …")
+        min_bars = self._hmm_cfg.get("min_train_bars", 252)
+        # Fetch 2 years + buffer to give the feature windows enough data
+        lookback = max(min_bars + 300, 800)
+        primary  = self.symbols[0]
+
+        try:
+            bar_data = self.market_data.fetch_history(
+                symbols       = [primary],
+                lookback_bars = lookback,
+                timeframe     = self._broker_cfg.get("timeframe", "1Day"),
+            )
+            bars = _bars_for_symbol(bar_data.df, primary)
+        except Exception as exc:
+            logger.error("History fetch failed: %s — using synthetic data.", exc)
+            bars = _bars_for_symbol(
+                _generate_synthetic_bars([primary], None, None), primary
+            )
+
+        if bars.empty or len(bars) < min_bars:
+            logger.error(
+                "Insufficient bars for HMM training: got %d, need %d.",
+                len(bars), min_bars,
+            )
+            sys.exit(1)
+
+        # Build feature matrix
+        fs = self.feature_eng.build_features(bars, symbol=primary)
+        X  = fs.df[self.feature_eng.HMM_FEATURES].dropna()
+
+        if len(X) < min_bars:
+            logger.error(
+                "Feature matrix too short after dropna: %d rows.", len(X)
+            )
+            sys.exit(1)
+
+        logger.info("Fitting HMM on %d bars × %d features …", len(X), len(X.columns))
+        self.hmm_fit_result = self.hmm_engine.fit(X, feature_names=self.feature_eng.HMM_FEATURES)
+
+        # Persist model
+        save_path = _model_save_path()
+        self.hmm_engine.save_model(save_path)
+        self._last_train_date = datetime.date.today()
+        logger.info(
+            "HMM trained: n_states=%d  BIC=%.2f  saved=%s",
+            self.hmm_fit_result.n_states, self.hmm_fit_result.bic, save_path,
+        )
+
+    def _init_risk_manager(self) -> None:
+        from core.risk_manager import RiskManager
+        from broker.order_executor import OrderExecutor
+
+        self.risk_manager    = RiskManager(self.config)
+        self.circuit_breaker = self.risk_manager.circuit_breaker  # already created internally
+        self.order_executor = OrderExecutor(
+            self.alpaca_client, self.risk_manager, self.config
+        )
+
+    def _recover_snapshot(self) -> None:
+        snap = _load_snapshot()
+        if snap is None:
+            logger.info("No state snapshot found — fresh session.")
+            return
+        self._daily_trades       = int(snap.get("daily_trades",       0))
+        self._daily_open_equity  = float(snap.get("daily_open_equity",  0.0))
+        self._weekly_open_equity = float(snap.get("weekly_open_equity", 0.0))
+        self._peak_equity        = float(snap.get("peak_equity",        0.0))
+        self._last_regime_name   = snap.get("current_regime", "UNKNOWN")
+        rd = snap.get("last_train_date")
+        if rd:
+            try:
+                self._last_train_date = datetime.date.fromisoformat(rd)
+            except ValueError:
+                pass
+        logger.info(
+            "Recovered snapshot: regime=%s  daily_trades=%d  peak_equity=%.2f",
+            self._last_regime_name, self._daily_trades, self._peak_equity,
+        )
+
+    def _start_feeds(self) -> None:
+        """Subscribe to bar data and trade-update streams.
+
+        Strategy:
+        - 1Day timeframe  → REST polling every 60 s (no WebSocket needed,
+          avoids Alpaca's 1-connection-per-feed limit on free/paper accounts).
+        - Intraday        → WebSocket with automatic reconnect.
+        - Trade fills     → WebSocket where possible; silently degraded to
+          REST reconciliation on connect-limit errors.
+        """
+        timeframe = self.config.get("broker", {}).get("timeframe", "1Day")
+
+        if timeframe == "1Day":
+            logger.info(
+                "timeframe=1Day: using REST polling (60 s) instead of WebSocket."
+            )
+            self._start_rest_bar_poller()
+        else:
+            # Intraday — use WebSocket
+            def _on_bar(bar: dict) -> None:
+                sym = bar.get("symbol", "")
+                if sym in self.symbols:
+                    try:
+                        self._bar_queue.put_nowait(bar)
+                    except queue.Full:
+                        logger.warning("Bar queue full — dropping bar for %s", sym)
+
+            def _on_quote(q: dict) -> None:
+                pass
+
+            self.market_data.start_stream(
+                symbols  = self.symbols,
+                on_bar   = _on_bar,
+                on_quote = _on_quote,
+            )
+
+        # Fill / trade-update stream — optional; degrade gracefully on error
+        try:
+            self.position_tracker.subscribe_fills(
+                circuit_breaker  = self.circuit_breaker,
+                on_fill_callback = self.order_executor.on_fill,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Trade-update stream unavailable (%s). "
+                "Fill state will be reconciled via REST on each bar.", exc
+            )
+
+    def _start_rest_bar_poller(self) -> None:
+        """Background thread: fetch latest daily bar per symbol via REST every 60 s.
+
+        Pushes normalised bar dicts onto _bar_queue exactly like the WebSocket
+        callback would.  Deduplicates by timestamp so the same bar is never
+        processed twice.
+        """
+        _last_ts: Dict[str, Any] = {}
+
+        def _poll() -> None:
+            while not self._shutdown.is_set():
+                for sym in self.symbols:
+                    try:
+                        bar = self.market_data.get_latest_bar(sym)
+                        if bar is None:
+                            continue
+                        ts = bar.get("timestamp")
+                        if ts is None:
+                            continue
+                        ts = pd.Timestamp(ts)
+                        if _last_ts.get(sym) == ts:
+                            continue  # same bar, skip
+                        _last_ts[sym] = ts
+                        try:
+                            self._bar_queue.put_nowait({
+                                "symbol":    sym,
+                                "timestamp": ts,
+                                "open":      float(bar.get("open",   0)),
+                                "high":      float(bar.get("high",   0)),
+                                "low":       float(bar.get("low",    0)),
+                                "close":     float(bar.get("close",  0)),
+                                "volume":    float(bar.get("volume", 0)),
+                            })
+                            logger.debug("REST poll: new bar for %s @ %s", sym, ts)
+                        except queue.Full:
+                            logger.warning("Bar queue full — dropping REST bar for %s", sym)
+                    except Exception as exc:
+                        logger.warning("REST poll error for %s: %s", sym, exc)
+                # wait 60 s (interruptible by shutdown event)
+                self._shutdown.wait(60.0)
+
+        t = threading.Thread(target=_poll, name="rest-bar-poller", daemon=True)
+        t.start()
+        logger.info(
+            "REST bar poller started — polling %d symbols every 60 s.",
+            len(self.symbols),
+        )
+
+    # ── Private — bar processing pipeline (11 steps) ─────────────────────────
+
+    def _process_bar(self, bar: dict) -> None:
+        """
+        Full per-bar pipeline.  Called on the main thread for every WebSocket bar.
+
+        Steps
+        -----
+        1.  Append bar to rolling buffer.
+        2.  Compute features (no-lookahead, rolling window).
+        3.  Forward-algorithm HMM prediction.
+        4.  Regime stability check (3-bar persistence, inside HMMEngine).
+        5.  Flicker-rate check → uncertainty mode flag.
+        6.  Generate signals via StrategyOrchestrator.
+        7.  For each signal: validate → execute (or log rejection).
+        8.  Update trailing stops per new regime.
+        9.  Circuit-breaker check.
+        10. Dashboard refresh.
+        11. Weekly retrain check.
+        """
+        sym       = bar.get("symbol", "")
+        ts        = bar.get("timestamp", pd.Timestamp.utcnow())
+        close     = float(bar.get("close", 0))
+
+        if not sym or close <= 0:
+            return
+
+        self._last_bar_ts = pd.Timestamp(ts)
+        self._feed_healthy = True
+
+        # ── 1. Buffer ─────────────────────────────────────────────────────────
+        self._bar_buffers[sym].append(bar)
+        buf_len = len(self._bar_buffers[sym])
+
+        # Update price in PositionTracker
+        self.position_tracker.update_prices({sym: close})
+        self.position_tracker.increment_holding_bars(sym)
+
+        # Not enough bars yet for features
+        if buf_len < _FEATURE_MIN_BARS:
+            if buf_len % 50 == 0:
+                logger.info(
+                    "Warming up bar buffer for %s: %d/%d",
+                    sym, buf_len, _FEATURE_MIN_BARS,
+                )
+            return
+
+        # ── 2. Features ───────────────────────────────────────────────────────
+        try:
+            bars_df  = self._buffer_to_df(sym)
+            fs       = self.feature_eng.build_features(bars_df, symbol=sym)
+            feat_df  = fs.df[self.feature_eng.HMM_FEATURES].dropna()
+        except Exception as exc:
+            logger.warning("Feature computation failed for %s: %s", sym, exc)
+            return
+
+        if len(feat_df) < 2:
+            return
+
+        # ── 3. HMM prediction (forward algorithm — no lookahead) ─────────────
+        try:
+            regime_states = self.hmm_engine.predict_regime_filtered(feat_df)
+            regime_state  = regime_states[-1]   # current bar only
+        except Exception as exc:
+            logger.warning(
+                "HMM prediction error for %s: %s — holding regime %s",
+                sym, exc, self._last_regime_name,
+            )
+            return   # hold regime; keep stops active
+
+        # ── 4. Stability & ── 5. Flicker (built into HMMEngine) ──────────────
+        is_confirmed  = regime_state.is_confirmed
+        is_flickering = self.hmm_engine.is_flickering()
+        regime_name   = str(getattr(regime_state.label, "value", regime_state.label))
+
+        # Track regime changes for position metadata
+        if regime_name != self._last_regime_name:
+            logger.info(
+                "Regime change: %s → %s  (confirmed=%s  prob=%.3f)",
+                self._last_regime_name, regime_name,
+                is_confirmed, regime_state.probability,
+            )
+            self._last_regime_name = regime_name
+            self._regime_history.append({
+                "timestamp": str(pd.Timestamp.utcnow()),
+                "regime":    regime_name,
+                "confirmed": is_confirmed,
+                "prob":      regime_state.probability,
+            })
+
+        self.position_tracker.update_regime(sym, regime_name)
+        self._current_regime_state = regime_state
+
+        # Only generate trading signals on confirmed, non-flickering bars
+        if not is_confirmed:
+            logger.debug("%s regime not yet confirmed — skipping signals.", sym)
+        else:
+            # ── 6. Signals ────────────────────────────────────────────────────
+            bars_by_sym = {sym: self._buffer_to_df(sym)}
+            try:
+                signals = self.orchestrator.generate_signals(
+                    symbols        = [sym],
+                    bars_by_symbol = bars_by_sym,
+                    regime_state   = regime_state,
+                    is_flickering  = is_flickering,
+                )
+            except Exception as exc:
+                logger.warning("Signal generation failed for %s: %s", sym, exc)
+                signals = []
+
+            # ── 7. Risk validation + order execution ──────────────────────────
+            if signals:
+                self._execute_signals(signals, regime_state)
+
+        # ── 8. Trailing stops ─────────────────────────────────────────────────
+        self._update_trailing_stops(sym, close, regime_state if is_confirmed else None)
+
+        # ── 9. Circuit-breaker check ─────────────────────────────────────────
+        self._check_circuit_breaker(regime_name)
+
+        # ── 10. Dashboard refresh ─────────────────────────────────────────────
+        self._bar_count += 1
+        if self._bar_count % 5 == 0:
+            self._refresh_dashboard()
+
+        # ── 11. Weekly retrain check ─────────────────────────────────────────
+        if self._should_retrain():
+            self._retrain_weekly()
+
+    def _execute_signals(self, signals, regime_state) -> None:
+        """
+        Steps 7a-c: validate each signal → submit / log rejection.
+        """
+        positions   = self.position_tracker.get_notionals()
+        metrics     = self.position_tracker.get_metrics()
+        nav         = metrics.total_nav
+        price_hist  = None   # TODO: wire price history from MarketData cache
+
+        port_state = self.position_tracker.build_portfolio_state(
+            circuit_breaker = self.circuit_breaker,
+            flicker_rate    = (
+                self.hmm_engine.get_regime_flicker_rate()
+                if hasattr(self.hmm_engine, "get_regime_flicker_rate") else 0.0
+            ),
+            daily_trades    = self._daily_trades,
+            price_history   = price_hist,
+            regime_name     = self._last_regime_name,
+        )
+
+        # Current mid-prices for order sizing
+        try:
+            current_prices = self.market_data.get_latest_prices(
+                [s.symbol for s in signals]
+            )
+        except Exception:
+            current_prices = {s.symbol: s.entry_price for s in signals}
+
+        for sig in signals:
+            try:
+                decision = self.risk_manager.validate_signal(sig, port_state)
+            except Exception as exc:
+                logger.error("validate_signal error for %s: %s", sig.symbol, exc)
+                continue
+
+            if not decision.approved:
+                logger.info(
+                    "REJECTED  %s  reason=%s  (%s)",
+                    sig.symbol,
+                    getattr(decision.rejection_code, "value", decision.rejection_code),
+                    decision.rejection_reason or "",
+                )
+                continue
+
+            if decision.modifications:
+                logger.info(
+                    "MODIFIED  %s  changes=%s",
+                    sig.symbol, "; ".join(decision.modifications),
+                )
+
+            final_sig = decision.modified_signal or sig
+
+            if self.dry_run:
+                logger.info(
+                    "DRY-RUN  would submit: %s %s  size_pct=%.2f  lev=%.2f",
+                    final_sig.direction, final_sig.symbol,
+                    final_sig.position_size_pct, final_sig.leverage,
+                )
+                continue
+
+            try:
+                records = self.order_executor.execute_signal(
+                    signal            = final_sig,
+                    current_prices    = current_prices,
+                    current_positions = positions,
+                    portfolio_nav     = nav,
+                )
+                if records:
+                    self._daily_trades += len(records)
+                    for rec in records:
+                        logger.info(
+                            "ORDER  %s %s  qty=%.4f  type=%s  trade_id=%.8s…",
+                            rec.side, rec.symbol, rec.quantity,
+                            rec.order_type, rec.trade_id,
+                        )
+                        # Tag position with regime at entry
+                        self.position_tracker.set_regime_at_entry(
+                            rec.symbol, self._last_regime_name
+                        )
+            except Exception as exc:
+                logger.error("Order execution error for %s: %s", sig.symbol, exc)
+
+    def _update_trailing_stops(
+        self,
+        symbol:       str,
+        current_price: float,
+        regime_state,
+    ) -> None:
+        """
+        Tighten stops when regime shifts to high-vol or when price extends.
+
+        Rules
+        -----
+        * High-vol regime → stop = max(current_stop, price × 0.95).
+        * Low-vol regime  → stop = max(current_stop, price − 3 × ATR).
+          (ATR not available here; use a conservative 1.5% proxy.)
+        * Only tighten — OrderExecutor.modify_stop enforces the rule.
+        """
+        pos = self.position_tracker.positions.get(symbol)
+        if pos is None or pos.qty <= 0:
+            return
+
+        from core.hmm_engine import VolRegime
+
+        if regime_state is not None:
+            vol_regime = regime_state.vol_regime
+            if vol_regime == VolRegime.HIGH:
+                proposed = round(current_price * 0.95, 2)
+            else:
+                proposed = round(current_price * 0.985, 2)   # 1.5% trailing proxy
+        else:
+            proposed = round(current_price * 0.985, 2)
+
+        current_stop = pos.stop_price or 0.0
+        if proposed > current_stop and not self.dry_run:
+            ok = self.order_executor.modify_stop(symbol, proposed)
+            if ok:
+                self.position_tracker.set_stop_price(symbol, proposed)
+                logger.debug(
+                    "Trailing stop tightened: %s  %.4f → %.4f",
+                    symbol, current_stop, proposed,
+                )
+
+    def _check_circuit_breaker(self, regime_name: str) -> None:
+        """
+        Build a fresh PortfolioState and run CircuitBreaker.update().
+
+        If a halt fires, close_all_positions is triggered via the callback.
+        """
+        try:
+            port_state = self.position_tracker.build_portfolio_state(
+                circuit_breaker = self.circuit_breaker,
+                flicker_rate    = 0.0,
+                daily_trades    = self._daily_trades,
+                regime_name     = regime_name,
+            )
+
+            def _force_close(positions):
+                if not self.dry_run:
+                    logger.critical(
+                        "CIRCUIT BREAKER HALT — closing all positions!"
+                    )
+                    self.order_executor.close_all_positions()
+                else:
+                    logger.warning("DRY-RUN: circuit-breaker halt would close all positions.")
+
+            event = self.circuit_breaker.update(port_state, force_close_callback=_force_close)
+            if event:
+                logger.warning(
+                    "Circuit-breaker event: %s → %s",
+                    event.breaker_type.value, event.action_taken,
+                )
+        except Exception as exc:
+            logger.error("Circuit-breaker check failed: %s", exc)
+
+    def _should_retrain(self) -> bool:
+        """True on Monday after market open if model is > _HMM_MAX_AGE_DAYS old."""
+        today = datetime.date.today()
+        if today.weekday() != _RETRAIN_DOW:
+            return False
+        if self._last_train_date is None:
+            return True
+        age = (today - self._last_train_date).days
+        return age >= _HMM_MAX_AGE_DAYS
+
+    def _retrain_weekly(self) -> None:
+        """Retrain HMM in a background thread so the main loop doesn't stall."""
+        logger.info("Weekly HMM retrain triggered …")
+
+        def _do_retrain():
+            try:
+                self._train_hmm()
+                self.regime_strats.update_regime_infos(self.hmm_fit_result.regime_infos)
+                # Rebuild orchestrator with new regime_infos
+                from core.regime_strategies import StrategyOrchestrator
+                self.orchestrator = StrategyOrchestrator(
+                    self.config, self.hmm_fit_result.regime_infos, self.symbols
+                )
+                logger.info("Weekly retrain complete — regime map updated.")
+            except Exception as exc:
+                logger.error("Weekly retrain failed: %s — keeping current model.", exc)
+
+        t = threading.Thread(target=_do_retrain, daemon=True, name="hmm-retrain")
+        t.start()
+
+    # ── Private — feed health ─────────────────────────────────────────────────
+
+    def _check_feed_health(self) -> None:
+        """
+        Called each second when no bar arrives.  After 5 minutes of silence
+        pause signal generation (keeps stops active — they live in Alpaca).
+        """
+        if self._last_bar_ts is None:
+            return
+        gap = (pd.Timestamp.utcnow() - self._last_bar_ts).total_seconds()
+        if gap > 300 and self._feed_healthy:
+            logger.warning(
+                "No bar received for %.0f s — pausing signal generation; stops remain active.",
+                gap,
+            )
+            self._feed_healthy = False
+        elif gap <= 120 and not self._feed_healthy:
+            logger.info("Bar feed resumed after %.0f s gap.", gap)
+            self._feed_healthy = True
+
+    # ── Private — helpers ─────────────────────────────────────────────────────
+
+    def _buffer_to_df(self, symbol: str) -> pd.DataFrame:
+        """Convert a symbol's bar deque into a DataFrame indexed by timestamp."""
+        bars_list = list(self._bar_buffers[symbol])
+        df = pd.DataFrame(bars_list)
+        # Normalise column names
+        if "timestamp" in df.columns:
+            df = df.set_index("timestamp").sort_index()
+        elif df.index.name != "timestamp":
+            df.index.name = "timestamp"
+        for col in ("open", "high", "low", "close", "volume"):
+            if col in df.columns:
+                df[col] = df[col].astype(float)
+        return df
+
+    def _refresh_dashboard(self) -> None:
+        """Write/update the dashboard; fall back gracefully if stub."""
+        try:
+            from monitoring.dashboard import Dashboard
+            dash = Dashboard(self.config)
+            metrics = self.position_tracker.get_metrics()
+            dash.update(
+                regime     = self._last_regime_name,
+                nav        = metrics.total_nav,
+                positions  = metrics.positions,
+                cb_level   = self.circuit_breaker.level.value,
+                bar_count  = self._bar_count,
+                dry_run    = self.dry_run,
+            )
+        except (ImportError, NotImplementedError):
+            pass   # dashboard not yet implemented — silent
+        except Exception as exc:
+            logger.debug("Dashboard refresh error: %s", exc)
+
+    def _save_snapshot_now(self) -> None:
+        metrics = None
+        try:
+            metrics = self.position_tracker.get_metrics() if self.position_tracker else None
+        except Exception:
+            pass
+        state = {
+            "saved_at":           datetime.datetime.utcnow().isoformat(),
+            "session_start":      self._session_start.isoformat(),
+            "current_regime":     self._last_regime_name,
+            "daily_trades":       self._daily_trades,
+            "daily_open_equity":  self._daily_open_equity,
+            "weekly_open_equity": self._weekly_open_equity,
+            "peak_equity":        self._peak_equity,
+            "last_train_date":    str(self._last_train_date) if self._last_train_date else None,
+            "regime_history":     self._regime_history[-50:],   # last 50 changes
+            "dry_run":            self.dry_run,
+            "total_nav":          metrics.total_nav  if metrics else 0.0,
+            "open_positions":     list(metrics.positions.keys()) if metrics else [],
+        }
+        _save_snapshot(state)
+
+    def _print_system_state(self) -> None:
+        metrics = self.position_tracker.get_metrics() if self.position_tracker else None
+        cb_lvl  = self.circuit_breaker.level.value if self.circuit_breaker else "N/A"
+        n_pos   = len(metrics.positions) if metrics else 0
+        nav     = metrics.total_nav if metrics else 0.0
+        logger.info(
+            "═══ System state ═══\n"
+            "  Symbols       : %s\n"
+            "  Mode          : %s\n"
+            "  HMM states    : %d\n"
+            "  Last regime   : %s\n"
+            "  NAV           : $%.2f\n"
+            "  Open positions: %d\n"
+            "  Circuit breaker: %s",
+            self.symbols,
+            "DRY-RUN" if self.dry_run else
+            ("PAPER" if self._broker_cfg.get("paper_trading", True) else "LIVE"),
+            self.hmm_fit_result.n_states if self.hmm_fit_result else 0,
+            self._last_regime_name,
+            nav, n_pos, cb_lvl,
+        )
+
+    def _print_session_summary(self) -> None:
+        duration = datetime.datetime.utcnow() - self._session_start
+        metrics  = None
+        try:
+            metrics = self.position_tracker.get_metrics() if self.position_tracker else None
+        except Exception:
+            pass
+        nav    = metrics.total_nav  if metrics else 0.0
+        unpl   = metrics.unrealised_pl if metrics else 0.0
+        logger.info(
+            "═══ Session summary ═══\n"
+            "  Duration     : %s\n"
+            "  Bars processed: %d\n"
+            "  Daily trades : %d\n"
+            "  Final NAV    : $%.2f\n"
+            "  Unrealised P&L: $%.2f\n"
+            "  Final regime : %s",
+            str(duration).split(".")[0],
+            self._bar_count,
+            self._daily_trades,
+            nav, unpl,
+            self._last_regime_name,
+        )
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Mode entry points
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def run_live(config: dict, args: argparse.Namespace) -> None:
+    """
+    Full live / paper trading loop.
+
+    Validates env vars → startup → install signal handlers →
+    block on main loop → shutdown on KeyboardInterrupt / SIGTERM.
+    """
+    paper = config.get("broker", {}).get("paper_trading", True)
+
+    # Validate required env vars
+    missing = [v for v in ("ALPACA_API_KEY", "ALPACA_SECRET_KEY") if not os.environ.get(v)]
+    if missing:
+        logger.error(
+            "Missing environment variables: %s\n"
+            "Copy .env.example to .env and fill in your credentials.",
+            missing,
+        )
+        sys.exit(1)
+
+    trader = LiveTrader(
+        config  = config,
+        dry_run = args.dry_run,
+        verbose = args.verbose,
+    )
+    trader.install_signal_handlers()
+
+    try:
+        trader.startup()
+        trader.run()
+    except SystemExit:
+        raise
+    except KeyboardInterrupt:
+        pass
+    except Exception:
+        logger.exception("Fatal error in live loop — saving state.")
+        trader._save_snapshot_now()
+        raise
+    finally:
+        trader.shutdown()
+
+
+def run_train_only(config: dict, args: argparse.Namespace) -> None:
+    """Train (or retrain) the HMM from historical data and exit."""
+    symbols = config["broker"]["symbols"]
+    logger.info("train-only mode: symbols=%s", symbols)
+
+    from data.feature_engineering import FeatureEngineer
+    from core.hmm_engine           import HMMEngine
+
+    feature_eng = FeatureEngineer(config)
+    hmm         = HMMEngine(config.get("hmm", {}))
+    min_bars    = config.get("hmm", {}).get("min_train_bars", 252)
+    primary     = symbols[0]
+
+    bars = _load_bars([primary], args.start, args.end, config, verbose=args.verbose)
+    sym_bars = _bars_for_symbol(bars, primary)
+
+    if len(sym_bars) < min_bars:
+        logger.error("Need ≥ %d bars; got %d.", min_bars, len(sym_bars))
+        sys.exit(1)
+
+    fs = feature_eng.build_features(sym_bars, symbol=primary)
+    X  = fs.df[feature_eng.HMM_FEATURES].dropna()
+
+    logger.info("Fitting HMM: %d bars × %d features …", len(X), len(X.columns))
+    result = hmm.fit(X, feature_names=feature_eng.HMM_FEATURES)
+
+    save_path = _model_save_path()
+    hmm.save_model(save_path)
+
+    logger.info(
+        "✅  Training complete: n_states=%d  BIC=%.2f  saved=%s",
+        result.n_states, result.bic, save_path,
+    )
+    for ri in result.regime_infos:
+        logger.info(
+            "  state=%d  label=%-14s  vol=%.4f  ret=%.4f  tier=%s",
+            ri.regime_id,
+            getattr(ri.regime_name, "value", str(ri.regime_name)),
+            ri.expected_volatility,
+            ri.expected_return,
+            ri.vol_regime.value,
+        )
+
+
+def run_dashboard(config: dict, args: argparse.Namespace) -> None:
+    """
+    Attach to a running instance by polling state_snapshot.json.
+
+    Falls back to a simple log-style print if monitoring.dashboard is a stub.
+    """
+    logger.info("Dashboard mode — polling %s (Ctrl+C to exit)", _SNAPSHOT_PATH)
+    try:
+        from monitoring.dashboard import Dashboard
+        dash = Dashboard(config)
+        while True:
+            snap = _load_snapshot()
+            if snap:
+                dash.render_snapshot(snap)
+            time.sleep(_DASHBOARD_POLL)
+    except (ImportError, NotImplementedError):
+        _fallback_dashboard_loop()
+    except KeyboardInterrupt:
+        pass
+
+
+def _fallback_dashboard_loop() -> None:
+    """Simple snapshot pretty-printer when monitoring.dashboard is a stub."""
+    import shutil
+    cols = shutil.get_terminal_size().columns
+    try:
+        while True:
+            snap = _load_snapshot()
+            if snap:
+                print("─" * cols)
+                print(f"  regime-trader  |  {snap.get('saved_at','?')[:19]} UTC")
+                print("─" * cols)
+                print(f"  Regime        : {snap.get('current_regime','?')}")
+                print(f"  NAV           : ${snap.get('total_nav',0):>12,.2f}")
+                print(f"  Positions     : {snap.get('open_positions',[])}")
+                print(f"  Daily trades  : {snap.get('daily_trades',0)}")
+                print(f"  Peak equity   : ${snap.get('peak_equity',0):>12,.2f}")
+                print(f"  Mode          : {'DRY-RUN' if snap.get('dry_run') else 'TRADING'}")
+                print()
+            else:
+                print(f"  Waiting for state snapshot at {_SNAPSHOT_PATH} …")
+            time.sleep(_DASHBOARD_POLL)
+    except KeyboardInterrupt:
+        pass
+
+
+def run_backtest(config: dict, args: argparse.Namespace) -> None:
+    """Walk-forward backtester with optional benchmark comparison."""
+    from backtest.backtester  import Backtester
+    from backtest.performance import PerformanceAnalyzer
+
+    symbols = config["broker"]["symbols"]
+    logger.info("Backtest: symbols=%s  start=%s  end=%s  compare=%s",
+                symbols, args.start, args.end, args.compare)
+
+    bars = _load_bars(symbols, args.start, args.end, config, verbose=args.verbose)
+
+    min_req    = config["backtest"]["train_window"] + config["backtest"]["test_window"]
+    primary    = _bars_for_symbol(bars, symbols[0])
+    primary_n  = len(primary) if not primary.empty else len(bars)
+    if primary_n < min_req:
+        logger.error("Need ≥ %d bars; got %d.", min_req, primary_n)
+        sys.exit(1)
+
+    logger.info("Loaded %d bars for %s.", primary_n, symbols[0])
+
+    backtester = Backtester(config, symbols)
+    result     = backtester.run(bars, verbose=args.verbose, run_benchmarks=args.compare)
+
+    perf     = PerformanceAnalyzer(config)
+    nav_s    = result.combined_nav
+    regime_s = (
+        result.regime_history.set_index("timestamp")["regime"]
+        if not result.regime_history.empty else None
+    )
+    perf_obj = perf.analyze(nav_series=nav_s, trade_log=result.all_trades,
+                            regime_series=regime_s)
+    perf.print_summary(perf_obj)
+
+    if args.compare and result.benchmark_results:
+        perf.print_benchmark_comparison(result.benchmark_results)
+
+    if args.export:
+        out = Path(args.export)
+        out.mkdir(parents=True, exist_ok=True)
+        perf.export_csv(perf_obj, result.all_trades, result.regime_history, str(out))
+        logger.info("Results exported to %s", out.resolve())
+
+    if args.stress_test:
+        logger.info("Running post-backtest stress tests …")
+        from backtest.stress_test import StressTester
+        tester  = StressTester(config, symbols)
+        single  = (bars if not isinstance(bars.index, pd.MultiIndex)
+                   else _bars_for_symbol(bars, symbols[0]).reset_index())
+        crash   = tester.run_crash_injection_montecarlo(
+            bars=single, n_sims=args.n_sims, verbose=args.verbose,
+        )
+        print(crash.summary())
+
+    logger.info("Backtest complete.")
+
+
+def run_stress(config: dict, args: argparse.Namespace) -> None:
+    """Comprehensive stress-test suite."""
+    from backtest.stress_test import StressTester
+
+    symbols  = config["broker"]["symbols"]
+    bars     = _load_bars(symbols, args.start, args.end, config, verbose=args.verbose)
+    if isinstance(bars.index, pd.MultiIndex):
+        bars = _bars_for_symbol(bars, symbols[0]).sort_index()
+
+    tester   = StressTester(config, symbols)
+    scenario = (args.scenario or "all").upper()
+    logger.info("Stress test: scenario=%s  symbols=%s", scenario, symbols)
+
+    if scenario == "ALL":
+        print("\n═══ REGIME-TRADER — COMPREHENSIVE STRESS TEST SUITE ═══\n")
+        results = tester.run_all_stress_tests(bars, verbose=args.verbose)
+        tester.print_all_reports(results)
+        print("\n── Named Scenarios ──")
+        for label, res in tester.run_all_scenarios(bars).items():
+            print(f"  {label:<26}  max_dd={res.max_drawdown:>+.2%}"
+                  f"  triggers={len(res.risk_triggers_hit)}")
+    elif scenario == "CRASH_INJECTION_MC":
+        print(tester.run_crash_injection_montecarlo(bars, n_sims=args.n_sims,
+                                                     verbose=args.verbose).summary())
+    elif scenario == "GAP_RISK":
+        print(tester.run_gap_risk_test(bars, verbose=args.verbose).summary())
+    elif scenario == "MISCLASSIFICATION":
+        print(tester.run_misclassification_test(bars, verbose=args.verbose).summary())
+    elif scenario in tester.SCENARIOS:
+        res = tester.run_scenario(bars, scenario, verbose=args.verbose)
+        print(f"\nScenario : {res.scenario.label}")
+        print(f"  Max DD        : {res.max_drawdown:>+.2%}")
+        print(f"  DD duration   : {res.drawdown_duration_days} bars")
+        print(f"  Recovery      : {res.recovery_days or 'N/A'} bars")
+        print(f"  Risk triggers : {res.risk_triggers_hit or 'None'}")
+    else:
+        logger.error("Unknown scenario '%s'.", args.scenario)
+        sys.exit(1)
+
+    if args.export:
+        Path(args.export).mkdir(parents=True, exist_ok=True)
+        logger.info("Stress export to %s (summary above)", args.export)
+
+    logger.info("Stress test complete.")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Logging setup
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _setup_logging(verbose: bool) -> logging.Logger:
+    """Configure logging; use monitoring.logger if available."""
+    level = logging.DEBUG if verbose else logging.INFO
+    try:
+        from monitoring.logger import get_logger
+        return get_logger("main", level=level)
+    except (ImportError, NotImplementedError):
+        pass
+
+    logging.basicConfig(
+        level   = level,
+        format  = "%(asctime)s  %(levelname)-8s  %(name)-20s  %(message)s",
+        datefmt = "%Y-%m-%d %H:%M:%S",
+        handlers = [logging.StreamHandler(sys.stdout)],
+    )
+    # Reduce noise from third-party libraries
+    for noisy in ("urllib3", "websocket", "alpaca", "hpack", "httpx"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+    return logging.getLogger("regime-trader")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Entry point
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def main() -> None:
+    """
+    Application entry point.
+
+    1. Load .env (API keys / secrets).
+    2. Parse CLI arguments.
+    3. Configure logging.
+    4. Load + validate settings.yaml.
+    5. Apply --symbols override.
+    6. Live-trading confirmation gate (when paper_trading=false).
+    7. Dispatch to the appropriate mode.
+    """
+    # Force UTF-8 stdout/stderr so Rich box-drawing chars work on Windows cp1252
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+    load_dotenv()
+
+    parser = build_arg_parser()
+    args   = parser.parse_args()
+
+    # ── Logging ───────────────────────────────────────────────────────────────
+    global logger
+    logger = _setup_logging(args.verbose)
+    logger.info("─── regime-trader starting ───")
+
+    # ── Config ────────────────────────────────────────────────────────────────
+    try:
+        config = load_config(args.config)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    # ── Symbol override ───────────────────────────────────────────────────────
+    if args.symbols:
+        config["broker"]["symbols"] = [s.upper() for s in args.symbols]
+        logger.info("Symbol override: %s", config["broker"]["symbols"])
+
+    # ── Offline modes (no broker connection needed) ───────────────────────────
+    if args.backtest:
+        try:
+            run_backtest(config, args)
+        except KeyboardInterrupt:
+            logger.info("Backtest interrupted.")
+        logger.info("─── regime-trader exiting ───")
+        return
+
+    if args.stress_test:
+        try:
+            run_stress(config, args)
+        except KeyboardInterrupt:
+            logger.info("Stress test interrupted.")
+        logger.info("─── regime-trader exiting ───")
+        return
+
+    if args.dashboard:
+        run_dashboard(config, args)
+        logger.info("─── regime-trader exiting ───")
+        return
+
+    if args.train_only:
+        try:
+            run_train_only(config, args)
+        except Exception as exc:
+            logger.exception("train-only failed: %s", exc)
+            sys.exit(1)
+        logger.info("─── regime-trader exiting ───")
+        return
+
+    # ── Live mode — safety gate for real-money trading ────────────────────────
+    paper = config.get("broker", {}).get("paper_trading", True)
+    if not paper and not args.dry_run:
+        logger.warning(
+            "⚠️  LIVE TRADING MODE — paper_trading=false in settings.yaml"
+        )
+        try:
+            ans = input("\nType 'CONFIRM LIVE' to proceed with real-money trading: ")
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans.strip() != "CONFIRM LIVE":
+            print("Aborted — set paper_trading: true or type the confirmation string.")
+            sys.exit(0)
+
+    # ── Live loop ─────────────────────────────────────────────────────────────
+    try:
+        run_live(config, args)
+    except KeyboardInterrupt:
+        logger.info("Interrupted by user.")
+    except Exception:
+        logger.exception("Fatal unhandled error.")
+        sys.exit(1)
+
+    logger.info("─── regime-trader exiting ───")
+
+
+if __name__ == "__main__":
+    main()

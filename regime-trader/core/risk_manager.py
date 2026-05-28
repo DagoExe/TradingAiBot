@@ -1,0 +1,1465 @@
+"""
+core/risk_manager.py
+====================
+Position sizing, leverage enforcement, and drawdown-based circuit breakers.
+
+DESIGN PHILOSOPHY
+-----------------
+The risk manager operates INDEPENDENTLY of the HMM.
+Even if the HMM fails completely, circuit breakers catch drawdowns based on
+actual P&L.  This is defense-in-depth: two completely orthogonal systems
+protect the portfolio.
+
+The risk manager has ABSOLUTE VETO POWER over any signal.
+
+Architecture
+------------
+RiskManager.validate_signal(signal, portfolio_state) → RiskDecision
+
+Validation pipeline (in strict order):
+  1. Circuit-breaker level  →  HALT = unconditional rejection
+  2. Daily trade count      →  hard cap from settings.yaml
+  3. Stop-loss presence     →  every position MUST have one
+  4. Position sizing        →  (NAV × 1%) / |entry - stop|
+  5. Gap-risk cap           →  3× stop gap ≤ 2% portfolio overnight
+  6. Leverage rules         →  1.25× only in low-vol, not under stress
+  7. Portfolio limits       →  exposure, single-position, sector, concurrent
+  8. Correlation check      →  60-day rolling vs existing positions
+  9. Order validation       →  buying power, bid-ask spread, duplicate guard
+  10. REDUCE scaling        →  ×0.50 when circuit breaker is in REDUCE mode
+  11. Minimum-size guard    →  $100 floor
+
+Portfolio-level limits (from settings.yaml)
+--------------------------------------------
+max_exposure         0.80     Total gross market exposure / NAV
+max_single_position  0.15     Any single symbol / NAV
+max_correlated       0.30     Sector bucket / NAV
+max_concurrent       5        Open positions at any time
+max_daily_trades     20       New orders per calendar day
+max_leverage         1.25     Gross notional / NAV
+
+Circuit breakers (fire on actual P&L, independent of regime)
+-------------------------------------------------------------
+daily_dd_reduce  2%  → size ×0.50 rest of day
+daily_dd_halt    3%  → close ALL, halt rest of day
+weekly_dd_reduce 5%  → size ×0.50 rest of week
+weekly_dd_halt   7%  → close ALL, halt rest of week
+peak_dd_halt    10%  → halt ALL, write trading_halted.lock
+
+Every trigger is logged with:  breaker type, actual DD, equity,
+positions closed, HMM regime at time.
+
+Position sizing
+---------------
+shares = (NAV × max_risk_per_trade) / |entry_price - stop_loss|
+
+Gap-risk overnight cap (3× assumption):
+  overnight_shares = (NAV × 0.02) / (3 × |entry_price - stop_loss|)
+  final = min(shares, overnight_shares)
+
+Correlation checks
+------------------
+Uses 60-day rolling price returns for each existing position.
+correlation > 0.85  → reject trade
+correlation > 0.70  → reduce size ×0.50
+
+Duplicate guard
+---------------
+Same (symbol, direction) within 60 seconds → rejected.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import datetime
+import logging
+import os
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+
+logger = logging.getLogger(__name__)
+
+# Path to the manual-deletion lock file written on peak-DD halt
+_HALT_LOCK_FILE = Path("trading_halted.lock")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Enums
+# ─────────────────────────────────────────────────────────────────────────────
+
+class CircuitBreakerLevel(str, Enum):
+    """
+    Escalating circuit-breaker severity levels.
+
+    NONE         Normal operation — no restrictions.
+    REDUCE_DAILY   Daily DD > daily_dd_reduce — half-size for rest of day.
+    HALT_DAILY     Daily DD > daily_dd_halt   — close all, halt rest of day.
+    REDUCE_WEEKLY  Weekly DD > weekly_dd_reduce — half-size for rest of week.
+    HALT_WEEKLY    Weekly DD > weekly_dd_halt   — close all, halt rest of week.
+    HALT_ALL       Peak DD  > max_dd_from_peak  — full halt + lock file.
+    """
+    NONE           = "NONE"
+    REDUCE_DAILY   = "REDUCE_DAILY"
+    HALT_DAILY     = "HALT_DAILY"
+    REDUCE_WEEKLY  = "REDUCE_WEEKLY"
+    HALT_WEEKLY    = "HALT_WEEKLY"
+    HALT_ALL       = "HALT_ALL"
+
+
+class RejectionReason(str, Enum):
+    """Structured reason codes for RiskDecision.rejection_reason."""
+    CIRCUIT_BREAKER          = "CIRCUIT_BREAKER"
+    DAILY_TRADE_LIMIT        = "DAILY_TRADE_LIMIT"
+    NO_STOP_LOSS             = "NO_STOP_LOSS"
+    POSITION_TOO_SMALL       = "POSITION_TOO_SMALL"
+    INSUFFICIENT_BUYING_POWER = "INSUFFICIENT_BUYING_POWER"
+    MAX_EXPOSURE_EXCEEDED    = "MAX_EXPOSURE_EXCEEDED"
+    MAX_SINGLE_POSITION      = "MAX_SINGLE_POSITION"
+    MAX_SECTOR_EXPOSURE      = "MAX_SECTOR_EXPOSURE"
+    MAX_CONCURRENT_POSITIONS = "MAX_CONCURRENT_POSITIONS"
+    CORRELATION_TOO_HIGH     = "CORRELATION_TOO_HIGH"
+    DUPLICATE_ORDER          = "DUPLICATE_ORDER"
+    BID_ASK_TOO_WIDE         = "BID_ASK_TOO_WIDE"
+    HALT_LOCK_FILE           = "HALT_LOCK_FILE"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Data containers
+# ─────────────────────────────────────────────────────────────────────────────
+
+@dataclass
+class Position:
+    """
+    An open position in the live portfolio.
+
+    Attributes
+    ----------
+    symbol        : Trading symbol.
+    shares        : Share count (always ≥ 0 — long only).
+    entry_price   : Average cost basis per share.
+    stop_loss     : Hard stop price; must be < entry_price for LONG.
+    current_price : Latest mark-to-market price.
+    entry_time    : Timestamp when the position was opened.
+    sector        : GICS sector bucket (e.g. "Technology"); optional.
+    """
+    symbol:        str
+    shares:        float
+    entry_price:   float
+    stop_loss:     float
+    current_price: float
+    entry_time:    pd.Timestamp
+    sector:        Optional[str] = None
+
+    @property
+    def current_value(self) -> float:
+        """Mark-to-market value of the position."""
+        return self.shares * self.current_price
+
+    @property
+    def unrealised_pnl(self) -> float:
+        return self.shares * (self.current_price - self.entry_price)
+
+    @property
+    def unrealised_pnl_pct(self) -> float:
+        if self.entry_price <= 0:
+            return 0.0
+        return (self.current_price - self.entry_price) / self.entry_price
+
+    @property
+    def risk_per_share(self) -> float:
+        """Downside distance to stop."""
+        return max(self.entry_price - self.stop_loss, 0.0)
+
+
+@dataclass
+class PortfolioState:
+    """
+    Snapshot of live portfolio metrics passed to validate_signal().
+
+    This is a DATA OBJECT — the caller is responsible for keeping it current
+    before each call to RiskManager.validate_signal().
+
+    Attributes
+    ----------
+    equity             : Total NAV (cash + market value of all positions).
+    cash               : Undeployed cash.
+    buying_power       : Alpaca-reported available buying power.
+    positions          : dict[symbol → Position].
+    daily_pnl          : Fractional P&L since today's open (e.g. -0.025 = -2.5%).
+    weekly_pnl         : Fractional P&L since Monday's open.
+    peak_equity        : All-time high NAV for the session.
+    daily_open_equity  : NAV at today's market open.
+    weekly_open_equity : NAV at Monday's market open.
+    drawdown_from_peak : (equity - peak_equity) / peak_equity  (≤ 0).
+    circuit_breaker_status : Current CircuitBreakerLevel set by CircuitBreaker.
+    flicker_rate       : HMM regime flicker events in last flicker_window bars.
+    daily_trades_count : Number of trades placed today.
+    timestamp          : Current UTC timestamp.
+    price_history      : dict[symbol → pd.Series of daily close prices].
+                         Required for correlation checks.  60 bars minimum.
+    bid_ask_spreads    : dict[symbol → fractional bid-ask spread].
+                         E.g. {"SPY": 0.0002}.  Optional.
+    regime_name        : Current HMM regime label (for logging).
+    """
+    equity:                float
+    cash:                  float
+    buying_power:          float
+    positions:             Dict[str, Position]
+    daily_pnl:             float
+    weekly_pnl:            float
+    peak_equity:           float
+    daily_open_equity:     float
+    weekly_open_equity:    float
+    drawdown_from_peak:    float
+    circuit_breaker_status: CircuitBreakerLevel
+    flicker_rate:          float
+    daily_trades_count:    int
+    timestamp:             pd.Timestamp
+    price_history:         Optional[Dict[str, pd.Series]] = None
+    bid_ask_spreads:       Optional[Dict[str, float]]     = None
+    regime_name:           Optional[str]                  = None
+
+    @property
+    def n_open_positions(self) -> int:
+        """Number of positions with shares > 0."""
+        return sum(1 for p in self.positions.values() if p.shares > 0)
+
+    @property
+    def gross_exposure(self) -> float:
+        """Total notional value of all open positions."""
+        return sum(p.current_value for p in self.positions.values() if p.shares > 0)
+
+    @property
+    def gross_exposure_pct(self) -> float:
+        """Gross exposure as a fraction of equity."""
+        return self.gross_exposure / self.equity if self.equity > 0 else 0.0
+
+
+@dataclass
+class RiskDecision:
+    """
+    Output of RiskManager.validate_signal().
+
+    Attributes
+    ----------
+    approved          : True if the trade is cleared to proceed.
+    modified_signal   : Adjusted Signal (may differ in size/leverage from input).
+                        None if approved=False.
+    rejection_reason  : Human-readable rejection message; None if approved.
+    rejection_code    : Structured reason code; None if approved.
+    modifications     : List of adjustments applied (e.g. "Leverage capped at 1.0×").
+    risk_metrics      : Dict of diagnostic values for logging/monitoring.
+    """
+    approved:         bool
+    modified_signal:  Optional[object]   # Signal (typed as object to avoid circular import at module level)
+    rejection_reason: Optional[str]
+    rejection_code:   Optional[RejectionReason]
+    modifications:    List[str]
+    risk_metrics:     Dict
+
+
+@dataclass
+class CircuitBreakerEvent:
+    """
+    Immutable record of a circuit-breaker trigger.
+
+    Logged as WARNING and appended to CircuitBreaker._history.
+    """
+    timestamp:        pd.Timestamp
+    breaker_type:     CircuitBreakerLevel
+    actual_dd:        float          # Drawdown fraction that triggered the breaker
+    equity:           float
+    positions_closed: List[str]      # Symbols force-closed (empty for REDUCE)
+    hmm_regime:       str            # Regime label at time of trigger
+    action_taken:     str            # Human-readable summary of the action
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Circuit breaker
+# ─────────────────────────────────────────────────────────────────────────────
+
+class CircuitBreaker:
+    """
+    Stateful drawdown circuit breaker.
+
+    Must be updated after every NAV change via update().
+    Daily and weekly counters must be reset via reset_daily() / reset_weekly()
+    by the calling code (e.g. at market open / Monday morning).
+
+    Parameters
+    ----------
+    config : dict   The ``risk`` sub-section of settings.yaml.
+    """
+
+    def __init__(self, config: dict) -> None:
+        # Thresholds from settings.yaml
+        self._daily_reduce   = float(config.get("daily_dd_reduce",   0.02))
+        self._daily_halt     = float(config.get("daily_dd_halt",     0.03))
+        self._weekly_reduce  = float(config.get("weekly_dd_reduce",  0.05))
+        self._weekly_halt    = float(config.get("weekly_dd_halt",    0.07))
+        self._peak_halt      = float(config.get("max_dd_from_peak",  0.10))
+
+        self._level: CircuitBreakerLevel = CircuitBreakerLevel.NONE
+        self._history: List[CircuitBreakerEvent] = []
+
+        # Highest-severity level reached within the current day / week
+        # (so a HALT doesn't downgrade to REDUCE after a partial recovery)
+        self._daily_max_level:  CircuitBreakerLevel = CircuitBreakerLevel.NONE
+        self._weekly_max_level: CircuitBreakerLevel = CircuitBreakerLevel.NONE
+
+    # ── Public API ────────────────────────────────────────────────────────────
+
+    @property
+    def level(self) -> CircuitBreakerLevel:
+        """Current circuit-breaker level."""
+        return self._level
+
+    @property
+    def is_halted(self) -> bool:
+        """True when no new orders are allowed."""
+        return self._level in (
+            CircuitBreakerLevel.HALT_DAILY,
+            CircuitBreakerLevel.HALT_WEEKLY,
+            CircuitBreakerLevel.HALT_ALL,
+        )
+
+    @property
+    def is_reducing(self) -> bool:
+        """True when position sizes must be halved."""
+        return self._level in (
+            CircuitBreakerLevel.REDUCE_DAILY,
+            CircuitBreakerLevel.REDUCE_WEEKLY,
+        )
+
+    def check(self, portfolio_state: PortfolioState) -> CircuitBreakerLevel:
+        """
+        Re-evaluate the circuit-breaker level from portfolio metrics.
+
+        Does NOT write any state — call update() to persist changes.
+
+        Parameters
+        ----------
+        portfolio_state : PortfolioState
+
+        Returns
+        -------
+        CircuitBreakerLevel
+        """
+        daily_dd  = portfolio_state.daily_pnl          # negative = loss
+        weekly_dd = portfolio_state.weekly_pnl
+        peak_dd   = portfolio_state.drawdown_from_peak
+
+        # Peak-DD halt (highest priority — overrides everything)
+        if abs(peak_dd) >= self._peak_halt:
+            return CircuitBreakerLevel.HALT_ALL
+
+        # Weekly halt
+        if abs(weekly_dd) >= self._weekly_halt:
+            return CircuitBreakerLevel.HALT_WEEKLY
+
+        # Daily halt
+        if abs(daily_dd) >= self._daily_halt:
+            return CircuitBreakerLevel.HALT_DAILY
+
+        # Weekly reduce
+        if abs(weekly_dd) >= self._weekly_reduce:
+            return CircuitBreakerLevel.REDUCE_WEEKLY
+
+        # Daily reduce
+        if abs(daily_dd) >= self._daily_reduce:
+            return CircuitBreakerLevel.REDUCE_DAILY
+
+        return CircuitBreakerLevel.NONE
+
+    def update(
+        self,
+        portfolio_state: PortfolioState,
+        force_close_callback=None,
+    ) -> Optional[CircuitBreakerEvent]:
+        """
+        Evaluate portfolio metrics and advance the circuit-breaker state.
+
+        If the level escalates, records a CircuitBreakerEvent and logs a WARNING.
+        For HALT levels, calls force_close_callback(positions) if provided.
+        For HALT_ALL, writes the trading_halted.lock file.
+
+        Parameters
+        ----------
+        portfolio_state       : PortfolioState
+        force_close_callback  : callable(positions: dict) | None
+            Called with the positions dict to trigger forced liquidation.
+
+        Returns
+        -------
+        CircuitBreakerEvent | None   New event if level changed, else None.
+        """
+        new_level = self.check(portfolio_state)
+
+        # Ratchet up: never downgrade within day/week (re-entry after partial recovery)
+        new_level = self._apply_ratchet(new_level)
+
+        if new_level == self._level:
+            return None
+
+        # Level changed — record event
+        old_level = self._level
+        self._level = new_level
+
+        positions_closed: List[str] = []
+        action_str = self._describe_action(new_level)
+
+        if self.is_halted:
+            positions_closed = list(portfolio_state.positions.keys())
+            if force_close_callback is not None:
+                try:
+                    force_close_callback(portfolio_state.positions)
+                except Exception as exc:
+                    logger.error("force_close_callback failed: %s", exc)
+
+        if new_level == CircuitBreakerLevel.HALT_ALL:
+            self._write_halt_lock_file(portfolio_state)
+
+        event = CircuitBreakerEvent(
+            timestamp        = portfolio_state.timestamp,
+            breaker_type     = new_level,
+            actual_dd        = min(
+                portfolio_state.daily_pnl,
+                portfolio_state.weekly_pnl,
+                portfolio_state.drawdown_from_peak,
+            ),
+            equity           = portfolio_state.equity,
+            positions_closed = positions_closed,
+            hmm_regime       = portfolio_state.regime_name or "UNKNOWN",
+            action_taken     = action_str,
+        )
+        self._history.append(event)
+
+        logger.warning(
+            "CIRCUIT BREAKER %s → %s | daily_dd=%.2f%% | weekly_dd=%.2f%% "
+            "| peak_dd=%.2f%% | equity=%.0f | regime=%s | action=%s",
+            old_level.value, new_level.value,
+            portfolio_state.daily_pnl  * 100,
+            portfolio_state.weekly_pnl * 100,
+            portfolio_state.drawdown_from_peak * 100,
+            portfolio_state.equity,
+            portfolio_state.regime_name or "UNKNOWN",
+            action_str,
+            extra={
+                "breaker_type":     new_level.value,
+                "daily_dd":         portfolio_state.daily_pnl,
+                "weekly_dd":        portfolio_state.weekly_pnl,
+                "peak_dd":          portfolio_state.drawdown_from_peak,
+                "equity":           portfolio_state.equity,
+                "positions_closed": positions_closed,
+                "hmm_regime":       portfolio_state.regime_name or "UNKNOWN",
+            },
+        )
+
+        # Update daily / weekly max levels
+        self._daily_max_level  = max(
+            self._daily_max_level, new_level, key=self._level_severity
+        )
+        self._weekly_max_level = max(
+            self._weekly_max_level, new_level, key=self._level_severity
+        )
+
+        return event
+
+    def reset_daily(self) -> None:
+        """
+        Reset daily circuit-breaker counters at market open.
+
+        HALT_ALL and HALT_WEEKLY persist across daily resets.
+        """
+        self._daily_max_level = CircuitBreakerLevel.NONE
+        if self._level in (CircuitBreakerLevel.REDUCE_DAILY, CircuitBreakerLevel.HALT_DAILY):
+            self._level = CircuitBreakerLevel.NONE
+            logger.info("Circuit breaker daily reset → NONE")
+
+    def reset_weekly(self) -> None:
+        """
+        Reset weekly circuit-breaker counters at the start of each trading week.
+
+        HALT_ALL persists — requires manual deletion of the lock file.
+        """
+        self._daily_max_level  = CircuitBreakerLevel.NONE
+        self._weekly_max_level = CircuitBreakerLevel.NONE
+        if self._level not in (CircuitBreakerLevel.HALT_ALL,):
+            self._level = CircuitBreakerLevel.NONE
+            logger.info("Circuit breaker weekly reset → NONE")
+
+    def get_history(self) -> List[CircuitBreakerEvent]:
+        """Return immutable copy of circuit-breaker event history."""
+        return list(self._history)
+
+    def is_lock_file_present(self) -> bool:
+        """Return True if the manual-deletion lock file exists."""
+        return _HALT_LOCK_FILE.exists()
+
+    # ── Private helpers ───────────────────────────────────────────────────────
+
+    def _apply_ratchet(self, new_level: CircuitBreakerLevel) -> CircuitBreakerLevel:
+        """
+        Prevent downgrading within a trading day / week once a higher
+        circuit-breaker level has been reached.
+        """
+        # All-time halt can never be downgraded
+        if self._level == CircuitBreakerLevel.HALT_ALL:
+            return CircuitBreakerLevel.HALT_ALL
+        # Respect daily ratchet
+        if self._level_severity(new_level) < self._level_severity(self._daily_max_level):
+            # Still apply weekly ratchet if it's higher
+            return max(new_level, self._daily_max_level, key=self._level_severity)
+        return new_level
+
+    @staticmethod
+    def _level_severity(level: CircuitBreakerLevel) -> int:
+        """Map level → integer severity for comparison."""
+        _ORDER = {
+            CircuitBreakerLevel.NONE:           0,
+            CircuitBreakerLevel.REDUCE_DAILY:   1,
+            CircuitBreakerLevel.REDUCE_WEEKLY:  2,
+            CircuitBreakerLevel.HALT_DAILY:     3,
+            CircuitBreakerLevel.HALT_WEEKLY:    4,
+            CircuitBreakerLevel.HALT_ALL:       5,
+        }
+        return _ORDER.get(level, 0)
+
+    @staticmethod
+    def _describe_action(level: CircuitBreakerLevel) -> str:
+        return {
+            CircuitBreakerLevel.NONE:          "No action",
+            CircuitBreakerLevel.REDUCE_DAILY:  "Position sizes halved for rest of day",
+            CircuitBreakerLevel.HALT_DAILY:    "All positions closed; trading halted rest of day",
+            CircuitBreakerLevel.REDUCE_WEEKLY: "Position sizes halved for rest of week",
+            CircuitBreakerLevel.HALT_WEEKLY:   "All positions closed; trading halted rest of week",
+            CircuitBreakerLevel.HALT_ALL:      "ALL trading halted; lock file written — requires manual deletion",
+        }.get(level, "Unknown action")
+
+    def _write_halt_lock_file(self, portfolio_state: PortfolioState) -> None:
+        """
+        Write trading_halted.lock to the project root.
+
+        The lock file must be manually deleted by the operator before trading
+        can resume.  This is intentional — it forces human review.
+        """
+        try:
+            content = (
+                f"TRADING HALTED — peak drawdown circuit breaker fired\n"
+                f"Timestamp  : {portfolio_state.timestamp}\n"
+                f"Peak DD    : {portfolio_state.drawdown_from_peak:.2%}\n"
+                f"Equity     : {portfolio_state.equity:.2f}\n"
+                f"Regime     : {portfolio_state.regime_name or 'UNKNOWN'}\n"
+                f"\nDelete this file to resume trading after manual review.\n"
+            )
+            _HALT_LOCK_FILE.write_text(content, encoding="utf-8")
+            logger.critical(
+                "HALT LOCK FILE written: %s  (delete to resume)",
+                _HALT_LOCK_FILE.resolve(),
+            )
+        except OSError as exc:
+            logger.error("Failed to write halt lock file: %s", exc)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Risk manager
+# ─────────────────────────────────────────────────────────────────────────────
+
+class RiskManager:
+    """
+    Stateful risk controller — single source of truth for all position-level
+    and portfolio-level risk decisions.
+
+    Instantiate once per trading session.  Pass the same instance to every
+    call site that handles orders.
+
+    Parameters
+    ----------
+    config  : dict   Full settings dict (not just the ``risk`` sub-section).
+    """
+
+    #: Minimum position value in USD — orders below this threshold are rejected.
+    MIN_POSITION_DOLLARS: float = 100.0
+
+    #: Maximum bid-ask spread fraction before an order is blocked.
+    MAX_BID_ASK_SPREAD: float = 0.005     # 0.5 %
+
+    #: Seconds within which a duplicate (symbol, direction) order is blocked.
+    DUPLICATE_WINDOW_SECONDS: int = 60
+
+    #: ATR-multiplier assumption for overnight gap-through risk.
+    OVERNIGHT_GAP_MULT: float = 3.0
+
+    #: Portfolio fraction to risk on a single overnight gap.
+    OVERNIGHT_GAP_RISK: float = 0.02      # 2 %
+
+    def __init__(self, config: dict) -> None:
+        self.config = config
+        risk_cfg    = config.get("risk", {})
+
+        # ── Risk thresholds (from settings.yaml) ─────────────────────────────
+        self._max_risk_per_trade    = float(risk_cfg.get("max_risk_per_trade",    0.01))
+        self._max_exposure          = float(risk_cfg.get("max_exposure",          0.80))
+        self._max_leverage          = float(risk_cfg.get("max_leverage",          1.25))
+        self._max_single_position   = float(risk_cfg.get("max_single_position",   0.15))
+        self._max_concurrent        = int(  risk_cfg.get("max_concurrent",        5   ))
+        self._max_daily_trades      = int(  risk_cfg.get("max_daily_trades",      20  ))
+        self._max_dd_from_peak      = float(risk_cfg.get("max_dd_from_peak",      0.10))
+
+        # Max correlated sector exposure (hardcoded per spec, not in settings)
+        self._max_sector_exposure   = 0.30
+
+        # Leverage allowed in low-vol regimes
+        self._low_vol_leverage      = float(
+            config.get("strategy", {}).get("low_vol_leverage", 1.25)
+        )
+        self._min_confidence        = float(
+            config.get("hmm", {}).get("min_confidence", 0.55)
+        )
+        self._flicker_threshold     = float(
+            config.get("hmm", {}).get("flicker_threshold", 4)
+        )
+
+        # ── Circuit breaker ───────────────────────────────────────────────────
+        self._circuit_breaker = CircuitBreaker(risk_cfg)
+
+        # ── Internal state ────────────────────────────────────────────────────
+        # (symbol, direction_str) → last order timestamp
+        self._last_order_times: Dict[Tuple[str, str], pd.Timestamp] = {}
+        # Lifetime trade counter (reset externally via reset_daily_counters)
+        self._daily_trade_count: int = 0
+
+    # ── Properties ────────────────────────────────────────────────────────────
+
+    @property
+    def circuit_breaker(self) -> CircuitBreaker:
+        """Direct access to the underlying CircuitBreaker."""
+        return self._circuit_breaker
+
+    @property
+    def circuit_breaker_level(self) -> CircuitBreakerLevel:
+        return self._circuit_breaker.level
+
+    @property
+    def daily_trade_count(self) -> int:
+        return self._daily_trade_count
+
+    # ── Main validation gate ──────────────────────────────────────────────────
+
+    def validate_signal(
+        self,
+        signal: "Signal",
+        portfolio_state: PortfolioState,
+    ) -> RiskDecision:
+        """
+        Gate function — the only path from a strategy Signal to a live order.
+
+        All ten validation steps are applied in strict priority order.
+        The first failure short-circuits and returns a rejected RiskDecision.
+        Modifications (size reductions, leverage caps) are accumulated and
+        applied to a copy of the signal.
+
+        Parameters
+        ----------
+        signal          : Signal   Output of StrategyOrchestrator.
+        portfolio_state : PortfolioState   Current live portfolio metrics.
+
+        Returns
+        -------
+        RiskDecision
+        """
+        from core.regime_strategies import Direction  # avoid top-level circular import
+
+        modifications: List[str] = []
+
+        # ── Step 0: Manual halt lock file ─────────────────────────────────────
+        if self._circuit_breaker.is_lock_file_present():
+            return self._reject(
+                signal,
+                RejectionReason.HALT_LOCK_FILE,
+                f"trading_halted.lock file present — delete manually to resume trading",
+            )
+
+        # ── Step 1: Circuit-breaker level ─────────────────────────────────────
+        cb_event = self._circuit_breaker.update(portfolio_state)
+        cb_level = self._circuit_breaker.level
+
+        if self._circuit_breaker.is_halted:
+            return self._reject(
+                signal,
+                RejectionReason.CIRCUIT_BREAKER,
+                f"Circuit breaker ACTIVE ({cb_level.value}) — no new orders",
+            )
+
+        # ── Step 2: FLAT signals are always passed through after CB check ──────
+        if signal.direction == Direction.FLAT:
+            return RiskDecision(
+                approved         = True,
+                modified_signal  = signal,
+                rejection_reason = None,
+                rejection_code   = None,
+                modifications    = ["FLAT direction — position close, no sizing checks"],
+                risk_metrics     = {"circuit_breaker_level": cb_level.value},
+            )
+
+        # ── Step 3: Daily trade count ─────────────────────────────────────────
+        if portfolio_state.daily_trades_count >= self._max_daily_trades:
+            return self._reject(
+                signal,
+                RejectionReason.DAILY_TRADE_LIMIT,
+                f"Daily trade limit reached ({self._max_daily_trades} trades/day)",
+            )
+
+        # ── Step 4: Stop-loss presence ────────────────────────────────────────
+        if signal.stop_loss is None or signal.stop_loss <= 0:
+            return self._reject(
+                signal,
+                RejectionReason.NO_STOP_LOSS,
+                "Order refused: no valid stop_loss specified",
+            )
+        if signal.stop_loss >= signal.entry_price:
+            return self._reject(
+                signal,
+                RejectionReason.NO_STOP_LOSS,
+                f"Invalid stop_loss {signal.stop_loss:.4f} ≥ entry {signal.entry_price:.4f}",
+            )
+
+        # ── Step 5: Position sizing ───────────────────────────────────────────
+        size_pct, size_mods = self._compute_position_size(signal, portfolio_state)
+        modifications.extend(size_mods)
+
+        # ── Step 6: Gap-risk overnight cap ────────────────────────────────────
+        gap_size_pct, gap_mods = self._apply_gap_risk_cap(signal, portfolio_state, size_pct)
+        if gap_mods:
+            modifications.extend(gap_mods)
+            size_pct = gap_size_pct
+
+        # ── Step 7: Leverage rules ────────────────────────────────────────────
+        leverage, lev_mods = self._compute_allowed_leverage(signal, portfolio_state)
+        modifications.extend(lev_mods)
+
+        # ── Step 8: Portfolio limits ──────────────────────────────────────────
+        port_rejection = self._check_portfolio_limits(signal, portfolio_state, size_pct)
+        if port_rejection:
+            return self._reject(signal, port_rejection[0], port_rejection[1])
+
+        # ── Step 9: Correlation check ─────────────────────────────────────────
+        corr_rejection, size_pct, corr_mods = self._check_correlation(
+            signal, portfolio_state, size_pct
+        )
+        if corr_rejection:
+            return self._reject(signal, corr_rejection[0], corr_rejection[1])
+        modifications.extend(corr_mods)
+
+        # ── Step 10: Order validation (buying power, spread, duplicate) ───────
+        order_rejection = self._validate_order(signal, portfolio_state, size_pct, leverage)
+        if order_rejection:
+            return self._reject(signal, order_rejection[0], order_rejection[1])
+
+        # ── Step 11: REDUCE scaling ───────────────────────────────────────────
+        if self._circuit_breaker.is_reducing:
+            size_pct *= 0.50
+            leverage  = 1.0
+            modifications.append(
+                f"Size halved + leverage forced 1.0× (circuit breaker {cb_level.value})"
+            )
+
+        # ── Step 12: Minimum-size guard ───────────────────────────────────────
+        position_value = size_pct * portfolio_state.equity
+        if position_value < self.MIN_POSITION_DOLLARS:
+            return self._reject(
+                signal,
+                RejectionReason.POSITION_TOO_SMALL,
+                f"Position ${position_value:.2f} < minimum ${self.MIN_POSITION_DOLLARS:.0f}",
+            )
+
+        # ── Build modified signal ─────────────────────────────────────────────
+        reasoning_suffix = (
+            " [RISK: " + "; ".join(modifications) + "]" if modifications else ""
+        )
+        modified = dataclasses.replace(
+            signal,
+            position_size_pct = round(size_pct, 6),
+            leverage          = round(leverage, 4),
+            reasoning         = signal.reasoning + reasoning_suffix,
+            metadata          = {
+                **signal.metadata,
+                "risk_approved":      True,
+                "risk_modifications": modifications,
+                "cb_level":           cb_level.value,
+            },
+        )
+
+        # Record order timestamp for duplicate guard
+        key = (signal.symbol, str(signal.direction))
+        self._last_order_times[key] = portfolio_state.timestamp
+
+        logger.info(
+            "RISK APPROVED  symbol=%s  size_pct=%.2f%%  lev=%.2f×  "
+            "mods=%d  cb=%s",
+            signal.symbol, size_pct * 100, leverage,
+            len(modifications), cb_level.value,
+            extra={
+                "symbol":          signal.symbol,
+                "size_pct":        size_pct,
+                "leverage":        leverage,
+                "modifications":   modifications,
+                "cb_level":        cb_level.value,
+            },
+        )
+
+        return RiskDecision(
+            approved         = True,
+            modified_signal  = modified,
+            rejection_reason = None,
+            rejection_code   = None,
+            modifications    = modifications,
+            risk_metrics     = {
+                "size_pct":          size_pct,
+                "leverage":          leverage,
+                "position_value":    position_value,
+                "cb_level":          cb_level.value,
+                "gross_exposure_pct": portfolio_state.gross_exposure_pct,
+                "n_open_positions":  portfolio_state.n_open_positions,
+            },
+        )
+
+    # ── Daily / weekly resets ─────────────────────────────────────────────────
+
+    def reset_daily_counters(self, timestamp: Optional[pd.Timestamp] = None) -> None:
+        """
+        Reset all intraday counters.  Call at market open each session.
+
+        Parameters
+        ----------
+        timestamp : pd.Timestamp | None   Current timestamp for logging.
+        """
+        self._daily_trade_count = 0
+        # Purge duplicate-guard entries older than today
+        cutoff = timestamp or pd.Timestamp.utcnow()
+        today_keys = []
+        for k, v in self._last_order_times.items():
+            if v.date() < cutoff.date():
+                today_keys.append(k)
+        for k in today_keys:
+            del self._last_order_times[k]
+
+        self._circuit_breaker.reset_daily()
+        logger.info("RiskManager daily counters reset", extra={"timestamp": str(timestamp)})
+
+    def reset_weekly_counters(self, timestamp: Optional[pd.Timestamp] = None) -> None:
+        """
+        Reset all weekly counters.  Call at Monday market open.
+
+        Parameters
+        ----------
+        timestamp : pd.Timestamp | None
+        """
+        self._circuit_breaker.reset_weekly()
+        logger.info("RiskManager weekly counters reset", extra={"timestamp": str(timestamp)})
+
+    def record_trade(self) -> None:
+        """
+        Increment the daily trade counter.
+
+        Call after each order is successfully placed (not just validated).
+        """
+        self._daily_trade_count += 1
+
+    # ── Validate weights (portfolio-level check, no position sizing) ──────────
+
+    def validate_weights(
+        self,
+        proposed_weights: pd.Series,
+        leverage:         float,
+        portfolio_state:  PortfolioState,
+    ) -> Tuple[bool, str]:
+        """
+        Verify that a target weight vector satisfies all portfolio-level
+        concentration and leverage constraints.
+
+        Parameters
+        ----------
+        proposed_weights : pd.Series   symbol → weight (pre-leverage).
+        leverage         : float       Gross leverage multiplier.
+        portfolio_state  : PortfolioState
+
+        Returns
+        -------
+        (passed: bool, reason: str)   reason is empty string if passed.
+        """
+        # Leverage cap
+        if leverage > self._max_leverage:
+            return False, (
+                f"Leverage {leverage:.2f}× exceeds max {self._max_leverage:.2f}×"
+            )
+
+        # Gross exposure
+        gross = float(proposed_weights.sum()) * leverage
+        if gross > self._max_exposure:
+            return False, (
+                f"Gross exposure {gross:.2%} exceeds max {self._max_exposure:.2%}"
+            )
+
+        # Single-position cap
+        for sym, w in proposed_weights.items():
+            if w * leverage > self._max_single_position:
+                return False, (
+                    f"{sym}: weight {w * leverage:.2%} exceeds "
+                    f"max single position {self._max_single_position:.2%}"
+                )
+
+        # Max concurrent
+        n_nonzero = int((proposed_weights > 0).sum())
+        if n_nonzero > self._max_concurrent:
+            return False, (
+                f"{n_nonzero} positions exceeds max concurrent {self._max_concurrent}"
+            )
+
+        return True, ""
+
+    # ── Private — position sizing ─────────────────────────────────────────────
+
+    def _compute_position_size(
+        self,
+        signal:          "Signal",
+        portfolio_state: PortfolioState,
+    ) -> Tuple[float, List[str]]:
+        """
+        Compute the risk-based position size fraction.
+
+        Formula::
+
+            shares = (equity × max_risk_per_trade) / |entry - stop|
+            size_pct = shares × entry / equity
+                     = max_risk_per_trade × entry / |entry - stop|
+
+        Then cap:
+          1. At signal.position_size_pct  (strategy / regime max)
+          2. At max_single_position       (portfolio hard cap, 15%)
+
+        Returns
+        -------
+        (size_pct: float, modifications: List[str])
+        """
+        modifications: List[str] = []
+        entry = signal.entry_price
+        stop  = signal.stop_loss
+        risk_distance = abs(entry - stop)
+
+        if risk_distance < 1e-8:
+            # Degenerate stop — use signal's own size
+            return min(signal.position_size_pct, self._max_single_position), []
+
+        # Risk-based size
+        risk_size_pct = (self._max_risk_per_trade * entry) / risk_distance
+
+        # Cap at strategy regime max
+        if risk_size_pct > signal.position_size_pct:
+            risk_size_pct = signal.position_size_pct
+            modifications.append(
+                f"Size capped at regime max {signal.position_size_pct:.2%}"
+            )
+
+        # Cap at portfolio hard max (15%)
+        if risk_size_pct > self._max_single_position:
+            risk_size_pct = self._max_single_position
+            modifications.append(
+                f"Size capped at portfolio max {self._max_single_position:.2%}"
+            )
+
+        return risk_size_pct, modifications
+
+    def _apply_gap_risk_cap(
+        self,
+        signal:          "Signal",
+        portfolio_state: PortfolioState,
+        size_pct:        float,
+    ) -> Tuple[float, List[str]]:
+        """
+        Overnight gap-risk cap.
+
+        Assumes the worst-case overnight gap gaps through the stop at
+        OVERNIGHT_GAP_MULT (3×) the stop distance.  Caps the position so
+        that a 3× stop gap causes at most OVERNIGHT_GAP_RISK (2%) portfolio loss.
+
+        gap_size_pct = (OVERNIGHT_GAP_RISK × entry)
+                       / (OVERNIGHT_GAP_MULT × |entry - stop|)
+
+        Returns
+        -------
+        (capped_size_pct: float, modifications: List[str])
+        """
+        entry         = signal.entry_price
+        risk_distance = abs(entry - signal.stop_loss)
+        if risk_distance < 1e-8:
+            return size_pct, []
+
+        gap_size_pct = (
+            self.OVERNIGHT_GAP_RISK * entry
+        ) / (self.OVERNIGHT_GAP_MULT * risk_distance)
+
+        if gap_size_pct < size_pct:
+            return gap_size_pct, [
+                f"Gap-risk cap: size {size_pct:.2%} → {gap_size_pct:.2%} "
+                f"(3× stop-gap ≤ {self.OVERNIGHT_GAP_RISK:.0%} portfolio)"
+            ]
+        return size_pct, []
+
+    # ── Private — leverage rules ──────────────────────────────────────────────
+
+    def _compute_allowed_leverage(
+        self,
+        signal:          "Signal",
+        portfolio_state: PortfolioState,
+    ) -> Tuple[float, List[str]]:
+        """
+        Determine the maximum allowed leverage for this signal.
+
+        Rules (applied in priority order — first match wins):
+          1. HALT_ALL / any circuit breaker → 1.0×
+          2. Circuit breaker REDUCE → 1.0×
+          3. Regime uncertainty (probability < min_confidence) → 1.0×
+          4. High flicker rate → 1.0×
+          5. ≥ 3 open positions → 1.0×
+          6. Not a low-vol regime strategy → 1.0×
+          7. Low-vol regime → min(signal.leverage, 1.25×)
+          8. Default → 1.0×
+
+        Returns
+        -------
+        (leverage: float, modifications: List[str])
+        """
+        modifications: List[str] = []
+        requested     = signal.leverage
+
+        # Rule 1: any circuit breaker active
+        if self._circuit_breaker.level != CircuitBreakerLevel.NONE:
+            if requested > 1.0:
+                modifications.append(
+                    f"Leverage forced 1.0× (circuit breaker {self._circuit_breaker.level.value})"
+                )
+            return 1.0, modifications
+
+        # Rule 2 (same as 1 — captured above)
+
+        # Rule 3: regime uncertainty
+        if signal.regime_probability < self._min_confidence:
+            if requested > 1.0:
+                modifications.append(
+                    f"Leverage forced 1.0× (low confidence {signal.regime_probability:.2%} "
+                    f"< {self._min_confidence:.0%})"
+                )
+            return 1.0, modifications
+
+        # Rule 4: high flicker rate
+        if portfolio_state.flicker_rate > self._flicker_threshold:
+            if requested > 1.0:
+                modifications.append(
+                    f"Leverage forced 1.0× (flicker_rate {portfolio_state.flicker_rate:.1f} "
+                    f"> threshold {self._flicker_threshold:.0f})"
+                )
+            return 1.0, modifications
+
+        # Rule 5: ≥ 3 open positions
+        if portfolio_state.n_open_positions >= 3:
+            if requested > 1.0:
+                modifications.append(
+                    f"Leverage forced 1.0× ({portfolio_state.n_open_positions} open positions ≥ 3)"
+                )
+            return 1.0, modifications
+
+        # Rule 6 / 7: only LowVolBullStrategy signals may request > 1.0×
+        if requested > 1.0:
+            if "LowVol" not in signal.strategy_name and "low" not in signal.strategy_name.lower():
+                modifications.append(
+                    f"Leverage forced 1.0× (strategy '{signal.strategy_name}' "
+                    f"is not low-vol qualified)"
+                )
+                return 1.0, modifications
+            # Cap at hard max
+            allowed = min(requested, self._low_vol_leverage, self._max_leverage)
+            if allowed < requested:
+                modifications.append(
+                    f"Leverage capped at {allowed:.2f}× (hard max {self._max_leverage:.2f}×)"
+                )
+            return allowed, modifications
+
+        return min(requested, 1.0), modifications
+
+    # ── Private — portfolio limits ────────────────────────────────────────────
+
+    def _check_portfolio_limits(
+        self,
+        signal:          "Signal",
+        portfolio_state: PortfolioState,
+        size_pct:        float,
+    ) -> Optional[Tuple[RejectionReason, str]]:
+        """
+        Check all portfolio-level concentration limits.
+
+        Checks:
+          • Max concurrent positions
+          • Max single-position weight
+          • Max total gross exposure (after adding the new position)
+          • Max sector exposure (if sector metadata available)
+
+        Returns
+        -------
+        (RejectionReason, message) if a limit is violated, else None.
+        """
+        equity       = portfolio_state.equity
+        new_value    = size_pct * equity
+        existing_pos = portfolio_state.positions
+
+        # Max concurrent
+        currently_open = portfolio_state.n_open_positions
+        adding_new     = signal.symbol not in existing_pos or \
+                         existing_pos[signal.symbol].shares == 0
+        if adding_new and currently_open >= self._max_concurrent:
+            return (
+                RejectionReason.MAX_CONCURRENT_POSITIONS,
+                f"Max concurrent positions {self._max_concurrent} already reached "
+                f"({currently_open} open)",
+            )
+
+        # Max single position
+        if size_pct > self._max_single_position:
+            return (
+                RejectionReason.MAX_SINGLE_POSITION,
+                f"{signal.symbol}: size {size_pct:.2%} exceeds max single position "
+                f"{self._max_single_position:.2%}",
+            )
+
+        # Max gross exposure (current + new)
+        new_gross_pct = (portfolio_state.gross_exposure + new_value) / equity
+        if new_gross_pct > self._max_exposure:
+            return (
+                RejectionReason.MAX_EXPOSURE_EXCEEDED,
+                f"Adding {signal.symbol} would bring gross exposure to "
+                f"{new_gross_pct:.2%} (max {self._max_exposure:.2%})",
+            )
+
+        # Sector exposure
+        sector = signal.metadata.get("sector") or (
+            existing_pos[signal.symbol].sector
+            if signal.symbol in existing_pos else None
+        )
+        if sector:
+            sector_value = sum(
+                p.current_value
+                for p in existing_pos.values()
+                if p.sector == sector and p.shares > 0
+            )
+            # Exclude the symbol itself to avoid double counting
+            if signal.symbol in existing_pos:
+                sector_value -= existing_pos[signal.symbol].current_value
+            sector_value += new_value
+
+            sector_pct = sector_value / equity
+            if sector_pct > self._max_sector_exposure:
+                return (
+                    RejectionReason.MAX_SECTOR_EXPOSURE,
+                    f"Sector '{sector}' exposure {sector_pct:.2%} would exceed "
+                    f"max {self._max_sector_exposure:.2%}",
+                )
+
+        return None
+
+    # ── Private — correlation check ───────────────────────────────────────────
+
+    def _check_correlation(
+        self,
+        signal:          "Signal",
+        portfolio_state: PortfolioState,
+        size_pct:        float,
+    ) -> Tuple[Optional[Tuple[RejectionReason, str]], float, List[str]]:
+        """
+        60-day rolling correlation check against all existing positions.
+
+        Thresholds:
+          correlation > 0.85  → reject
+          correlation > 0.70  → reduce size ×0.50
+
+        Returns
+        -------
+        (rejection_or_None, final_size_pct, modifications)
+        """
+        modifications: List[str] = []
+
+        if portfolio_state.price_history is None:
+            return None, size_pct, modifications
+
+        new_sym  = signal.symbol
+        ph       = portfolio_state.price_history
+
+        if new_sym not in ph or ph[new_sym].empty:
+            return None, size_pct, modifications
+
+        new_ret = ph[new_sym].pct_change().dropna().tail(60)
+        if len(new_ret) < 20:
+            return None, size_pct, modifications
+
+        max_corr = 0.0
+        max_corr_sym = ""
+
+        for existing_sym, pos in portfolio_state.positions.items():
+            if pos.shares <= 0:
+                continue
+            if existing_sym == new_sym:
+                continue
+            if existing_sym not in ph or ph[existing_sym].empty:
+                continue
+
+            exist_ret = ph[existing_sym].pct_change().dropna().tail(60)
+            if len(exist_ret) < 20:
+                continue
+
+            aligned = pd.concat([new_ret, exist_ret], axis=1).dropna()
+            if len(aligned) < 20:
+                continue
+
+            corr = float(aligned.iloc[:, 0].corr(aligned.iloc[:, 1]))
+            if abs(corr) > max_corr:
+                max_corr     = abs(corr)
+                max_corr_sym = existing_sym
+
+        if max_corr > 0.85:
+            return (
+                (
+                    RejectionReason.CORRELATION_TOO_HIGH,
+                    f"{new_sym} correlation {max_corr:.2f} with {max_corr_sym} "
+                    f"exceeds 0.85 threshold — trade rejected",
+                ),
+                size_pct,
+                [],
+            )
+
+        if max_corr > 0.70:
+            old_size = size_pct
+            size_pct *= 0.50
+            modifications.append(
+                f"Size halved {old_size:.2%} → {size_pct:.2%} "
+                f"(correlation {max_corr:.2f} > 0.70 with {max_corr_sym})"
+            )
+
+        return None, size_pct, modifications
+
+    # ── Private — order validation ────────────────────────────────────────────
+
+    def _validate_order(
+        self,
+        signal:          "Signal",
+        portfolio_state: PortfolioState,
+        size_pct:        float,
+        leverage:        float,
+    ) -> Optional[Tuple[RejectionReason, str]]:
+        """
+        Final order-level checks before approval.
+
+        Checks:
+          1. Sufficient buying power.
+          2. Bid-ask spread ≤ 0.5% (if spread data available).
+          3. Duplicate guard: same (symbol, direction) within 60 seconds.
+
+        Returns
+        -------
+        (RejectionReason, message) if any check fails, else None.
+        """
+        equity    = portfolio_state.equity
+        order_val = size_pct * equity * leverage
+
+        # 1. Buying power
+        if order_val > portfolio_state.buying_power * 1.01:   # 1% tolerance
+            return (
+                RejectionReason.INSUFFICIENT_BUYING_POWER,
+                f"Order value ${order_val:.0f} exceeds buying power "
+                f"${portfolio_state.buying_power:.0f}",
+            )
+
+        # 2. Bid-ask spread
+        if portfolio_state.bid_ask_spreads:
+            spread = portfolio_state.bid_ask_spreads.get(signal.symbol, 0.0)
+            if spread > self.MAX_BID_ASK_SPREAD:
+                return (
+                    RejectionReason.BID_ASK_TOO_WIDE,
+                    f"{signal.symbol} bid-ask spread {spread:.3%} > "
+                    f"max {self.MAX_BID_ASK_SPREAD:.3%}",
+                )
+
+        # 3. Duplicate guard
+        key = (signal.symbol, str(signal.direction))
+        last_ts = self._last_order_times.get(key)
+        if last_ts is not None:
+            try:
+                delta = (portfolio_state.timestamp - last_ts).total_seconds()
+                if delta < self.DUPLICATE_WINDOW_SECONDS:
+                    return (
+                        RejectionReason.DUPLICATE_ORDER,
+                        f"Duplicate order blocked: {signal.symbol} {signal.direction} "
+                        f"already submitted {delta:.0f}s ago "
+                        f"(window: {self.DUPLICATE_WINDOW_SECONDS}s)",
+                    )
+            except (TypeError, AttributeError):
+                pass   # timestamps not comparable — let it through
+
+        return None
+
+    # ── Private — helpers ─────────────────────────────────────────────────────
+
+    @staticmethod
+    def _reject(
+        signal:          "Signal",
+        reason_code:     RejectionReason,
+        reason_msg:      str,
+    ) -> RiskDecision:
+        """
+        Build a standardised rejected RiskDecision and log a WARNING.
+
+        Parameters
+        ----------
+        signal      : Signal
+        reason_code : RejectionReason
+        reason_msg  : str
+
+        Returns
+        -------
+        RiskDecision(approved=False, …)
+        """
+        logger.warning(
+            "RISK REJECTED  symbol=%s  code=%s  reason=%s",
+            signal.symbol, reason_code.value, reason_msg,
+            extra={
+                "symbol":      signal.symbol,
+                "reason_code": reason_code.value,
+                "reason":      reason_msg,
+                "direction":   str(signal.direction),
+                "strategy":    signal.strategy_name,
+            },
+        )
+        return RiskDecision(
+            approved         = False,
+            modified_signal  = None,
+            rejection_reason = reason_msg,
+            rejection_code   = reason_code,
+            modifications    = [],
+            risk_metrics     = {
+                "reason_code": reason_code.value,
+                "symbol":      signal.symbol,
+            },
+        )
+
+    # ── Convenience: compute position size for external callers ───────────────
+
+    def compute_shares(
+        self,
+        entry_price:  float,
+        stop_price:   float,
+        equity:       float,
+        risk_fraction: Optional[float] = None,
+    ) -> float:
+        """
+        Public helper — compute share count from risk parameters.
+
+        shares = (equity × risk_fraction) / |entry_price - stop_price|
+
+        Parameters
+        ----------
+        entry_price   : float
+        stop_price    : float   Hard stop (must be < entry_price for long).
+        equity        : float   Portfolio NAV.
+        risk_fraction : float | None   Defaults to max_risk_per_trade (1%).
+
+        Returns
+        -------
+        float   Share count (unrounded; caller should apply int() as needed).
+        """
+        frac          = risk_fraction if risk_fraction is not None else self._max_risk_per_trade
+        risk_distance = abs(entry_price - stop_price)
+        if risk_distance < 1e-8 or entry_price <= 0:
+            return 0.0
+        return (equity * frac) / risk_distance
+
+    def gross_exposure(self, positions: Dict[str, Position]) -> float:
+        """Compute total gross notional value from a positions dict."""
+        return sum(p.current_value for p in positions.values() if p.shares > 0)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Convenience factory
+# ─────────────────────────────────────────────────────────────────────────────
+
+def build_portfolio_state(
+    equity:             float,
+    cash:               float,
+    buying_power:       float,
+    positions:          Dict[str, Position],
+    peak_equity:        float,
+    daily_open_equity:  float,
+    weekly_open_equity: float,
+    circuit_breaker:    CircuitBreaker,
+    flicker_rate:       float       = 0.0,
+    daily_trades_count: int         = 0,
+    timestamp:          Optional[pd.Timestamp] = None,
+    price_history:      Optional[Dict[str, pd.Series]] = None,
+    bid_ask_spreads:    Optional[Dict[str, float]]     = None,
+    regime_name:        Optional[str]                  = None,
+) -> PortfolioState:
+    """
+    Build a PortfolioState, computing derived drawdown metrics automatically.
+
+    Parameters
+    ----------
+    equity             : Total NAV (cash + open positions).
+    cash               : Undeployed cash balance.
+    buying_power       : Alpaca-reported buying power.
+    positions          : Open positions dict.
+    peak_equity        : All-time high NAV.
+    daily_open_equity  : NAV at today's market open.
+    weekly_open_equity : NAV at Monday's market open.
+    circuit_breaker    : The active CircuitBreaker instance.
+    flicker_rate       : HMM regime-change rate in last flicker_window bars.
+    daily_trades_count : Orders placed today.
+    timestamp          : Current timestamp (defaults to utcnow).
+    price_history      : 60-day price series per symbol (for correlation).
+    bid_ask_spreads    : Current bid-ask spread per symbol.
+    regime_name        : Current HMM regime label string.
+
+    Returns
+    -------
+    PortfolioState
+    """
+    ts = timestamp or pd.Timestamp.utcnow()
+
+    daily_pnl  = (equity - daily_open_equity)  / daily_open_equity  if daily_open_equity  > 0 else 0.0
+    weekly_pnl = (equity - weekly_open_equity) / weekly_open_equity if weekly_open_equity > 0 else 0.0
+    peak_dd    = (equity - peak_equity)         / peak_equity         if peak_equity         > 0 else 0.0
+
+    # Build a temporary partial PortfolioState to evaluate CB level
+    partial = PortfolioState(
+        equity                 = equity,
+        cash                   = cash,
+        buying_power           = buying_power,
+        positions              = positions,
+        daily_pnl              = daily_pnl,
+        weekly_pnl             = weekly_pnl,
+        peak_equity            = peak_equity,
+        daily_open_equity      = daily_open_equity,
+        weekly_open_equity     = weekly_open_equity,
+        drawdown_from_peak     = peak_dd,
+        circuit_breaker_status = CircuitBreakerLevel.NONE,   # placeholder
+        flicker_rate           = flicker_rate,
+        daily_trades_count     = daily_trades_count,
+        timestamp              = ts,
+        price_history          = price_history,
+        bid_ask_spreads        = bid_ask_spreads,
+        regime_name            = regime_name,
+    )
+    cb_level = circuit_breaker.check(partial)
+    partial.circuit_breaker_status = cb_level
+    return partial

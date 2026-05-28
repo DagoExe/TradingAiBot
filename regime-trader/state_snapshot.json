@@ -1,0 +1,16 @@
+{
+  "saved_at": "2026-05-27T19:39:08.323113",
+  "session_start": "2026-05-27T19:37:24.684265",
+  "current_regime": "UNKNOWN",
+  "daily_trades": 0,
+  "daily_open_equity": 0.0,
+  "weekly_open_equity": 0.0,
+  "peak_equity": 0.0,
+  "last_train_date": "2026-05-27",
+  "regime_history": [],
+  "dry_run": false,
+  "total_nav": 100000.1,
+  "open_positions": [
+    "NVDA"
+  ]
+}

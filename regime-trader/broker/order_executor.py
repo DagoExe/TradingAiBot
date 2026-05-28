@@ -1,0 +1,1013 @@
+"""
+broker/order_executor.py
+========================
+Order placement, modification, and cancellation logic.
+
+Responsibilities
+----------------
+* Translate a :class:`~core.regime_strategies.Signal` into buy/sell orders
+  accounting for current positions.
+* Submit LIMIT orders at ±0.1% of current price; cancel after 30 s if unfilled
+  and optionally retry at market.
+* Submit bracket (OCO) orders: entry limit + stop-loss + optional take-profit.
+* Enforce the "only tighten stops" rule via ``modify_stop()``.
+* Tag every order with a unique ``trade_id`` that links
+  signal → risk_decision → order → fill.
+
+Order types
+-----------
+* Limit (default)  — submitted ±0.1% from current price; 30-s timeout.
+* Market           — used for forced retries and close operations.
+* Bracket (OCO)    — entry limit + stop-loss + take-profit legs.
+
+All submissions go through :class:`~broker.alpaca_client.AlpacaClient`.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import uuid
+from dataclasses import dataclass, field
+from enum import Enum, auto
+from typing import Dict, List, Optional
+import datetime
+
+import pandas as pd
+
+from broker.alpaca_client import AlpacaClient
+from core.regime_strategies import Direction, Signal
+from core.risk_manager import RiskManager
+
+logger = logging.getLogger(__name__)
+
+# ─── Optional alpaca-py imports ───────────────────────────────────────────────
+# Importing this module never raises ImportError at module level.
+# RuntimeError is deferred to the first call that actually needs the SDK.
+
+_ALPACA_AVAILABLE = False
+try:
+    from alpaca.trading.requests import (
+        LimitOrderRequest,
+        MarketOrderRequest,
+        ReplaceOrderRequest,
+        StopLossRequest,
+        TakeProfitRequest,
+    )
+    from alpaca.trading.enums import (
+        OrderClass,
+        OrderSide,
+        OrderType,
+        TimeInForce as AlpacaTIF,
+    )
+    _ALPACA_AVAILABLE = True
+except ImportError:  # pragma: no cover
+    LimitOrderRequest   = None  # type: ignore[assignment,misc]
+    MarketOrderRequest  = None  # type: ignore[assignment,misc]
+    ReplaceOrderRequest = None  # type: ignore[assignment,misc]
+    StopLossRequest     = None  # type: ignore[assignment,misc]
+    TakeProfitRequest   = None  # type: ignore[assignment,misc]
+    OrderClass          = None  # type: ignore[assignment,misc]
+    OrderSide           = None  # type: ignore[assignment,misc]
+    OrderType           = None  # type: ignore[assignment,misc]
+    AlpacaTIF           = None  # type: ignore[assignment,misc]
+
+
+# ─── Execution constants ──────────────────────────────────────────────────────
+
+_LIMIT_OFFSET       = 0.001   # ±0.1% from current price for limit orders
+_LIMIT_TIMEOUT_SECS = 30.0   # cancel limit after this many seconds if unfilled
+_MIN_ORDER_USD      = 100.0  # floor: skip orders below this notional value
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Public types
+# ─────────────────────────────────────────────────────────────────────────────
+
+class OrderStatus(Enum):
+    PENDING_NEW      = auto()
+    NEW              = auto()
+    PARTIALLY_FILLED = auto()
+    FILLED           = auto()
+    CANCELLED        = auto()
+    REJECTED         = auto()
+    EXPIRED          = auto()
+
+
+_TERMINAL_STATUSES: frozenset[OrderStatus] = frozenset({
+    OrderStatus.FILLED,
+    OrderStatus.CANCELLED,
+    OrderStatus.REJECTED,
+    OrderStatus.EXPIRED,
+})
+
+# Alpaca status string → OrderStatus
+_STATUS_MAP: Dict[str, OrderStatus] = {
+    "new":              OrderStatus.NEW,
+    "pending_new":      OrderStatus.PENDING_NEW,
+    "partially_filled": OrderStatus.PARTIALLY_FILLED,
+    "filled":           OrderStatus.FILLED,
+    "cancelled":        OrderStatus.CANCELLED,
+    "canceled":         OrderStatus.CANCELLED,
+    "rejected":         OrderStatus.REJECTED,
+    "expired":          OrderStatus.EXPIRED,
+    "replaced":         OrderStatus.CANCELLED,
+    "pending_cancel":   OrderStatus.PENDING_NEW,
+    "pending_replace":  OrderStatus.PENDING_NEW,
+    "accepted":         OrderStatus.NEW,
+    "held":             OrderStatus.PENDING_NEW,
+}
+
+
+@dataclass
+class OrderRecord:
+    """
+    Snapshot of a submitted order.
+
+    ``trade_id`` (= ``client_order_id``) is the shared key that links
+    a Signal → RiskDecision → OrderRecord → fill event.
+    """
+
+    order_id:          str
+    client_order_id:   str              # == trade_id
+    symbol:            str
+    side:              str              # "buy" | "sell"
+    quantity:          float
+    order_type:        str              # "market" | "limit"
+    limit_price:       Optional[float]
+    time_in_force:     str              # "day" | "gtc" | "ioc"
+    status:            OrderStatus
+    submitted_at:      datetime.datetime
+    filled_at:         Optional[datetime.datetime] = None
+    filled_avg_price:  Optional[float]             = None
+    filled_qty:        float                        = 0.0
+    stop_price:        Optional[float]             = None
+    take_profit_price: Optional[float]             = None
+    trade_id:          str                          = ""
+    notes:             str                          = ""
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# OrderExecutor
+# ─────────────────────────────────────────────────────────────────────────────
+
+class OrderExecutor:
+    """
+    Converts regime-strategy signals into broker orders.
+
+    Parameters
+    ----------
+    client       : AlpacaClient
+    risk_manager : RiskManager | None
+        Optional; risk validation is typically done upstream by the
+        StrategyOrchestrator before calling execute_signal.
+    config       : dict
+        Full settings dict (uses ``broker``, ``risk``, ``strategy`` sections).
+    """
+
+    def __init__(
+        self,
+        client:       AlpacaClient,
+        risk_manager: Optional[RiskManager],
+        config:       dict,
+    ) -> None:
+        self.client       = client
+        self.risk_manager = risk_manager
+        self.config       = config
+
+        _broker   = config.get("broker",   {})
+        _strategy = config.get("strategy", {})
+
+        # Execution settings read from config
+        self._fractional    = bool(_broker.get("fractional_shares", False))
+        self._default_tif   = str(_broker.get("time_in_force", "day"))
+        self._rebalance_th  = float(_strategy.get("rebalance_threshold", 0.10))
+        self._use_brackets  = bool(_broker.get("use_bracket_orders", True))
+
+        # Order state
+        self._open_orders:    Dict[str, OrderRecord]    = {}  # order_id → record
+        self._timers:         Dict[str, threading.Timer] = {}  # order_id → cancel timer
+        self._stop_order_ids: Dict[str, str]             = {}  # symbol → stop-leg order_id
+        self._lock = threading.Lock()
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Public API — signal execution
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def execute_signal(
+        self,
+        signal:            Signal,
+        current_prices:    Dict[str, float],
+        current_positions: Dict[str, float],   # symbol → current notional ($)
+        portfolio_nav:     float,
+    ) -> List[OrderRecord]:
+        """
+        Convert a single-symbol Signal into an order and submit it.
+
+        Steps
+        -----
+        1. Determine target notional from signal.direction + position_size_pct.
+        2. Compute delta = target − current notional.
+        3. Skip if |delta| / nav < rebalance_threshold.
+        4. Convert delta to shares at current price.
+        5. Skip if |notional| < _MIN_ORDER_USD.
+        6. Submit bracket order (when stop_loss valid) or simple limit order.
+
+        Parameters
+        ----------
+        signal            : Signal
+        current_prices    : dict[str, float]   Latest mid prices.
+        current_positions : dict[str, float]   symbol → current notional value.
+        portfolio_nav     : float              Current NAV.
+
+        Returns
+        -------
+        list[OrderRecord]   Submitted orders (empty if below threshold / skipped).
+        """
+        sym   = signal.symbol
+        price = current_prices.get(sym)
+        if price is None or price <= 0:
+            logger.warning("execute_signal: no valid price for %s — skipped", sym)
+            return []
+
+        # Target notional
+        if signal.direction == Direction.LONG:
+            target_notional = signal.position_size_pct * signal.leverage * portfolio_nav
+        else:
+            target_notional = 0.0
+
+        current_notional = current_positions.get(sym, 0.0)
+        delta_notional   = target_notional - current_notional
+
+        # Rebalance threshold gate
+        if abs(delta_notional) / max(portfolio_nav, 1.0) < self._rebalance_th:
+            logger.debug(
+                "execute_signal: %s delta=%.2f below rebalance_threshold=%.0f%% — skipped",
+                sym, delta_notional, self._rebalance_th * 100,
+            )
+            return []
+
+        # Convert to shares (signed: positive=buy, negative=sell)
+        qty_signed = self._notional_to_shares(sym, delta_notional, price)
+        if qty_signed == 0:
+            return []
+
+        # Minimum notional guard
+        if abs(qty_signed) * price < _MIN_ORDER_USD:
+            logger.debug(
+                "execute_signal: %s notional=%.2f < min=%.0f — skipped",
+                sym, abs(qty_signed) * price, _MIN_ORDER_USD,
+            )
+            return []
+
+        side     = "buy" if qty_signed > 0 else "sell"
+        abs_qty  = abs(qty_signed)
+        trade_id = str(uuid.uuid4())
+        records: List[OrderRecord] = []
+
+        if (
+            side == "buy"
+            and self._use_brackets
+            and signal.stop_loss is not None
+            and signal.stop_loss < price
+        ):
+            # Bracket path: entry + stop + optional take-profit
+            rec = self.submit_bracket_order(
+                signal        = signal,
+                current_price = price,
+                qty           = abs_qty,
+                trade_id      = trade_id,
+            )
+        else:
+            # Simple limit order path
+            # Sell orders retry at market to guarantee execution
+            rec = self.submit_order(
+                signal          = signal,
+                current_price   = price,
+                qty             = abs_qty,
+                side            = side,
+                retry_at_market = (side == "sell"),
+                trade_id        = trade_id,
+            )
+
+        if rec:
+            records.append(rec)
+
+        return records
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Public API — order submission
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def submit_order(
+        self,
+        signal:          Signal,
+        current_price:   float,
+        qty:             float,
+        side:            str           = "buy",
+        retry_at_market: bool          = False,
+        trade_id:        Optional[str] = None,
+    ) -> Optional[OrderRecord]:
+        """
+        Submit a LIMIT order at ±0.1% of ``current_price``.
+
+        After ``_LIMIT_TIMEOUT_SECS`` (30 s) the order is cancelled if still
+        open.  When ``retry_at_market`` is True a market order is fired
+        immediately after the cancellation (useful for sells / closes).
+
+        Parameters
+        ----------
+        signal          : Signal
+        current_price   : float   Current mid-price.
+        qty             : float   Absolute share count (positive).
+        side            : str     "buy" | "sell"
+        retry_at_market : bool    Fire market order on timeout.
+        trade_id        : str     Links signal → fill (auto-generated if None).
+
+        Returns
+        -------
+        OrderRecord | None   None only on unrecoverable broker error.
+        """
+        _require_alpaca_py()
+        trade_id = trade_id or str(uuid.uuid4())
+
+        # Limit price: buy slightly above mid, sell slightly below
+        if side == "buy":
+            limit_price = round(current_price * (1.0 + _LIMIT_OFFSET), 2)
+        else:
+            limit_price = round(current_price * (1.0 - _LIMIT_OFFSET), 2)
+
+        tif = AlpacaTIF.DAY if self._default_tif == "day" else AlpacaTIF.GTC
+
+        try:
+            request = LimitOrderRequest(
+                symbol          = signal.symbol,
+                qty             = qty,
+                side            = OrderSide.BUY if side == "buy" else OrderSide.SELL,
+                time_in_force   = tif,
+                limit_price     = limit_price,
+                client_order_id = trade_id,
+            )
+            order_dict = self.client.submit_order(request)
+        except Exception as exc:
+            logger.error(
+                "submit_order failed — %s %s qty=%.4f: %s",
+                side, signal.symbol, qty, exc,
+            )
+            return None
+
+        record          = _dict_to_record(order_dict, trade_id=trade_id)
+        record.trade_id = trade_id
+
+        with self._lock:
+            self._open_orders[record.order_id] = record
+
+        # Schedule 30-second cancel timer
+        timer = threading.Timer(
+            _LIMIT_TIMEOUT_SECS,
+            self._cancel_if_unfilled,
+            args = [record.order_id, signal, qty, side, retry_at_market],
+        )
+        timer.daemon = True
+        timer.start()
+        with self._lock:
+            self._timers[record.order_id] = timer
+
+        logger.info(
+            "Limit %s submitted: %s  qty=%.4f  limit=%.2f  trade_id=%.8s…",
+            side, signal.symbol, qty, limit_price, trade_id,
+        )
+        return record
+
+    def submit_bracket_order(
+        self,
+        signal:        Signal,
+        current_price: float,
+        qty:           float,
+        trade_id:      Optional[str] = None,
+    ) -> Optional[OrderRecord]:
+        """
+        Submit an OCO bracket order: entry limit + stop-loss + optional take-profit.
+
+        * Entry  : limit at ``current_price × (1 + 0.1%)``
+        * Stop   : ``signal.stop_loss``  (must be < current_price)
+        * Target : ``signal.take_profit`` (omitted when None)
+
+        Parameters
+        ----------
+        signal        : Signal   ``stop_loss`` must be set and < current_price.
+        current_price : float
+        qty           : float   Absolute share count.
+        trade_id      : str | None
+
+        Returns
+        -------
+        OrderRecord | None
+        """
+        _require_alpaca_py()
+        trade_id = trade_id or str(uuid.uuid4())
+
+        if not signal.stop_loss or signal.stop_loss >= current_price:
+            logger.warning(
+                "submit_bracket_order: invalid stop_loss=%.4f for %s @ %.4f "
+                "— falling back to simple limit",
+                signal.stop_loss or 0.0, signal.symbol, current_price,
+            )
+            return self.submit_order(
+                signal=signal, current_price=current_price,
+                qty=qty, side="buy", trade_id=trade_id,
+            )
+
+        entry_limit = round(current_price * (1.0 + _LIMIT_OFFSET), 2)
+        stop_price  = round(signal.stop_loss, 2)
+
+        # Take-profit leg (optional)
+        tp_request = None
+        if signal.take_profit and signal.take_profit > current_price:
+            tp_request = TakeProfitRequest(
+                limit_price = round(signal.take_profit, 2),
+            )
+
+        # Choose order class
+        order_class = OrderClass.BRACKET if tp_request else OrderClass.OTO
+
+        try:
+            kwargs: dict = dict(
+                symbol          = signal.symbol,
+                qty             = qty,
+                side            = OrderSide.BUY,
+                time_in_force   = AlpacaTIF.DAY,
+                limit_price     = entry_limit,
+                order_class     = order_class,
+                stop_loss       = StopLossRequest(stop_price=stop_price),
+                client_order_id = trade_id,
+            )
+            if tp_request:
+                kwargs["take_profit"] = tp_request
+
+            request    = LimitOrderRequest(**kwargs)
+            order_dict = self.client.submit_order(request)
+        except Exception as exc:
+            logger.error(
+                "submit_bracket_order failed — %s qty=%.4f stop=%.2f: %s",
+                signal.symbol, qty, stop_price, exc,
+            )
+            return None
+
+        record                  = _dict_to_record(order_dict, trade_id=trade_id)
+        record.stop_price       = stop_price
+        record.take_profit_price = signal.take_profit
+        record.trade_id         = trade_id
+
+        with self._lock:
+            self._open_orders[record.order_id] = record
+            # legs[0] is the stop-loss leg (by Alpaca convention)
+            legs = order_dict.get("legs") or []
+            if legs:
+                self._stop_order_ids[signal.symbol] = legs[0]
+
+        logger.info(
+            "Bracket order submitted: %s  qty=%.4f  entry=%.2f  stop=%.2f  "
+            "tp=%s  trade_id=%.8s…",
+            signal.symbol, qty, entry_limit, stop_price,
+            f"{signal.take_profit:.2f}" if signal.take_profit else "None",
+            trade_id,
+        )
+        return record
+
+    def modify_stop(
+        self,
+        symbol:   str,
+        new_stop: float,
+    ) -> bool:
+        """
+        Tighten the stop-loss for an existing bracket position.
+
+        Widening stops is categorically forbidden by this method.
+        ``new_stop`` MUST be higher (closer to market price) than the current
+        stop to be accepted.
+
+        Parameters
+        ----------
+        symbol   : str
+        new_stop : float   New stop price (must be strictly > current stop).
+
+        Returns
+        -------
+        bool   True if the modification was accepted by the broker.
+        """
+        _require_alpaca_py()
+
+        with self._lock:
+            stop_order_id = self._stop_order_ids.get(symbol)
+
+        if not stop_order_id:
+            logger.warning("modify_stop: no tracked stop order for %s", symbol)
+            return False
+
+        # Fetch current stop price to enforce the "only tighten" rule
+        try:
+            current_order = self.client.get_order(stop_order_id)
+        except Exception as exc:
+            logger.error(
+                "modify_stop: cannot fetch stop order %s for %s: %s",
+                stop_order_id, symbol, exc,
+            )
+            return False
+
+        current_stop = current_order.get("stop_price")
+        if current_stop is not None:
+            current_stop = float(current_stop)
+            if new_stop <= current_stop:
+                logger.warning(
+                    "modify_stop: new_stop=%.4f ≤ current_stop=%.4f for %s "
+                    "— widening stops is FORBIDDEN",
+                    new_stop, current_stop, symbol,
+                )
+                return False
+
+        try:
+            req = ReplaceOrderRequest(stop_price=round(new_stop, 2))
+            # Access the underlying rest_client via the AlpacaClient's internals
+            self.client._ensure_connected()
+            self.client._with_retry(
+                self.client._rest_client.replace_order_by_id,
+                stop_order_id,
+                req,
+            )
+            logger.info(
+                "modify_stop: %s stop tightened %.4f → %.4f",
+                symbol,
+                current_stop if current_stop is not None else 0.0,
+                new_stop,
+            )
+            return True
+        except Exception as exc:
+            logger.error("modify_stop: replace_order failed for %s: %s", symbol, exc)
+            return False
+
+    def cancel_order(self, order_id: str) -> bool:
+        """
+        Request cancellation of an open order.
+
+        Cancels the 30-second timer (if still pending) before sending the
+        broker cancel request.
+
+        Returns
+        -------
+        bool   True if cancellation was accepted.
+        """
+        # Prevent the timeout callback from racing us
+        with self._lock:
+            timer = self._timers.pop(order_id, None)
+        if timer is not None:
+            timer.cancel()
+
+        success = self.client.cancel_order(order_id)
+
+        if success:
+            with self._lock:
+                rec = self._open_orders.get(order_id)
+                if rec:
+                    rec.status = OrderStatus.CANCELLED
+
+        return success
+
+    def cancel_all_open_orders(self) -> List[str]:
+        """
+        Cancel every open order tracked by this executor.
+
+        Returns
+        -------
+        list[str]   Order IDs successfully cancelled.
+        """
+        with self._lock:
+            open_ids = list(self.open_orders.keys())
+
+        cancelled: List[str] = []
+        for oid in open_ids:
+            if self.cancel_order(oid):
+                cancelled.append(oid)
+
+        logger.info("cancel_all_open_orders: %d/%d cancelled", len(cancelled), len(open_ids))
+        return cancelled
+
+    def close_position(self, symbol: str) -> Optional[OrderRecord]:
+        """
+        Submit a market order to close the full position for a symbol.
+
+        Also cancels any pending stop-loss leg for that symbol.
+
+        Returns
+        -------
+        OrderRecord | None
+        """
+        _require_alpaca_py()
+
+        # Cancel the stop-loss leg before closing to avoid double-fill
+        with self._lock:
+            stop_oid = self._stop_order_ids.pop(symbol, None)
+        if stop_oid:
+            self.client.cancel_order(stop_oid)
+
+        try:
+            order_dict = self.client.close_position(symbol)
+        except Exception as exc:
+            logger.error("close_position: failed for %s: %s", symbol, exc)
+            return None
+
+        trade_id = str(uuid.uuid4())
+        record   = _dict_to_record(order_dict, trade_id=trade_id)
+        with self._lock:
+            self._open_orders[record.order_id] = record
+
+        logger.info("close_position: market close submitted for %s", symbol)
+        return record
+
+    def close_all_positions(self) -> List[OrderRecord]:
+        """
+        Close all open positions at market and cancel all open orders.
+
+        Returns
+        -------
+        list[OrderRecord]   Liquidation order records.
+        """
+        self.cancel_all_open_orders()
+
+        try:
+            order_dicts = self.client.close_all_positions(cancel_orders=True)
+        except Exception as exc:
+            logger.error("close_all_positions: broker call failed: %s", exc)
+            return []
+
+        records: List[OrderRecord] = []
+        for od in order_dicts:
+            trade_id = str(uuid.uuid4())
+            rec      = _dict_to_record(od, trade_id=trade_id)
+            with self._lock:
+                self._open_orders[rec.order_id] = rec
+            records.append(rec)
+
+        with self._lock:
+            self._stop_order_ids.clear()
+
+        logger.warning(
+            "close_all_positions: %d liquidation orders submitted", len(records)
+        )
+        return records
+
+    def refresh_order_statuses(self) -> Dict[str, OrderStatus]:
+        """
+        Poll the broker for updated statuses on all tracked open orders and
+        update ``_open_orders`` in place.
+
+        Returns
+        -------
+        dict[str, OrderStatus]   order_id → latest status.
+        """
+        with self._lock:
+            open_ids = list(self.open_orders.keys())
+
+        statuses: Dict[str, OrderStatus] = {}
+        for oid in open_ids:
+            try:
+                od     = self.client.get_order(oid)
+                status = _parse_status(od.get("status", ""))
+                with self._lock:
+                    rec = self._open_orders.get(oid)
+                    if rec:
+                        rec.status           = status
+                        rec.filled_qty       = float(od.get("filled_qty")       or rec.filled_qty)
+                        rec.filled_avg_price = od.get("filled_avg_price") or rec.filled_avg_price
+                        if od.get("filled_at"):
+                            rec.filled_at = pd.Timestamp(od["filled_at"]).to_pydatetime()
+
+                statuses[oid] = status
+
+                # If now terminal, cancel the timeout timer (if still pending)
+                if status in _TERMINAL_STATUSES:
+                    with self._lock:
+                        timer = self._timers.pop(oid, None)
+                    if timer:
+                        timer.cancel()
+
+            except Exception as exc:
+                logger.warning("refresh_order_statuses: error polling %s: %s", oid, exc)
+
+        return statuses
+
+    def on_fill(self, fill_data: dict) -> None:
+        """
+        Handle a fill/update event from the TradingStream WebSocket.
+
+        Updates the matching OrderRecord and cancels the timeout timer.
+        Called by :class:`~broker.position_tracker.PositionTracker` which
+        owns the WebSocket subscription.
+
+        Parameters
+        ----------
+        fill_data : dict
+            Normalised dict from ``AlpacaClient.subscribe_trade_updates``.
+            Expected keys: event, order_id, filled_qty, filled_avg_price,
+            status, timestamp.
+        """
+        order_id   = fill_data.get("order_id", "")
+        filled_qty = float(fill_data.get("filled_qty") or 0)
+        fill_price = float(fill_data.get("filled_avg_price") or 0)
+        status_str = fill_data.get("status", "")
+        status     = _parse_status(status_str)
+        event      = fill_data.get("event", "")
+
+        with self._lock:
+            rec = self._open_orders.get(order_id)
+
+        if rec is None:
+            return   # order not tracked by this executor
+
+        with self._lock:
+            rec.status           = status
+            rec.filled_qty       = filled_qty
+            if fill_price > 0:
+                rec.filled_avg_price = fill_price
+            if fill_data.get("timestamp"):
+                rec.filled_at = pd.Timestamp(fill_data["timestamp"]).to_pydatetime()
+
+        # Cancel the timeout timer on terminal status
+        if status in _TERMINAL_STATUSES:
+            with self._lock:
+                timer = self._timers.pop(order_id, None)
+            if timer:
+                timer.cancel()
+
+        logger.info(
+            "on_fill: order=%s  event=%s  status=%s  filled=%.4f @ %.4f",
+            order_id, event, status.name, filled_qty, fill_price,
+        )
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Public API — order queries
+    # ──────────────────────────────────────────────────────────────────────────
+
+    @property
+    def open_orders(self) -> Dict[str, OrderRecord]:
+        """All orders not yet in a terminal state."""
+        return {
+            oid: rec
+            for oid, rec in self._open_orders.items()
+            if rec.status not in _TERMINAL_STATUSES
+        }
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Private helpers
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def _compute_trades(
+        self,
+        target_weights:    pd.Series,
+        current_notionals: Dict[str, float],
+        nav:               float,
+    ) -> pd.Series:
+        """
+        Compute signed notional delta for each symbol.
+
+        delta = (target_weight × nav) − current_notional
+
+        Parameters
+        ----------
+        target_weights    : pd.Series   symbol → target weight fraction.
+        current_notionals : dict        symbol → current notional value.
+        nav               : float       Current NAV.
+
+        Returns
+        -------
+        pd.Series   symbol → signed notional delta (positive = buy).
+        """
+        current_series   = pd.Series(current_notionals)
+        target_notionals = target_weights * nav
+        # Align indices; symbols missing from target are treated as 0 weight
+        delta = target_notionals.subtract(current_series, fill_value=0.0)
+        # Positions not in target_weights should be closed
+        for sym, notional in current_notionals.items():
+            if sym not in target_notionals.index and notional > 0:
+                delta[sym] = -notional
+        return delta
+
+    def _notional_to_shares(
+        self,
+        symbol:   str,
+        notional: float,
+        price:    float,
+    ) -> float:
+        """
+        Convert a signed notional delta to a share count.
+
+        Parameters
+        ----------
+        symbol   : str
+        notional : float   Signed notional (positive = buy).
+        price    : float
+
+        Returns
+        -------
+        float   Signed share count.  Truncated to whole shares unless
+                fractional trading is enabled.
+        """
+        if price <= 0:
+            return 0.0
+        raw = notional / price
+        if self._fractional:
+            return round(raw, 3)   # Alpaca fractional precision = 3 dp
+        else:
+            return float(int(raw))  # truncate toward zero
+
+    def _submit_market_order(
+        self,
+        symbol:        str,
+        qty:           float,
+        side:          str,
+        time_in_force: str          = "day",
+        trade_id:      Optional[str] = None,
+    ) -> Optional[OrderRecord]:
+        """
+        Submit a market order via the Alpaca client.
+
+        Parameters
+        ----------
+        symbol        : str
+        qty           : float   Absolute share count.
+        side          : str     "buy" | "sell"
+        time_in_force : str     "day" | "gtc"
+        trade_id      : str | None
+
+        Returns
+        -------
+        OrderRecord | None
+        """
+        _require_alpaca_py()
+        trade_id = trade_id or str(uuid.uuid4())
+
+        try:
+            request = MarketOrderRequest(
+                symbol          = symbol,
+                qty             = qty,
+                side            = OrderSide.BUY if side == "buy" else OrderSide.SELL,
+                time_in_force   = AlpacaTIF.DAY if time_in_force == "day" else AlpacaTIF.GTC,
+                client_order_id = trade_id,
+            )
+            order_dict = self.client.submit_order(request)
+        except Exception as exc:
+            logger.error("_submit_market_order: failed for %s: %s", symbol, exc)
+            return None
+
+        record          = _dict_to_record(order_dict, trade_id=trade_id)
+        record.trade_id = trade_id
+        with self._lock:
+            self._open_orders[record.order_id] = record
+
+        logger.info(
+            "Market %s order: %s  qty=%.4f  trade_id=%.8s…", side, symbol, qty, trade_id
+        )
+        return record
+
+    def _submit_limit_order(
+        self,
+        symbol:        str,
+        qty:           float,
+        side:          str,
+        limit_price:   float,
+        time_in_force: str          = "day",
+        trade_id:      Optional[str] = None,
+    ) -> Optional[OrderRecord]:
+        """
+        Submit a limit order via the Alpaca client.
+
+        Parameters
+        ----------
+        symbol        : str
+        qty           : float
+        side          : str
+        limit_price   : float
+        time_in_force : str
+        trade_id      : str | None
+
+        Returns
+        -------
+        OrderRecord | None
+        """
+        _require_alpaca_py()
+        trade_id = trade_id or str(uuid.uuid4())
+
+        try:
+            request = LimitOrderRequest(
+                symbol          = symbol,
+                qty             = qty,
+                side            = OrderSide.BUY if side == "buy" else OrderSide.SELL,
+                time_in_force   = AlpacaTIF.DAY if time_in_force == "day" else AlpacaTIF.GTC,
+                limit_price     = limit_price,
+                client_order_id = trade_id,
+            )
+            order_dict = self.client.submit_order(request)
+        except Exception as exc:
+            logger.error("_submit_limit_order: failed for %s: %s", symbol, exc)
+            return None
+
+        record = _dict_to_record(order_dict, trade_id=trade_id)
+        with self._lock:
+            self._open_orders[record.order_id] = record
+        return record
+
+    def _cancel_if_unfilled(
+        self,
+        order_id:        str,
+        signal:          Signal,
+        qty:             float,
+        side:            str,
+        retry_at_market: bool,
+    ) -> None:
+        """
+        Timer callback — fires ``_LIMIT_TIMEOUT_SECS`` after limit submission.
+
+        If the order is still open, cancel it.  When ``retry_at_market`` is
+        True, immediately retry with a market order using the same trade_id.
+        """
+        # Remove timer reference
+        with self._lock:
+            self._timers.pop(order_id, None)
+            rec = self._open_orders.get(order_id)
+
+        if rec is None or rec.status in _TERMINAL_STATUSES:
+            return   # already terminal — nothing to do
+
+        # Live status check before cancelling (order may have just filled)
+        try:
+            od     = self.client.get_order(order_id)
+            status = _parse_status(od.get("status", ""))
+            with self._lock:
+                rec.status = status
+            if status in _TERMINAL_STATUSES:
+                return
+        except Exception:
+            pass   # can't reach broker; attempt cancel anyway
+
+        logger.info(
+            "Limit %s order %s unfilled after %.0fs — cancelling%s",
+            side, order_id, _LIMIT_TIMEOUT_SECS,
+            " (+ market retry)" if retry_at_market else "",
+        )
+        self.client.cancel_order(order_id)
+        with self._lock:
+            rec.status = OrderStatus.CANCELLED
+
+        if retry_at_market:
+            # Re-use the same trade_id so signal→fill linking is preserved
+            self._submit_market_order(
+                symbol   = signal.symbol,
+                qty      = qty,
+                side     = side,
+                trade_id = rec.trade_id,
+            )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Module-level helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _require_alpaca_py() -> None:
+    if not _ALPACA_AVAILABLE:
+        raise RuntimeError(
+            "alpaca-py is not installed.\n"
+            "Install it with:  pip install alpaca-py"
+        )
+
+
+def _parse_status(status_str: str) -> OrderStatus:
+    """Map an Alpaca order status string to an OrderStatus enum value."""
+    return _STATUS_MAP.get(status_str.lower(), OrderStatus.PENDING_NEW)
+
+
+def _dict_to_record(order_dict: dict, trade_id: str = "") -> OrderRecord:
+    """Convert an Alpaca order dict (from AlpacaClient) to an OrderRecord."""
+    submitted_at = order_dict.get("submitted_at")
+    filled_at    = order_dict.get("filled_at")
+    return OrderRecord(
+        order_id         = str(order_dict.get("id", "")),
+        client_order_id  = str(order_dict.get("client_order_id") or trade_id),
+        symbol           = str(order_dict.get("symbol", "")),
+        side             = str(order_dict.get("side", "")),
+        quantity         = float(order_dict.get("qty") or 0),
+        order_type       = str(order_dict.get("order_type", "limit")),
+        limit_price      = order_dict.get("limit_price"),
+        time_in_force    = str(order_dict.get("time_in_force", "day")),
+        status           = _parse_status(str(order_dict.get("status", ""))),
+        submitted_at     = (
+            pd.Timestamp(submitted_at).to_pydatetime()
+            if submitted_at else datetime.datetime.utcnow()
+        ),
+        filled_at        = (
+            pd.Timestamp(filled_at).to_pydatetime() if filled_at else None
+        ),
+        filled_avg_price = order_dict.get("filled_avg_price"),
+        filled_qty       = float(order_dict.get("filled_qty") or 0),
+        stop_price       = order_dict.get("stop_price"),
+        trade_id         = trade_id,
+    )

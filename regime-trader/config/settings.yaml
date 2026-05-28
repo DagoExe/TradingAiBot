@@ -1,0 +1,146 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# regime-trader — Master Configuration
+# ═══════════════════════════════════════════════════════════════════════════════
+# All tunable parameters live here.  Override any value by setting the
+# corresponding environment variable or by passing --config <path> at startup.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# ── Broker ────────────────────────────────────────────────────────────────────
+broker:
+  # Use Alpaca paper-trading endpoint when true (NEVER set false in production
+  # without explicit review)
+  paper_trading: true
+
+  # Universe of tradeable symbols
+  symbols:
+    - SPY
+    - QQQ
+    - AAPL
+    - MSFT
+    - AMZN
+    - GOOGL
+    - NVDA
+    - META
+    - TSLA
+    - AMD
+
+  # Bar timeframe forwarded to Alpaca TimeFrame
+  # Accepted: 1Min | 5Min | 15Min | 1Hour | 1Day
+  timeframe: "1Day"
+
+# ── HMM Regime Detection ─────────────────────────────────────────────────────
+hmm:
+  # List of candidate hidden-state counts; best model selected via BIC/AIC
+  n_candidates: [3, 4, 5, 6, 7]
+
+  # Number of random initialisations per candidate (avoids local optima)
+  n_init: 10
+
+  # Covariance structure for the Gaussian emission model
+  # Options: full | tied | diag | spherical
+  covariance_type: "full"
+
+  # Minimum number of daily bars required before fitting the HMM
+  min_train_bars: 252
+
+  # Consecutive bars a regime must persist before being accepted as stable
+  stability_bars: 3
+
+  # Rolling window (bars) used to count regime flickers
+  flicker_window: 20
+
+  # Maximum regime transitions allowed within flicker_window before forcing
+  # the prior regime to persist
+  flicker_threshold: 4
+
+  # Minimum posterior probability to accept a regime assignment with full
+  # confidence; below this the position size is scaled by uncertainty_size_mult
+  min_confidence: 0.55
+
+# ── Volatility-Based Allocation Strategies ───────────────────────────────────
+strategy:
+  # Equity allocation when regime = LOW volatility AND trend confirmed
+  low_vol_allocation_trend: 0.95
+
+  # Equity allocation when regime = MID volatility AND trend confirmed
+  mid_vol_allocation_trend: 0.95
+
+  # Equity allocation when regime = MID volatility AND NO trend
+  mid_vol_allocation_no_trend: 0.60
+
+  # Equity allocation when regime = HIGH volatility (regardless of trend)
+  high_vol_allocation: 0.60
+
+  # Leverage multiplier applied in the low-volatility trending regime
+  low_vol_leverage: 1.25
+
+  # Minimum absolute deviation from target weight before a rebalance trade
+  # is triggered (avoids excessive churning on small drifts)
+  rebalance_threshold: 0.10
+
+  # Multiplier applied to position sizes when HMM posterior < min_confidence
+  uncertainty_size_mult: 0.50
+
+# ── Risk Management ───────────────────────────────────────────────────────────
+risk:
+  # Maximum fraction of portfolio equity risked on a single trade
+  max_risk_per_trade: 0.01
+
+  # Maximum total gross market exposure as a fraction of NAV
+  max_exposure: 0.80
+
+  # Hard leverage cap (NAV × max_leverage = maximum gross notional)
+  max_leverage: 1.25
+
+  # Maximum allocation to any single symbol as a fraction of NAV
+  max_single_position: 0.15
+
+  # Maximum number of open positions at any time
+  max_concurrent: 5
+
+  # Maximum number of new orders allowed in a single calendar day
+  max_daily_trades: 20
+
+  # Intraday drawdown from the day's opening NAV that triggers a 50% position
+  # size reduction
+  daily_dd_reduce: 0.02
+
+  # Intraday drawdown that triggers a full trading halt for the rest of the day
+  daily_dd_halt: 0.03
+
+  # Rolling 5-day drawdown that triggers a 50% position size reduction
+  weekly_dd_reduce: 0.05
+
+  # Rolling 5-day drawdown that triggers a full trading halt
+  weekly_dd_halt: 0.07
+
+  # Maximum drawdown from the all-time equity peak before emergency de-risking
+  max_dd_from_peak: 0.10
+
+# ── Backtesting ───────────────────────────────────────────────────────────────
+backtest:
+  # One-way slippage applied per fill as a fraction of trade value
+  slippage_pct: 0.0005
+
+  # Starting equity for simulated accounts
+  initial_capital: 100000
+
+  # Number of bars in each expanding/walk-forward training window
+  train_window: 252    # ~1 year of daily bars
+
+  # Number of bars in each out-of-sample test window
+  test_window: 126     # ~6 months
+
+  # Number of bars to step forward between successive train/test splits
+  step_size: 126       # non-overlapping OOS windows
+
+  # Annualised risk-free rate used for Sharpe / Sortino calculations
+  risk_free_rate: 0.045
+
+# ── Monitoring & Alerting ─────────────────────────────────────────────────────
+monitoring:
+  # How often (seconds) the Rich terminal dashboard refreshes
+  dashboard_refresh_seconds: 5
+
+  # Minimum gap (minutes) between repeated alerts for the same event type
+  alert_rate_limit_minutes: 15

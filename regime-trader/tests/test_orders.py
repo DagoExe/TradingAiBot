@@ -1,0 +1,1072 @@
+"""
+tests/test_orders.py
+====================
+Unit and integration tests for :class:`~broker.order_executor.OrderExecutor`
+and :class:`~broker.position_tracker.PositionTracker`.
+
+Test scope (OrderExecutor)
+--------------------------
+* execute_signal() generates correct buy/sell orders from weight deltas.
+* Orders below rebalance_threshold are NOT submitted.
+* Rejected orders (risk manager) are recorded but not submitted.
+* cancel_order() calls broker client cancel endpoint.
+* cancel_all_open_orders() cancels every tracked open order.
+* refresh_order_statuses() updates local records from broker.
+
+Test scope (PositionTracker)
+----------------------------
+* sync() correctly parses Alpaca position dicts.
+* update_prices() recomputes market_value and unrealised_pl.
+* get_weights() returns NAV-normalised weight Series.
+* get_metrics() returns correct gross exposure and leverage.
+"""
+
+from __future__ import annotations
+
+import datetime
+import threading
+import uuid
+from unittest.mock import MagicMock, patch, call
+
+import pandas as pd
+import pytest
+
+from broker.alpaca_client import AlpacaClient
+from broker.order_executor import OrderExecutor, OrderRecord, OrderStatus, _MIN_ORDER_USD
+from broker.position_tracker import PositionTracker, Position, PortfolioMetrics
+from core.risk_manager import RiskManager
+from core.hmm_engine import VolRegime, RegimeState
+from core.regime_strategies import Direction, Signal
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _make_signal(
+    symbol:           str   = "SPY",
+    direction:        Direction = Direction.LONG,
+    position_size_pct: float   = 0.20,
+    entry_price:      float   = 100.0,
+    stop_loss:        float   = 95.0,
+    take_profit:      float   = None,
+    confidence:       float   = 0.80,
+    leverage:         float   = 1.0,
+) -> Signal:
+    """Factory for a minimal Signal with sensible defaults."""
+    mock_regime = MagicMock(spec=RegimeState)
+    mock_regime.state_id         = 1
+    mock_regime.probability      = confidence
+    mock_regime.is_confirmed     = True
+    mock_regime.regime_name      = VolRegime.LOW
+
+    return Signal(
+        symbol            = symbol,
+        direction         = direction,
+        confidence        = confidence,
+        entry_price       = entry_price,
+        stop_loss         = stop_loss,
+        take_profit       = take_profit,
+        position_size_pct = position_size_pct,
+        leverage          = leverage,
+        regime_id         = 1,
+        regime_name       = "LOW",
+        regime_probability= confidence,
+        timestamp         = pd.Timestamp("2024-01-15 14:30:00", tz="UTC"),
+        reasoning         = "Test signal",
+        strategy_name     = "TestStrategy",
+    )
+
+
+def _make_order_dict(
+    symbol:      str   = "SPY",
+    order_id:    str   = None,
+    trade_id:    str   = None,
+    side:        str   = "buy",
+    qty:         float = 10.0,
+    status:      str   = "new",
+    limit_price: float = 100.1,
+) -> dict:
+    """Return a minimal Alpaca order-dict as produced by AlpacaClient."""
+    return {
+        "id":               order_id or str(uuid.uuid4()),
+        "client_order_id":  trade_id or str(uuid.uuid4()),
+        "symbol":           symbol,
+        "side":             side,
+        "qty":              str(qty),
+        "order_type":       "limit",
+        "limit_price":      str(limit_price),
+        "time_in_force":    "day",
+        "status":           status,
+        "submitted_at":     "2024-01-15T14:30:00Z",
+        "filled_at":        None,
+        "filled_avg_price": None,
+        "filled_qty":       "0",
+        "stop_price":       None,
+        "legs":             None,
+    }
+
+
+def _make_alpaca_position(
+    symbol:      str   = "SPY",
+    qty:         float = 10.0,
+    avg_entry:   float = 95.0,
+    current_price: float = 100.0,
+) -> dict:
+    """Return a minimal Alpaca position dict as produced by AlpacaClient."""
+    mv  = qty * current_price
+    cb  = qty * avg_entry
+    upl = mv - cb
+    return {
+        "symbol":          symbol,
+        "qty":             str(qty),
+        "avg_entry_price": str(avg_entry),
+        "current_price":   str(current_price),
+        "market_value":    str(mv),
+        "unrealized_pl":   str(upl),
+        "unrealized_plpc": str(upl / max(cb, 1)),
+        "side":            "long",
+        "qty_available":   str(qty),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def mock_alpaca_client() -> MagicMock:
+    """A MagicMock standing in for AlpacaClient."""
+    client = MagicMock(spec=AlpacaClient)
+    return client
+
+
+@pytest.fixture
+def risk_manager() -> RiskManager:
+    # RiskManager reads from config["risk"] sub-section (no initial_equity param)
+    config = {
+        "risk": {
+            "max_risk_per_trade":    0.01,
+            "max_exposure":          0.80,
+            "max_leverage":          1.25,
+            "max_single_position":   0.15,
+            "max_concurrent":        5,
+            "max_daily_trades":      20,
+            "daily_dd_reduce":       0.02,
+            "daily_dd_halt":         0.03,
+            "weekly_dd_reduce":      0.05,
+            "weekly_dd_halt":        0.07,
+            "max_dd_from_peak":      0.10,
+        }
+    }
+    return RiskManager(config)
+
+
+@pytest.fixture
+def order_executor(mock_alpaca_client, risk_manager) -> OrderExecutor:
+    config = {
+        "broker":   {"timeframe": "1Day", "use_bracket_orders": False},
+        "strategy": {"rebalance_threshold": 0.01},  # 1% threshold for easy testing
+    }
+    return OrderExecutor(mock_alpaca_client, risk_manager, config)
+
+
+@pytest.fixture
+def position_tracker(mock_alpaca_client) -> PositionTracker:
+    return PositionTracker(mock_alpaca_client, config={})
+
+
+# ---------------------------------------------------------------------------
+# OrderExecutor tests
+# ---------------------------------------------------------------------------
+
+class TestOrderExecutorSignalExecution:
+
+    def test_execute_signal_creates_buy_order(
+        self, order_executor, mock_alpaca_client
+    ):
+        """execute_signal() submits a buy order when no current position and direction=LONG."""
+        signal    = _make_signal(direction=Direction.LONG, position_size_pct=0.20)
+        price     = 100.0
+        nav       = 100_000.0
+        trade_id  = str(uuid.uuid4())
+        order_d   = _make_order_dict(symbol="SPY", side="buy")
+
+        mock_alpaca_client.submit_order.return_value = order_d
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.LimitOrderRequest", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock(DAY="day")), \
+             patch("broker.order_executor.OrderSide", MagicMock(BUY="buy", SELL="sell")):
+            records = order_executor.execute_signal(
+                signal            = signal,
+                current_prices    = {"SPY": price},
+                current_positions = {},
+                portfolio_nav     = nav,
+            )
+
+        assert len(records) == 1
+        assert records[0].symbol == "SPY"
+        assert records[0].side   == "buy"
+
+    def test_no_orders_below_rebalance_threshold(
+        self, mock_alpaca_client, risk_manager
+    ):
+        """
+        If the weight delta is smaller than rebalance_threshold no orders are submitted.
+        """
+        # Use a high rebalance threshold (50%) so any normal signal is below it
+        config = {
+            "broker":   {"use_bracket_orders": False},
+            "strategy": {"rebalance_threshold": 0.50},
+            "risk":     {},
+        }
+        executor = OrderExecutor(mock_alpaca_client, risk_manager, config)
+        signal   = _make_signal(position_size_pct=0.20)  # 20% target, 0% current
+        # 20% × 100k = 20k delta; 20k / 100k = 20% < 50% threshold → skip
+
+        records = executor.execute_signal(
+            signal            = signal,
+            current_prices    = {"SPY": 100.0},
+            current_positions = {},
+            portfolio_nav     = 100_000.0,
+        )
+
+        assert records == []
+        mock_alpaca_client.submit_order.assert_not_called()
+
+    def test_flat_signal_submits_sell(
+        self, order_executor, mock_alpaca_client
+    ):
+        """Direction.FLAT with existing position → sell order submitted."""
+        signal   = _make_signal(direction=Direction.FLAT, position_size_pct=0.0)
+        order_d  = _make_order_dict(symbol="SPY", side="sell")
+        mock_alpaca_client.submit_order.return_value = order_d
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.LimitOrderRequest", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock(DAY="day")), \
+             patch("broker.order_executor.OrderSide", MagicMock(BUY="buy", SELL="sell")):
+            records = order_executor.execute_signal(
+                signal            = signal,
+                current_prices    = {"SPY": 100.0},
+                current_positions = {"SPY": 20_000.0},   # existing position
+                portfolio_nav     = 100_000.0,
+            )
+
+        assert len(records) == 1
+        assert records[0].side == "sell"
+
+    def test_unknown_price_skips_order(self, order_executor, mock_alpaca_client):
+        """No price available → order skipped, broker not called."""
+        signal = _make_signal(symbol="NOPRICE")
+
+        records = order_executor.execute_signal(
+            signal            = signal,
+            current_prices    = {},               # empty price dict
+            current_positions = {},
+            portfolio_nav     = 100_000.0,
+        )
+
+        assert records == []
+        mock_alpaca_client.submit_order.assert_not_called()
+
+    def test_order_record_stored_in_open_orders(
+        self, order_executor, mock_alpaca_client
+    ):
+        """After submission the OrderRecord appears in executor.open_orders."""
+        order_d  = _make_order_dict(symbol="SPY", side="buy")
+        mock_alpaca_client.submit_order.return_value = order_d
+        signal   = _make_signal(position_size_pct=0.20)
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.LimitOrderRequest", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock(DAY="day")), \
+             patch("broker.order_executor.OrderSide", MagicMock(BUY="buy", SELL="sell")):
+            records = order_executor.execute_signal(
+                signal            = signal,
+                current_prices    = {"SPY": 100.0},
+                current_positions = {},
+                portfolio_nav     = 100_000.0,
+            )
+
+        assert len(records) == 1
+        oid = records[0].order_id
+        assert oid in order_executor.open_orders
+
+    def test_trade_id_propagated_to_record(
+        self, order_executor, mock_alpaca_client
+    ):
+        """trade_id generated by execute_signal is set on the OrderRecord."""
+        captured_trade_id = {}
+
+        def fake_submit_order(request):
+            tid = request.client_order_id if hasattr(request, "client_order_id") else str(uuid.uuid4())
+            captured_trade_id["id"] = tid
+            return _make_order_dict(trade_id=tid)
+
+        mock_alpaca_client.submit_order.side_effect = fake_submit_order
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.LimitOrderRequest") as MockReq, \
+             patch("broker.order_executor.AlpacaTIF", MagicMock(DAY="day")), \
+             patch("broker.order_executor.OrderSide", MagicMock(BUY="buy", SELL="sell")):
+
+            # Make LimitOrderRequest pass through client_order_id
+            MockReq.side_effect = lambda **kw: MagicMock(client_order_id=kw.get("client_order_id"))
+
+            records = order_executor.execute_signal(
+                signal            = _make_signal(position_size_pct=0.20),
+                current_prices    = {"SPY": 100.0},
+                current_positions = {},
+                portfolio_nav     = 100_000.0,
+            )
+
+        assert len(records) == 1
+        assert records[0].trade_id != ""
+
+    def test_below_min_notional_skips_order(
+        self, order_executor, mock_alpaca_client
+    ):
+        """
+        If the computed notional is below _MIN_ORDER_USD the order is skipped.
+        We simulate a tiny NAV so the target notional is below $100.
+        """
+        signal  = _make_signal(position_size_pct=0.001)   # 0.1% of very small NAV
+        records = order_executor.execute_signal(
+            signal            = signal,
+            current_prices    = {"SPY": 100.0},
+            current_positions = {},
+            portfolio_nav     = 500.0,   # 0.1% × 500 = $0.50 < $100 minimum
+        )
+        assert records == []
+        mock_alpaca_client.submit_order.assert_not_called()
+
+
+class TestOrderExecutorCancellation:
+
+    def test_cancel_order_calls_client(
+        self, order_executor, mock_alpaca_client
+    ):
+        """cancel_order(id) delegates to client.cancel_order(id)."""
+        oid = str(uuid.uuid4())
+        # Inject a fake open order
+        order_executor._open_orders[oid] = OrderRecord(
+            order_id         = oid,
+            client_order_id  = str(uuid.uuid4()),
+            symbol           = "SPY",
+            side             = "buy",
+            quantity         = 10.0,
+            order_type       = "limit",
+            limit_price      = 100.1,
+            time_in_force    = "day",
+            status           = OrderStatus.NEW,
+            submitted_at     = datetime.datetime.utcnow(),
+            trade_id         = str(uuid.uuid4()),
+        )
+        mock_alpaca_client.cancel_order.return_value = True
+
+        result = order_executor.cancel_order(oid)
+
+        mock_alpaca_client.cancel_order.assert_called_once_with(oid)
+        assert result is True
+        assert order_executor._open_orders[oid].status == OrderStatus.CANCELLED
+
+    def test_cancel_all_open_orders(
+        self, order_executor, mock_alpaca_client
+    ):
+        """cancel_all_open_orders() cancels every non-terminal order."""
+        oids = [str(uuid.uuid4()) for _ in range(3)]
+        for oid in oids:
+            order_executor._open_orders[oid] = OrderRecord(
+                order_id        = oid,
+                client_order_id = str(uuid.uuid4()),
+                symbol          = "SPY",
+                side            = "buy",
+                quantity        = 5.0,
+                order_type      = "limit",
+                limit_price     = 100.0,
+                time_in_force   = "day",
+                status          = OrderStatus.NEW,
+                submitted_at    = datetime.datetime.utcnow(),
+                trade_id        = str(uuid.uuid4()),
+            )
+        mock_alpaca_client.cancel_order.return_value = True
+
+        cancelled = order_executor.cancel_all_open_orders()
+
+        assert len(cancelled) == 3
+        assert mock_alpaca_client.cancel_order.call_count == 3
+
+    def test_cancel_already_filled_is_noop(
+        self, order_executor, mock_alpaca_client
+    ):
+        """A FILLED order is a terminal state and is not re-cancelled."""
+        oid = str(uuid.uuid4())
+        order_executor._open_orders[oid] = OrderRecord(
+            order_id        = oid,
+            client_order_id = str(uuid.uuid4()),
+            symbol          = "SPY",
+            side            = "buy",
+            quantity        = 10.0,
+            order_type      = "limit",
+            limit_price     = 100.0,
+            time_in_force   = "day",
+            status          = OrderStatus.FILLED,       # terminal
+            submitted_at    = datetime.datetime.utcnow(),
+            trade_id        = str(uuid.uuid4()),
+        )
+        # open_orders property filters out terminal statuses
+        cancelled = order_executor.cancel_all_open_orders()
+        assert cancelled == []
+        mock_alpaca_client.cancel_order.assert_not_called()
+
+
+class TestOrderExecutorModifyStop:
+
+    def test_modify_stop_tightens(self, order_executor, mock_alpaca_client):
+        """modify_stop() with a higher stop price (tighter) is accepted."""
+        symbol   = "SPY"
+        stop_oid = "stop-oid-123"
+        order_executor._stop_order_ids[symbol] = stop_oid
+
+        # Broker returns current stop at 95.0; we're tightening to 97.0
+        mock_alpaca_client.get_order.return_value = {"stop_price": "95.0"}
+
+        # _rest_client is a private instance attribute; wire it up on the mock
+        # so the internal _with_retry(self._rest_client.replace_order_by_id, ...)
+        # call chain succeeds.
+        mock_rest = MagicMock()
+        mock_alpaca_client._rest_client = mock_rest
+        mock_alpaca_client._ensure_connected = MagicMock()
+        mock_alpaca_client._with_retry = MagicMock(return_value=None)
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.ReplaceOrderRequest", MagicMock()):
+            result = order_executor.modify_stop(symbol, new_stop=97.0)
+
+        assert result is True
+
+    def test_modify_stop_widening_rejected(self, order_executor, mock_alpaca_client):
+        """modify_stop() with a lower stop price (widening) is rejected silently."""
+        symbol   = "SPY"
+        stop_oid = "stop-oid-456"
+        order_executor._stop_order_ids[symbol] = stop_oid
+
+        # Broker returns current stop at 95.0; we're trying to widen to 90.0
+        mock_alpaca_client.get_order.return_value = {"stop_price": "95.0"}
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True):
+            result = order_executor.modify_stop(symbol, new_stop=90.0)
+
+        assert result is False
+        # replace_order_by_id should never be called for a widening request
+        mock_alpaca_client._with_retry.assert_not_called()
+
+    def test_modify_stop_no_tracked_order_returns_false(
+        self, order_executor, mock_alpaca_client
+    ):
+        """modify_stop() returns False when no stop order is tracked for the symbol."""
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True):
+            result = order_executor.modify_stop("NOSYMBOL", new_stop=50.0)
+        assert result is False
+
+
+class TestOrderExecutorRefresh:
+
+    def test_refresh_order_statuses_updates_records(
+        self, order_executor, mock_alpaca_client
+    ):
+        """refresh_order_statuses() pulls broker state and updates local records."""
+        oid = str(uuid.uuid4())
+        order_executor._open_orders[oid] = OrderRecord(
+            order_id        = oid,
+            client_order_id = str(uuid.uuid4()),
+            symbol          = "SPY",
+            side            = "buy",
+            quantity        = 10.0,
+            order_type      = "limit",
+            limit_price     = 100.0,
+            time_in_force   = "day",
+            status          = OrderStatus.NEW,
+            submitted_at    = datetime.datetime.utcnow(),
+            trade_id        = str(uuid.uuid4()),
+        )
+        # Broker says it's now filled
+        mock_alpaca_client.get_order.return_value = {
+            "id":               oid,
+            "client_order_id":  order_executor._open_orders[oid].client_order_id,
+            "symbol":           "SPY",
+            "side":             "buy",
+            "qty":              "10",
+            "order_type":       "limit",
+            "limit_price":      "100.0",
+            "time_in_force":    "day",
+            "status":           "filled",
+            "submitted_at":     "2024-01-15T14:30:00Z",
+            "filled_at":        "2024-01-15T14:30:15Z",
+            "filled_avg_price": "100.05",
+            "filled_qty":       "10",
+            "stop_price":       None,
+            "legs":             None,
+        }
+
+        statuses = order_executor.refresh_order_statuses()
+
+        assert oid in statuses
+        assert statuses[oid] == OrderStatus.FILLED
+        assert order_executor._open_orders[oid].status == OrderStatus.FILLED
+
+
+# ---------------------------------------------------------------------------
+# PositionTracker tests
+# ---------------------------------------------------------------------------
+
+class TestPositionTrackerSync:
+
+    def test_sync_parses_single_position(
+        self, position_tracker, mock_alpaca_client
+    ):
+        """sync() correctly converts one Alpaca position dict to Position."""
+        raw = _make_alpaca_position("SPY", qty=10.0, avg_entry=95.0, current_price=100.0)
+        mock_alpaca_client.get_positions.return_value = [raw]
+        mock_alpaca_client.get_account.return_value   = {
+            "cash": "10000", "equity": "11000", "buying_power": "9000"
+        }
+
+        positions = position_tracker.sync()
+
+        assert "SPY" in positions
+        p = positions["SPY"]
+        assert p.symbol          == "SPY"
+        assert p.qty             == pytest.approx(10.0)
+        assert p.avg_entry_price == pytest.approx(95.0)
+        assert p.current_price   == pytest.approx(100.0)
+        assert p.market_value    == pytest.approx(1000.0)
+        assert p.unrealised_pl   == pytest.approx(50.0)
+
+    def test_sync_clears_closed_positions(
+        self, position_tracker, mock_alpaca_client
+    ):
+        """Positions no longer in Alpaca are removed from local state."""
+        # Seed local state with SPY and QQQ
+        for sym in ("SPY", "QQQ"):
+            position_tracker._positions[sym] = Position(
+                symbol           = sym,
+                qty              = 5.0,
+                avg_entry_price  = 90.0,
+                current_price    = 95.0,
+                market_value     = 475.0,
+                unrealised_pl    = 25.0,
+                unrealised_pl_pct= 25.0 / 450.0,
+            )
+
+        # Alpaca only returns SPY now (QQQ was closed externally)
+        mock_alpaca_client.get_positions.return_value = [
+            _make_alpaca_position("SPY", qty=5.0, avg_entry=90.0, current_price=95.0)
+        ]
+        mock_alpaca_client.get_account.return_value = {
+            "cash": "5000", "equity": "5475", "buying_power": "4000"
+        }
+
+        positions = position_tracker.sync()
+
+        assert "SPY" in positions
+        assert "QQQ" not in positions
+
+    def test_sync_preserves_regime_metadata(
+        self, position_tracker, mock_alpaca_client
+    ):
+        """sync() keeps regime_at_entry and stop_price from previously tracked positions."""
+        # Pre-populate with regime metadata
+        position_tracker._positions["SPY"] = Position(
+            symbol           = "SPY",
+            qty              = 10.0,
+            avg_entry_price  = 95.0,
+            current_price    = 100.0,
+            market_value     = 1000.0,
+            unrealised_pl    = 50.0,
+            unrealised_pl_pct= 50.0 / 950.0,
+            regime_at_entry  = "LOW",
+            stop_price       = 92.0,
+            holding_bars     = 5,
+        )
+        mock_alpaca_client.get_positions.return_value = [
+            _make_alpaca_position("SPY", qty=10.0, avg_entry=95.0, current_price=101.0)
+        ]
+        mock_alpaca_client.get_account.return_value = {
+            "cash": "1000", "equity": "2010", "buying_power": "900"
+        }
+
+        positions = position_tracker.sync()
+
+        p = positions["SPY"]
+        assert p.regime_at_entry == "LOW"
+        assert p.stop_price      == pytest.approx(92.0)
+        assert p.holding_bars    == 5
+
+
+class TestPositionTrackerPriceUpdate:
+
+    def test_update_prices_recomputes_market_value(self, position_tracker):
+        """update_prices() correctly recomputes market_value from qty × new_price."""
+        position_tracker._positions["AAPL"] = Position(
+            symbol           = "AAPL",
+            qty              = 10.0,
+            avg_entry_price  = 140.0,
+            current_price    = 145.0,
+            market_value     = 1450.0,
+            unrealised_pl    = 50.0,
+            unrealised_pl_pct= 50.0 / 1400.0,
+        )
+        position_tracker._cash   = 5000.0
+        position_tracker._equity = 6450.0
+
+        position_tracker.update_prices({"AAPL": 150.0})
+
+        p = position_tracker._positions["AAPL"]
+        assert p.current_price == pytest.approx(150.0)
+        assert p.market_value  == pytest.approx(1500.0)
+
+    def test_update_prices_recomputes_unrealised_pl(self, position_tracker):
+        """update_prices() recomputes unrealised P&L as market_value − cost_basis."""
+        position_tracker._positions["MSFT"] = Position(
+            symbol           = "MSFT",
+            qty              = 5.0,
+            avg_entry_price  = 300.0,
+            current_price    = 310.0,
+            market_value     = 1550.0,
+            unrealised_pl    = 50.0,
+            unrealised_pl_pct= 50.0 / 1500.0,
+        )
+        position_tracker._cash   = 0.0
+        position_tracker._equity = 1550.0
+
+        # Price drops
+        position_tracker.update_prices({"MSFT": 290.0})
+
+        p = position_tracker._positions["MSFT"]
+        assert p.unrealised_pl    == pytest.approx(-50.0)    # 5 × 290 − 5 × 300 = −50
+        assert p.market_value     == pytest.approx(1450.0)
+
+    def test_update_prices_ignores_unknown_symbol(self, position_tracker):
+        """Prices for symbols not in the tracker are silently ignored."""
+        position_tracker.update_prices({"UNKNOWN_TICKER": 999.99})
+        # No exception → pass
+
+
+class TestPositionTrackerMetrics:
+
+    def _seed_positions(self, tracker: PositionTracker) -> None:
+        """Seed tracker with two positions and a cash balance."""
+        tracker._cash   = 5_000.0
+        tracker._equity = 15_000.0
+        tracker._positions = {
+            "SPY": Position(
+                symbol           = "SPY",
+                qty              = 50.0,
+                avg_entry_price  = 180.0,
+                current_price    = 200.0,
+                market_value     = 10_000.0,
+                unrealised_pl    = 1_000.0,
+                unrealised_pl_pct= 1_000.0 / 9_000.0,
+            ),
+            "QQQ": Position(
+                symbol           = "QQQ",
+                qty              = 20.0,
+                avg_entry_price  = 380.0,
+                current_price    = 400.0,
+                market_value     = 8_000.0,
+                unrealised_pl    = 400.0,
+                unrealised_pl_pct= 400.0 / 7_600.0,
+            ),
+        }
+
+    def test_get_weights_sums_to_nav_fraction(self, position_tracker):
+        """get_weights() returns per-symbol weight that sums to gross exposure."""
+        self._seed_positions(position_tracker)
+        weights = position_tracker.get_weights()
+
+        assert set(weights.index) == {"SPY", "QQQ"}
+        nav = position_tracker._equity
+        assert weights["SPY"] == pytest.approx(10_000.0 / nav, rel=1e-6)
+        assert weights["QQQ"] == pytest.approx(8_000.0  / nav, rel=1e-6)
+        # Weights sum to gross exposure fraction
+        assert weights.sum()  == pytest.approx(18_000.0 / nav, rel=1e-6)
+
+    def test_get_metrics_leverage_calculation(self, position_tracker):
+        """get_metrics() leverage = gross_long_exposure / NAV."""
+        self._seed_positions(position_tracker)
+        m = position_tracker.get_metrics()
+
+        assert m.gross_long_exposure == pytest.approx(18_000.0)
+        assert m.leverage            == pytest.approx(18_000.0 / m.total_nav, rel=1e-6)
+
+    def test_get_metrics_position_count(self, position_tracker):
+        self._seed_positions(position_tracker)
+        m = position_tracker.get_metrics()
+        assert len(m.positions) == 2
+
+    def test_get_metrics_unrealised_pl(self, position_tracker):
+        self._seed_positions(position_tracker)
+        m = position_tracker.get_metrics()
+        # SPY: +1000, QQQ: +400
+        assert m.unrealised_pl == pytest.approx(1_400.0)
+
+    def test_metrics_empty_positions(self, position_tracker):
+        """With no positions the metrics reflect cash-only state."""
+        position_tracker._cash   = 100_000.0
+        position_tracker._equity = 100_000.0
+        m = position_tracker.get_metrics()
+
+        assert len(m.positions)      == 0
+        assert m.gross_long_exposure == pytest.approx(0.0)
+        assert m.leverage            == pytest.approx(0.0)
+        assert m.unrealised_pl       == pytest.approx(0.0)
+
+
+class TestPositionTrackerHoldingBars:
+
+    def test_increment_holding_bars_specific_symbol(self, position_tracker):
+        """increment_holding_bars('SPY') only increments SPY."""
+        for sym in ("SPY", "QQQ"):
+            position_tracker._positions[sym] = Position(
+                symbol=sym, qty=1.0, avg_entry_price=100.0,
+                current_price=100.0, market_value=100.0,
+                unrealised_pl=0.0, unrealised_pl_pct=0.0,
+            )
+
+        position_tracker.increment_holding_bars("SPY")
+
+        assert position_tracker._positions["SPY"].holding_bars == 1
+        assert position_tracker._positions["QQQ"].holding_bars == 0
+
+    def test_increment_holding_bars_all(self, position_tracker):
+        """increment_holding_bars(None) increments every position."""
+        for sym in ("SPY", "QQQ", "AAPL"):
+            position_tracker._positions[sym] = Position(
+                symbol=sym, qty=1.0, avg_entry_price=100.0,
+                current_price=100.0, market_value=100.0,
+                unrealised_pl=0.0, unrealised_pl_pct=0.0,
+            )
+
+        position_tracker.increment_holding_bars(None)
+
+        for sym in ("SPY", "QQQ", "AAPL"):
+            assert position_tracker._positions[sym].holding_bars == 1
+
+
+class TestPositionTrackerRegime:
+
+    def test_update_regime_sets_current_regime(self, position_tracker):
+        """update_regime() sets current_regime on the named position."""
+        position_tracker._positions["SPY"] = Position(
+            symbol="SPY", qty=5.0, avg_entry_price=90.0,
+            current_price=95.0, market_value=475.0,
+            unrealised_pl=25.0, unrealised_pl_pct=25.0/450.0,
+        )
+        position_tracker.update_regime("SPY", "HIGH")
+        assert position_tracker._positions["SPY"].current_regime == "HIGH"
+
+    def test_update_regime_unknown_symbol_noop(self, position_tracker):
+        """update_regime() for an untracked symbol does not raise."""
+        position_tracker.update_regime("NOTEXIST", "MID")
+        # No exception → pass
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Paper-trading integration tests (require real Alpaca paper credentials)
+#
+# These tests are SKIPPED unless the environment variables
+#     APCA_API_KEY_ID, APCA_API_SECRET_KEY
+# are set AND the variable
+#     RUN_PAPER_TRADING_TESTS=1
+# is also set.
+#
+# They are intentionally EXCLUDED from CI.  Run them manually on a machine
+# with live paper-trading credentials before any live-trading deployment.
+#
+# To run:
+#     export APCA_API_KEY_ID=...
+#     export APCA_API_SECRET_KEY=...
+#     export RUN_PAPER_TRADING_TESTS=1
+#     pytest tests/test_orders.py::TestPaperTrading -v
+# ─────────────────────────────────────────────────────────────────────────────
+
+import os as _os
+
+_PAPER_TRADING_ENABLED = (
+    _os.environ.get("RUN_PAPER_TRADING_TESTS", "0") == "1"
+    and _os.environ.get("APCA_API_KEY_ID")
+    and _os.environ.get("APCA_API_SECRET_KEY")
+)
+
+_PAPER_SKIP = pytest.mark.skipif(
+    not _PAPER_TRADING_ENABLED,
+    reason=(
+        "Paper-trading tests skipped. "
+        "Set RUN_PAPER_TRADING_TESTS=1, APCA_API_KEY_ID, and "
+        "APCA_API_SECRET_KEY to run."
+    ),
+)
+
+
+@_PAPER_SKIP
+class TestPaperTrading:
+    """
+    Integration tests against the Alpaca paper-trading environment.
+
+    Pre-conditions
+    --------------
+    • APCA_API_KEY_ID and APCA_API_SECRET_KEY must point to a **paper**
+      account (never live).
+    • The paper account must have > $10 000 in buying power.
+    • SPY must be a tradeable symbol at the time of the test.
+
+    These tests execute real REST calls.  They are idempotent: each test
+    cleans up any positions or orders it creates.
+    """
+
+    @pytest.fixture(scope="class")
+    def paper_client(self):
+        """Real AlpacaClient connected to paper environment."""
+        from broker.alpaca_client import build_client_from_settings
+        config = {
+            "broker": {
+                "paper_trading": True,
+                "api_key":    _os.environ.get("APCA_API_KEY_ID",     ""),
+                "api_secret": _os.environ.get("APCA_API_SECRET_KEY", ""),
+                "base_url":   "https://paper-api.alpaca.markets",
+            }
+        }
+        client = build_client_from_settings(config)
+        yield client
+
+    @pytest.fixture(scope="class")
+    def paper_executor(self, paper_client):
+        """OrderExecutor wired to the paper client."""
+        from broker.order_executor import OrderExecutor
+        from core.risk_manager import RiskManager
+        cfg = {
+            "risk": {
+                "max_risk_per_trade":   0.01,
+                "max_exposure":         0.80,
+                "max_leverage":         1.25,
+                "max_single_position":  0.15,
+                "max_concurrent":       5,
+                "max_daily_trades":     20,
+                "daily_dd_reduce":      0.02,
+                "daily_dd_halt":        0.03,
+                "weekly_dd_reduce":     0.05,
+                "weekly_dd_halt":       0.07,
+                "max_dd_from_peak":     0.10,
+            }
+        }
+        rm = RiskManager(cfg)
+        return OrderExecutor(paper_client, rm)
+
+    @pytest.fixture(scope="class")
+    def paper_tracker(self, paper_client):
+        """PositionTracker wired to the paper client."""
+        from broker.position_tracker import PositionTracker
+        return PositionTracker(paper_client)
+
+    # ── Helpers ──────────────────────────────────────────────────────────────
+
+    def _wait_for_fill(self, executor, order_id: str, timeout_s: float = 30.0) -> bool:
+        """Poll until the order is filled or timeout expires."""
+        import time
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            statuses = executor.refresh_order_statuses()
+            record   = statuses.get(order_id)
+            if record and record.get("status") in ("filled", "partially_filled"):
+                return True
+            time.sleep(2)
+        return False
+
+    # ── Tests ─────────────────────────────────────────────────────────────────
+
+    def test_bracket_order_placement(self, paper_executor):
+        """
+        Place a bracket order for 1 share of SPY with stop-loss and
+        take-profit legs.  Verify all three legs are submitted.
+        Clean up by cancelling all open orders.
+        """
+        from core.regime_strategies import Signal, Direction
+        import uuid
+
+        sig = Signal(
+            symbol="SPY",
+            direction=Direction.LONG,
+            confidence=0.80,
+            entry_price=1.0,           # limit near market — will be adjusted live
+            stop_loss=0.01,
+            take_profit=None,
+            position_size_pct=0.01,
+            leverage=1.0,
+            regime_id=0,
+            regime_name="BULL",
+            regime_probability=0.80,
+            timestamp=pd.Timestamp.utcnow(),
+            reasoning="paper-trading integration test",
+            strategy_name="TestStrategy",
+            metadata={"test_run": True},
+        )
+
+        try:
+            # Fetch a real quote so the limit price is sensible
+            snapshot = paper_executor._client.get_snapshot("SPY")
+            mid_price = snapshot.get("mid_price", 500.0)
+            sig = sig.__class__(
+                **{
+                    **sig.__dict__,
+                    "entry_price": round(mid_price * 0.995, 2),
+                    "stop_loss":   round(mid_price * 0.970, 2),
+                    "take_profit": round(mid_price * 1.020, 2),
+                }
+            )
+
+            result = paper_executor.execute_signal(sig, qty=1)
+            assert result is not None, "execute_signal returned None for bracket order."
+            assert "order_id" in result, "Result does not contain order_id."
+        finally:
+            paper_executor.cancel_all_orders()
+
+    def test_stop_tighten_only(self, paper_executor):
+        """
+        Verify that modify_stop() accepts a tighter stop (higher price)
+        and rejects a wider stop (lower price).
+        """
+        from core.regime_strategies import Signal, Direction
+
+        # We need an open position — skip if none exists
+        positions = paper_executor._client.list_positions()
+        if not positions:
+            pytest.skip("No open positions in paper account — cannot test modify_stop.")
+
+        sym   = list(positions.keys())[0]
+        pos   = positions[sym]
+        entry = float(pos.get("avg_entry_price", 500.0))
+        current_stop = entry * 0.97
+
+        # Tighten: should succeed
+        tighter_stop = entry * 0.975
+        result_ok = paper_executor.modify_stop(sym, new_stop=tighter_stop)
+        assert result_ok is not False, "modify_stop rejected a tighter stop."
+
+        # Widen: should be rejected (returns False or raises)
+        wider_stop = entry * 0.960
+        result_bad = paper_executor.modify_stop(sym, new_stop=wider_stop)
+        assert result_bad is False, (
+            "modify_stop should reject a wider stop (tighten-only policy)."
+        )
+
+    def test_order_cancel_and_state_clean(self, paper_executor):
+        """
+        Submit a far-away limit order, then immediately cancel it.
+        Verify the order disappears from the tracked order state.
+        """
+        from core.regime_strategies import Signal, Direction
+
+        snapshot  = paper_executor._client.get_snapshot("SPY")
+        mid_price = snapshot.get("mid_price", 500.0)
+        limit_far = round(mid_price * 0.80, 2)   # will not fill
+
+        try:
+            order_id = paper_executor._client.submit_order(
+                symbol       = "SPY",
+                qty          = 1,
+                side         = "buy",
+                order_type   = "limit",
+                limit_price  = limit_far,
+                time_in_force= "day",
+            )
+            assert order_id, "submit_order returned empty order_id."
+
+            cancelled = paper_executor.cancel_order(order_id)
+            assert cancelled, f"cancel_order failed for order {order_id}."
+
+            # Verify the order is no longer in active state
+            statuses = paper_executor.refresh_order_statuses()
+            record   = statuses.get(order_id)
+            if record:
+                assert record.get("status") in ("cancelled", "canceled", "expired"), (
+                    f"Order {order_id} still active after cancellation."
+                )
+        finally:
+            paper_executor.cancel_all_orders()
+
+    def test_close_all_positions(self, paper_executor, paper_tracker):
+        """
+        After close_all_positions(), the position tracker must report
+        zero open positions.
+
+        Only runs if there are positions to close.
+        """
+        positions_before = paper_tracker.get_all_positions()
+        if not positions_before:
+            pytest.skip("No open positions in paper account — nothing to close.")
+
+        paper_executor.close_all_positions()
+
+        import time
+        time.sleep(5)   # allow fills to propagate
+
+        paper_tracker.sync()
+        positions_after = paper_tracker.get_all_positions()
+        assert len(positions_after) == 0, (
+            f"Expected 0 positions after close_all, got {len(positions_after)}."
+        )
+
+    def test_position_tracker_sync_on_startup(self, paper_tracker):
+        """
+        PositionTracker.sync() must populate internal state to match the
+        live paper account without raising.
+        """
+        paper_tracker.sync()
+        snapshot = paper_tracker.get_portfolio_snapshot()
+        assert snapshot is not None
+        assert "equity" in snapshot or hasattr(snapshot, "equity"), (
+            "Portfolio snapshot must include equity."
+        )
+
+    def test_fill_notification_updates_portfolio_state(
+        self, paper_executor, paper_tracker
+    ):
+        """
+        After a fill event, PortfolioState returned by build_portfolio_state()
+        must reflect the updated position.
+
+        This test places a market order for 1 share of SPY, waits for the
+        fill, then verifies the portfolio state is updated.
+        """
+        import time
+        from broker.position_tracker import build_portfolio_state as _bps
+
+        # Place a market order
+        try:
+            order_id = paper_executor._client.submit_order(
+                symbol        = "SPY",
+                qty           = 1,
+                side          = "buy",
+                order_type    = "market",
+                time_in_force = "day",
+            )
+            assert order_id, "Market order submission failed."
+
+            # Wait up to 30 s for fill
+            filled = self._wait_for_fill(paper_executor, order_id, timeout_s=30.0)
+            assert filled, f"Order {order_id} was not filled within 30 seconds."
+
+            # Sync tracker and build portfolio state
+            paper_tracker.sync()
+            port_state = paper_tracker.build_portfolio_state()
+            assert port_state is not None
+
+            # SPY should appear in positions
+            assert "SPY" in port_state.positions, (
+                "SPY not found in PortfolioState.positions after market fill."
+            )
+        finally:
+            paper_executor.close_all_positions()
