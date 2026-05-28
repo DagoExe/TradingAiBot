@@ -39,6 +39,13 @@ data/cache/
 *.parquet
 *.feather
 
+# Runtime state (contains live equity / position data)
+state_snapshot.json
+trading_halted.lock
+
+# Docker override (local overrides only)
+docker-compose.override.yml
+
 # OS
 .DS_Store
 Thumbs.db
