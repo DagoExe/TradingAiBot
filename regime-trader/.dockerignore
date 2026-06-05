@@ -1,0 +1,35 @@
+# Never bake runtime state into the image
+trading_halted.lock
+state_snapshot.json
+state_snapshot.tmp
+
+# Secrets
+.env
+config/credentials.yaml
+
+# Models (mounted as volume at runtime)
+models/
+
+# Logs (mounted as volume at runtime)
+logs/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db

@@ -13,7 +13,7 @@ services:
     # For paper trading without --dry-run: remove the --dry-run flag.
     # For live trading: set paper_trading: false in config/settings.yaml
     #   and remove --dry-run (the bot will prompt for confirmation on first run).
-    command: python main.py --dry-run
+    command: python main.py
     logging:
       driver: "json-file"
       options:
