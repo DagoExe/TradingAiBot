@@ -92,6 +92,20 @@ _BACKOFF_MAX    = 60.0   # cap on retry delay
 _MAX_RETRIES    = 5      # attempts before re-raising
 
 
+def _rest_data_feed():
+    """
+    DataFeed for historical / latest-data REST requests.
+
+    Free Alpaca accounts cannot query recent SIP data (the API rejects with
+    "subscription does not permit querying recent SIP data"); IEX is available
+    on every plan.  Set ALPACA_DATA_FEED=sip if the account has a paid
+    market-data subscription.
+    """
+    from alpaca.data.enums import DataFeed
+    name = os.environ.get("ALPACA_DATA_FEED", "iex").strip().lower()
+    return DataFeed.SIP if name == "sip" else DataFeed.IEX
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Configuration dataclass
 # ─────────────────────────────────────────────────────────────────────────────
@@ -348,6 +362,7 @@ class AlpacaClient:
             end               = pd.Timestamp(end, tz="UTC") if end else None,
             limit             = limit,
             adjustment        = adjustment,
+            feed              = _rest_data_feed(),
         )
         response = self._with_retry(self._data_client.get_stock_bars, request)
         return self._bars_to_df(response, symbols)
@@ -361,7 +376,7 @@ class AlpacaClient:
         pd.DataFrame  indexed by symbol; OHLCV columns.
         """
         self._ensure_connected()
-        request = StockLatestBarRequest(symbol_or_symbols=symbols)
+        request = StockLatestBarRequest(symbol_or_symbols=symbols, feed=_rest_data_feed())
         bars    = self._with_retry(self._data_client.get_stock_latest_bar, request)
         records = []
         for sym, bar in bars.items():
@@ -391,7 +406,7 @@ class AlpacaClient:
             bid_size, ask_size, spread_pct, timestamp.
         """
         self._ensure_connected()
-        request = StockLatestQuoteRequest(symbol_or_symbols=symbols)
+        request = StockLatestQuoteRequest(symbol_or_symbols=symbols, feed=_rest_data_feed())
         quotes  = self._with_retry(self._data_client.get_stock_latest_quote, request)
         records = []
         for sym, q in quotes.items():
@@ -422,7 +437,7 @@ class AlpacaClient:
             latest_quote, minute_bar.
         """
         self._ensure_connected()
-        request   = StockSnapshotRequest(symbol_or_symbols=symbols)
+        request   = StockSnapshotRequest(symbol_or_symbols=symbols, feed=_rest_data_feed())
         snapshots = self._with_retry(self._data_client.get_stock_snapshot, request)
         result: Dict[str, Dict] = {}
         for sym, snap in snapshots.items():
