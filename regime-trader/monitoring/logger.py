@@ -87,6 +87,38 @@ def setup_logging(
     _SETUP_DONE = True
 
 
+def configure_root_logging(level: int = logging.INFO) -> None:
+    """
+    Attach console + main.log handlers to the ROOT logger.
+
+    Module-level loggers created with plain ``logging.getLogger(__name__)``
+    (broker.order_executor, data.market_data, …) propagate to the root logger;
+    without this call their records are silently dropped.  Loggers built by
+    :func:`get_logger` set ``propagate=False`` so no duplicates occur.
+
+    Idempotent — safe to call more than once.
+    """
+    root = logging.getLogger()
+    if getattr(root, "_regime_trader_root_configured", False):
+        return
+
+    root.setLevel(level)
+
+    fh = _make_file_handler(_effective_log_dir() / _MAIN_LOG, level)
+    fh.addFilter(_ContextFilter())
+    root.addHandler(fh)
+
+    ch = _make_console_handler(level)
+    ch.addFilter(_ContextFilter())
+    root.addHandler(ch)
+
+    # Reduce noise from third-party libraries
+    for noisy in ("urllib3", "websocket", "websockets", "alpaca", "hpack", "httpx"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+    root._regime_trader_root_configured = True  # type: ignore[attr-defined]
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Public API — logger factories
 # ─────────────────────────────────────────────────────────────────────────────

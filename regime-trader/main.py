@@ -381,7 +381,10 @@ class LiveTrader:
         self._bar_count = 0
 
         if dry_run:
-            logger.warning("⚠️  DRY-RUN MODE — signal pipeline active; NO orders will be sent.")
+            logger.warning(
+                "⚠️  DRY-RUN MODE — no orders sent to the broker; simulated "
+                "fills are logged to logs/dry_run_trades.jsonl."
+            )
 
     # ── Startup ───────────────────────────────────────────────────────────────
 
@@ -396,36 +399,40 @@ class LiveTrader:
                     ("PAPER" if self._broker_cfg.get("paper_trading", True) else "LIVE"))
 
         # ── 1. Connect + verify account ────────────────────────────────────────
-        logger.info("[1/8] Connecting to Alpaca …")
+        logger.info("[1/9] Connecting to Alpaca …")
         self._init_broker()
 
         # ── 2. Market hours ────────────────────────────────────────────────────
-        logger.info("[2/8] Checking market hours …")
+        logger.info("[2/9] Checking market hours …")
         self._check_market_hours()
 
         # ── 3. Load / train HMM ────────────────────────────────────────────────
-        logger.info("[3/8] Loading HMM model …")
+        logger.info("[3/9] Loading HMM model …")
         self._load_or_train_hmm()
 
         # ── 4. RiskManager ────────────────────────────────────────────────────
-        logger.info("[4/8] Initialising RiskManager …")
+        logger.info("[4/9] Initialising RiskManager …")
         self._init_risk_manager()
 
         # ── 5. PositionTracker sync ────────────────────────────────────────────
-        logger.info("[5/8] Syncing positions from Alpaca …")
+        logger.info("[5/9] Syncing positions from Alpaca …")
         self.position_tracker.sync()
 
         # ── 6. Recover snapshot ────────────────────────────────────────────────
-        logger.info("[6/8] Checking for session recovery snapshot …")
+        logger.info("[6/9] Checking for session recovery snapshot …")
         self._recover_snapshot()
 
-        # ── 7. WebSocket feeds ────────────────────────────────────────────────
-        logger.info("[7/8] Starting WebSocket data + trade-update feeds …")
+        # ── 7. Backfill bar buffers ───────────────────────────────────────────
+        logger.info("[7/9] Backfilling historical bars …")
+        self._backfill_buffers()
+
+        # ── 8. WebSocket feeds ────────────────────────────────────────────────
+        logger.info("[8/9] Starting WebSocket data + trade-update feeds …")
         self._start_feeds()
 
-        # ── 8. System online ──────────────────────────────────────────────────
+        # ── 9. System online ──────────────────────────────────────────────────
         self._print_system_state()
-        logger.info("[8/8] ✅  System online — waiting for bars …")
+        logger.info("[9/9] ✅  System online — waiting for bars …")
 
     # ── Main loop ─────────────────────────────────────────────────────────────
 
@@ -657,7 +664,8 @@ class LiveTrader:
         self.risk_manager    = RiskManager(self.config)
         self.circuit_breaker = self.risk_manager.circuit_breaker  # already created internally
         self.order_executor = OrderExecutor(
-            self.alpaca_client, self.risk_manager, self.config
+            self.alpaca_client, self.risk_manager, self.config,
+            dry_run=self.dry_run,
         )
 
     def _recover_snapshot(self) -> None:
@@ -680,6 +688,50 @@ class LiveTrader:
             "Recovered snapshot: regime=%s  daily_trades=%d  peak_equity=%.2f",
             self._last_regime_name, self._daily_trades, self._peak_equity,
         )
+
+    def _backfill_buffers(self) -> None:
+        """
+        Pre-fill the rolling bar buffers with historical bars.
+
+        Without this, signal generation would only start after
+        ``_FEATURE_MIN_BARS`` live bars have arrived — with a 1Day timeframe
+        that means roughly a year of uptime before the first signal.
+        """
+        timeframe = self._broker_cfg.get("timeframe", "1Day")
+        for sym in self.symbols:
+            try:
+                bar_data = self.market_data.fetch_history(
+                    symbols       = [sym],
+                    lookback_bars = _BAR_BUFFER_SIZE,
+                    timeframe     = timeframe,
+                )
+                bars = _bars_for_symbol(bar_data.df, sym)
+            except Exception as exc:
+                logger.warning("Backfill failed for %s: %s — buffer starts empty.", sym, exc)
+                continue
+
+            if bars.empty:
+                logger.warning("Backfill returned no bars for %s.", sym)
+                continue
+
+            buf = self._bar_buffers[sym]
+            for ts, row in bars.tail(_BAR_BUFFER_SIZE).iterrows():
+                buf.append({
+                    "symbol":    sym,
+                    "timestamp": pd.Timestamp(ts),
+                    "open":      float(row.get("open",   0)),
+                    "high":      float(row.get("high",   0)),
+                    "low":       float(row.get("low",    0)),
+                    "close":     float(row.get("close",  0)),
+                    "volume":    float(row.get("volume", 0)),
+                })
+            ready = len(buf) >= _FEATURE_MIN_BARS
+            logger.info(
+                "Backfilled %d bars for %s — %s",
+                len(buf), sym,
+                "signal pipeline READY" if ready
+                else f"warming up ({len(buf)}/{_FEATURE_MIN_BARS})",
+            )
 
     def _start_feeds(self) -> None:
         """Subscribe to bar data and trade-update streams.
@@ -808,8 +860,15 @@ class LiveTrader:
         self._feed_healthy = True
 
         # ── 1. Buffer ─────────────────────────────────────────────────────────
-        self._bar_buffers[sym].append(bar)
-        buf_len = len(self._bar_buffers[sym])
+        # Same-timestamp bar (e.g. today's daily bar after backfill, or an
+        # intraday update of the current bar) replaces the last entry instead
+        # of duplicating it.
+        buf = self._bar_buffers[sym]
+        if buf and pd.Timestamp(buf[-1].get("timestamp")) == pd.Timestamp(ts):
+            buf[-1] = bar
+        else:
+            buf.append(bar)
+        buf_len = len(buf)
 
         # Update price in PositionTracker
         self.position_tracker.update_prices({sym: close})
@@ -958,14 +1017,8 @@ class LiveTrader:
 
             final_sig = decision.modified_signal or sig
 
-            if self.dry_run:
-                logger.info(
-                    "DRY-RUN  would submit: %s %s  size_pct=%.2f  lev=%.2f",
-                    final_sig.direction, final_sig.symbol,
-                    final_sig.position_size_pct, final_sig.leverage,
-                )
-                continue
-
+            # In dry-run the executor runs the full sizing pipeline but
+            # simulates the fill and logs it to logs/dry_run_trades.jsonl.
             try:
                 records = self.order_executor.execute_signal(
                     signal            = final_sig,
@@ -977,7 +1030,8 @@ class LiveTrader:
                     self._daily_trades += len(records)
                     for rec in records:
                         logger.info(
-                            "ORDER  %s %s  qty=%.4f  type=%s  trade_id=%.8s…",
+                            "ORDER%s  %s %s  qty=%.4f  type=%s  trade_id=%.8s…",
+                            " (DRY-RUN)" if self.dry_run else "",
                             rec.side, rec.symbol, rec.quantity,
                             rec.order_type, rec.trade_id,
                         )
@@ -1460,7 +1514,10 @@ def _setup_logging(verbose: bool) -> logging.Logger:
     """Configure logging; use monitoring.logger if available."""
     level = logging.DEBUG if verbose else logging.INFO
     try:
-        from monitoring.logger import get_logger
+        from monitoring.logger import configure_root_logging, get_logger
+        # Root handlers make module-level loggers (broker.order_executor,
+        # data.market_data, …) visible in console and logs/main.log.
+        configure_root_logging(level)
         return get_logger("main", level=level)
     except (ImportError, NotImplementedError):
         pass

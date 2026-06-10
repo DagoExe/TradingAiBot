@@ -39,6 +39,10 @@ data/cache/
 *.parquet
 *.feather
 
+# Runtime state (machine-specific — never deploy or commit)
+state_snapshot.json
+trading_halted.lock
+
 # OS
 .DS_Store
 Thumbs.db

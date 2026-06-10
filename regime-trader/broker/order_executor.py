@@ -25,11 +25,13 @@ All submissions go through :class:`~broker.alpaca_client.AlpacaClient`.
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum, auto
+from pathlib import Path
 from typing import Dict, List, Optional
 import datetime
 
@@ -78,6 +80,8 @@ except ImportError:  # pragma: no cover
 _LIMIT_OFFSET       = 0.001   # ±0.1% from current price for limit orders
 _LIMIT_TIMEOUT_SECS = 30.0   # cancel limit after this many seconds if unfilled
 _MIN_ORDER_USD      = 100.0  # floor: skip orders below this notional value
+
+_DRY_RUN_TRADES_PATH = Path("logs") / "dry_run_trades.jsonl"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -163,6 +167,12 @@ class OrderExecutor:
         StrategyOrchestrator before calling execute_signal.
     config       : dict
         Full settings dict (uses ``broker``, ``risk``, ``strategy`` sections).
+    dry_run      : bool
+        When True, ``execute_signal`` runs the full sizing pipeline but never
+        contacts the broker: it records an immediate simulated fill at the
+        current price, tracks the simulated position internally (so the
+        rebalance-threshold gate behaves like in live mode) and appends each
+        trade to ``logs/dry_run_trades.jsonl``.
     """
 
     def __init__(
@@ -170,10 +180,12 @@ class OrderExecutor:
         client:       AlpacaClient,
         risk_manager: Optional[RiskManager],
         config:       dict,
+        dry_run:      bool = False,
     ) -> None:
         self.client       = client
         self.risk_manager = risk_manager
         self.config       = config
+        self.dry_run      = dry_run
 
         _broker   = config.get("broker",   {})
         _strategy = config.get("strategy", {})
@@ -189,6 +201,10 @@ class OrderExecutor:
         self._timers:         Dict[str, threading.Timer] = {}  # order_id → cancel timer
         self._stop_order_ids: Dict[str, str]             = {}  # symbol → stop-leg order_id
         self._lock = threading.Lock()
+
+        # Dry-run state: symbol → simulated notional ($). Stands in for the
+        # broker positions that would otherwise grow as orders fill.
+        self._sim_positions: Dict[str, float] = {}
 
     # ──────────────────────────────────────────────────────────────────────────
     # Public API — signal execution
@@ -237,6 +253,10 @@ class OrderExecutor:
             target_notional = 0.0
 
         current_notional = current_positions.get(sym, 0.0)
+        if self.dry_run:
+            # Broker positions never change in dry-run — use the simulated
+            # book so the rebalance gate behaves like live trading.
+            current_notional = self._sim_positions.get(sym, current_notional)
         delta_notional   = target_notional - current_notional
 
         # Rebalance threshold gate
@@ -264,6 +284,17 @@ class OrderExecutor:
         abs_qty  = abs(qty_signed)
         trade_id = str(uuid.uuid4())
         records: List[OrderRecord] = []
+
+        if self.dry_run:
+            rec = self._simulate_order(
+                signal          = signal,
+                price           = price,
+                qty             = abs_qty,
+                side            = side,
+                trade_id        = trade_id,
+                target_notional = target_notional,
+            )
+            return [rec]
 
         if (
             side == "buy"
@@ -760,6 +791,83 @@ class OrderExecutor:
     # ──────────────────────────────────────────────────────────────────────────
     # Private helpers
     # ──────────────────────────────────────────────────────────────────────────
+
+    def _simulate_order(
+        self,
+        signal:          Signal,
+        price:           float,
+        qty:             float,
+        side:            str,
+        trade_id:        str,
+        target_notional: float,
+    ) -> OrderRecord:
+        """
+        Dry-run order: record an immediate simulated fill at ``price``.
+
+        No broker call is made.  The simulated position book is updated and
+        the trade is appended to ``logs/dry_run_trades.jsonl`` so the session
+        leaves a persistent, inspectable trail.
+        """
+        now    = datetime.datetime.utcnow()
+        record = OrderRecord(
+            order_id          = f"dry-{trade_id[:8]}",
+            client_order_id   = trade_id,
+            symbol            = signal.symbol,
+            side              = side,
+            quantity          = qty,
+            order_type        = "limit",
+            limit_price       = round(price, 2),
+            time_in_force     = self._default_tif,
+            status            = OrderStatus.FILLED,
+            submitted_at      = now,
+            filled_at         = now,
+            filled_avg_price  = price,
+            filled_qty        = qty,
+            stop_price        = signal.stop_loss,
+            take_profit_price = signal.take_profit,
+            trade_id          = trade_id,
+            notes             = "dry-run simulated fill",
+        )
+
+        with self._lock:
+            self._open_orders[record.order_id] = record
+            self._sim_positions[signal.symbol] = target_notional
+
+        logger.info(
+            "DRY-RUN FILL: %s %s  qty=%.4f @ %.2f  notional=%.2f  "
+            "stop=%s  tp=%s  trade_id=%.8s…",
+            side, signal.symbol, qty, price, qty * price,
+            f"{signal.stop_loss:.2f}"   if signal.stop_loss   else "None",
+            f"{signal.take_profit:.2f}" if signal.take_profit else "None",
+            trade_id,
+        )
+        self._append_dry_run_trade(record, target_notional)
+        return record
+
+    def _append_dry_run_trade(
+        self,
+        record:          OrderRecord,
+        target_notional: float,
+    ) -> None:
+        """Append one simulated trade as a JSON line to the dry-run trade log."""
+        entry = {
+            "timestamp":       record.submitted_at.isoformat(),
+            "trade_id":        record.trade_id,
+            "symbol":          record.symbol,
+            "side":            record.side,
+            "qty":             record.quantity,
+            "fill_price":      record.filled_avg_price,
+            "notional":        round(record.quantity * (record.filled_avg_price or 0.0), 2),
+            "target_notional": round(target_notional, 2),
+            "stop_loss":       record.stop_price,
+            "take_profit":     record.take_profit_price,
+        }
+        try:
+            _DRY_RUN_TRADES_PATH.parent.mkdir(parents=True, exist_ok=True)
+            with open(_DRY_RUN_TRADES_PATH, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, default=str) + "\n")
+        except OSError as exc:
+            logger.warning("Could not write dry-run trade log: %s", exc)
 
     def _compute_trades(
         self,
