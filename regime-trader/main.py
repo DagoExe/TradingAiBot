@@ -789,33 +789,52 @@ class LiveTrader:
         callback would.  Deduplicates by timestamp so the same bar is never
         processed twice.
         """
-        _last_ts: Dict[str, Any] = {}
+        _last_ts:    Dict[str, Any]   = {}
+        _last_close: Dict[str, float] = {}
+        timeframe = self._broker_cfg.get("timeframe", "1Day")
+
+        def _fetch_daily_bar(sym: str) -> Optional[dict]:
+            """Latest TRUE daily bar (same endpoint as backfill, so timestamps
+            match the buffered history).  get_latest_bar would return a
+            1-minute bar, which must never be appended to a daily buffer."""
+            start = (pd.Timestamp.utcnow() - pd.Timedelta(days=7)).strftime("%Y-%m-%d")
+            df = self.alpaca_client.get_bars([sym], "1Day", start=start)
+            if df.empty:
+                return None
+            df  = _bars_for_symbol(df, sym)
+            row = df.iloc[-1]
+            return {
+                "symbol":    sym,
+                "timestamp": pd.Timestamp(df.index[-1]),
+                "open":      float(row.get("open",   0)),
+                "high":      float(row.get("high",   0)),
+                "low":       float(row.get("low",    0)),
+                "close":     float(row.get("close",  0)),
+                "volume":    float(row.get("volume", 0)),
+            }
 
         def _poll() -> None:
             while not self._shutdown.is_set():
                 for sym in self.symbols:
                     try:
-                        bar = self.market_data.get_latest_bar(sym)
-                        if bar is None:
+                        if timeframe == "1Day":
+                            bar = _fetch_daily_bar(sym)
+                        else:
+                            bar = self.market_data.get_latest_bar(sym)
+                        if bar is None or bar.get("timestamp") is None:
                             continue
-                        ts = bar.get("timestamp")
-                        if ts is None:
+                        ts = pd.Timestamp(bar["timestamp"])
+                        bar["timestamp"] = ts
+                        # Skip only if neither the bar nor its close moved:
+                        # today's daily bar keeps evolving intraday and the
+                        # buffer replaces the same-timestamp entry in place.
+                        if _last_ts.get(sym) == ts and _last_close.get(sym) == bar["close"]:
                             continue
-                        ts = pd.Timestamp(ts)
-                        if _last_ts.get(sym) == ts:
-                            continue  # same bar, skip
-                        _last_ts[sym] = ts
+                        _last_ts[sym]    = ts
+                        _last_close[sym] = bar["close"]
                         try:
-                            self._bar_queue.put_nowait({
-                                "symbol":    sym,
-                                "timestamp": ts,
-                                "open":      float(bar.get("open",   0)),
-                                "high":      float(bar.get("high",   0)),
-                                "low":       float(bar.get("low",    0)),
-                                "close":     float(bar.get("close",  0)),
-                                "volume":    float(bar.get("volume", 0)),
-                            })
-                            logger.debug("REST poll: new bar for %s @ %s", sym, ts)
+                            self._bar_queue.put_nowait(bar)
+                            logger.debug("REST poll: bar update for %s @ %s", sym, ts)
                         except queue.Full:
                             logger.warning("Bar queue full — dropping REST bar for %s", sym)
                     except Exception as exc:
