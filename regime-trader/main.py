@@ -362,7 +362,8 @@ class LiveTrader:
 
         # Regime tracking
         self._current_regime_state = None      # RegimeState | None
-        self._last_regime_name: str = "UNKNOWN"
+        self._last_regime_name: str = "UNKNOWN"   # regime of most recent bar (dashboard)
+        self._last_regime_by_symbol: Dict[str, str] = {}
         self._regime_history: List[dict]  = []
 
         # Session counters (restored from snapshot)
@@ -896,8 +897,13 @@ class LiveTrader:
             return
 
         # ── 3. HMM prediction (forward algorithm — no lookahead) ─────────────
+        # reset_filter=True: the engine's stability/flicker filter is shared,
+        # so each symbol's full-window pass must start from a clean state or
+        # regime confirmations leak across symbols.
         try:
-            regime_states = self.hmm_engine.predict_regime_filtered(feat_df)
+            regime_states = self.hmm_engine.predict_regime_filtered(
+                feat_df, reset_filter=True
+            )
             regime_state  = regime_states[-1]   # current bar only
         except Exception as exc:
             logger.warning(
@@ -911,20 +917,24 @@ class LiveTrader:
         is_flickering = self.hmm_engine.is_flickering()
         regime_name   = str(getattr(regime_state.label, "value", regime_state.label))
 
-        # Track regime changes for position metadata
-        if regime_name != self._last_regime_name:
+        # Track regime changes per symbol — a single global comparison would
+        # report a fake "change" every time the loop moves to the next symbol.
+        prev_regime = self._last_regime_by_symbol.get(sym, "UNKNOWN")
+        if regime_name != prev_regime:
             logger.info(
-                "Regime change: %s → %s  (confirmed=%s  prob=%.3f)",
-                self._last_regime_name, regime_name,
+                "Regime change [%s]: %s → %s  (confirmed=%s  prob=%.3f)",
+                sym, prev_regime, regime_name,
                 is_confirmed, regime_state.probability,
             )
-            self._last_regime_name = regime_name
+            self._last_regime_by_symbol[sym] = regime_name
             self._regime_history.append({
                 "timestamp": str(pd.Timestamp.utcnow()),
+                "symbol":    sym,
                 "regime":    regime_name,
                 "confirmed": is_confirmed,
                 "prob":      regime_state.probability,
             })
+        self._last_regime_name = regime_name
 
         self.position_tracker.update_regime(sym, regime_name)
         self._current_regime_state = regime_state

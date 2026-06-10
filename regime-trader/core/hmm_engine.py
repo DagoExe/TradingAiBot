@@ -282,7 +282,10 @@ class _RegimeStabilityFilter:
             self._confirmed_regime = self._candidate_regime
             self._consecutive_bars = self._candidate_count
             self._change_bar_indices.append(self._bar_index)
-            logger.warning(
+            # DEBUG: live mode re-runs the filter over the full history every
+            # bar, so per-change WARNINGs would flood the log. The current-bar
+            # regime change is logged at INFO by the caller (main).
+            logger.debug(
                 "Regime change CONFIRMED: state=%d  consecutive=%d  bar=%d",
                 self._confirmed_regime, self._consecutive_bars, self._bar_index,
             )
@@ -548,7 +551,7 @@ class HMMEngine:
                 label = RegimeLabel.UNKNOWN
 
             if just_confirmed:
-                logger.warning(
+                logger.debug(
                     "Regime CONFIRMED at bar %d (%s): %s  p=%.3f",
                     t, ts, label.value, eff_prob,
                 )

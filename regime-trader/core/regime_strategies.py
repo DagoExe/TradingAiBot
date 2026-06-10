@@ -391,6 +391,9 @@ class LowVolBullStrategy(BaseStrategy):
         stop_atr  = price  - self._atr_stop_mult * atr
         stop_ema  = ema50  - self._ema_stop_mult  * atr
         stop_loss = max(stop_atr, stop_ema)    # tighter stop (higher price)
+        # A dip below EMA50 can push the EMA-based stop above the current
+        # price — a LONG stop must always sit below entry.
+        stop_loss = min(stop_loss, price - 0.5 * atr)
 
         reasoning = (
             f"{self.strategy_name}: low-vol regime ({regime_state.label.value if hasattr(regime_state.label, 'value') else regime_state.label}). "
@@ -483,6 +486,8 @@ class MidVolCautiousStrategy(BaseStrategy):
         trend_up   = price > ema50
         allocation = self._alloc_trend_up if trend_up else self._alloc_trend_down
         stop_loss  = ema50 - self._ema_stop_mult * atr
+        # A LONG stop must always sit below entry (price can dip under EMA50)
+        stop_loss  = min(stop_loss, price - 0.5 * atr)
         trend_desc = "above EMA50 (trend intact)" if trend_up else "below EMA50 (trend broken)"
 
         reasoning = (
@@ -573,6 +578,8 @@ class HighVolDefensiveStrategy(BaseStrategy):
             return None
 
         stop_loss = ema50 - self._ema_stop_mult * atr   # wider than MidVol
+        # A LONG stop must always sit below entry (price can dip under EMA50)
+        stop_loss = min(stop_loss, price - 0.5 * atr)
 
         reasoning = (
             f"{self.strategy_name}: high-vol regime — reducing to 60 %, staying LONG "
