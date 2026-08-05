@@ -1,0 +1,515 @@
+"""
+tests/test_web_dashboard.py
+===========================
+Unit tests for :mod:`monitoring.web_dashboard` — the read-only browser
+dashboard and JSON API served by ``python main.py --web-dashboard``.
+
+Test scope
+----------
+Snapshot parsing
+  WD-01  Missing snapshot file → ("missing") payload, no exception
+  WD-02  Corrupt / truncated JSON → ("corrupt") payload, no exception
+  WD-03  Non-dict JSON payload → treated as corrupt
+  WD-04  Legacy snapshot (pre-web-dashboard keys only) still renders
+  WD-05  Enriched snapshot maps into regime/portfolio/risk/positions blocks
+  WD-06  Staleness flag driven by saved_at age
+
+Health endpoint
+  WD-07  Fresh snapshot during market hours → 200
+  WD-08  Stale snapshot during market hours → 503
+  WD-09  Missing snapshot while the market is closed → 200 (not enforced)
+
+Configuration & auth
+  WD-10  Non-loopback host without a token is refused at start-up
+  WD-11  DASHBOARD_AUTH_TOKEN overrides settings.yaml
+  WD-12  No token configured → endpoints open
+  WD-13  Token configured → 401 without it, 200 with header or query param
+  WD-14  /healthz stays reachable without a token
+  WD-15  Reported URL honours public_url / non-bindable hosts
+
+History log
+  WD-16  append_history writes one JSON line per call
+  WD-17  Records older than the retention window are pruned
+  WD-18  Corrupt lines are skipped by the reader
+  WD-19  session_history filters on session_start, falling back to full log
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from monitoring import web_dashboard as wd
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _snapshot(saved_at: datetime.datetime, **extra) -> dict:
+    """Minimal legacy-format snapshot; *extra* adds the enriched keys."""
+    base = {
+        "saved_at":           saved_at.isoformat(),
+        "session_start":      (saved_at - datetime.timedelta(hours=2)).isoformat(),
+        "current_regime":     "LOW_VOL_BULL",
+        "daily_trades":       3,
+        "trading_date":       str(saved_at.date()),
+        "daily_open_equity":  100_000.0,
+        "weekly_open_equity": 99_000.0,
+        "peak_equity":        101_000.0,
+        "last_train_date":    str(saved_at.date()),
+        "regime_history":     [],
+        "dry_run":            False,
+        "total_nav":          100_500.0,
+        "open_positions":     ["SPY", "QQQ"],
+    }
+    base.update(extra)
+    return base
+
+
+def _write(path: Path, snap: dict) -> Path:
+    path.write_text(json.dumps(snap), encoding="utf-8")
+    return path
+
+
+# A Wednesday 14:00 UTC = 10:00 ET → inside regular trading hours.
+MARKET_OPEN_UTC   = datetime.datetime(2026, 3, 4, 15, 0, 0)
+# Saturday → market closed.
+MARKET_CLOSED_UTC = datetime.datetime(2026, 3, 7, 15, 0, 0)
+
+
+# ---------------------------------------------------------------------------
+# WD-01 … WD-06  Snapshot parsing
+# ---------------------------------------------------------------------------
+
+class TestSnapshotParsing:
+
+    def test_missing_snapshot_is_reported_not_raised(self, tmp_path):
+        """WD-01: absent file → error='missing' and an 'available': False payload."""
+        snap, err = wd.load_snapshot(tmp_path / "nope.json")
+        assert snap is None and err == "missing"
+
+        payload = wd.build_state_payload(snap, err)
+        assert payload["available"] is False
+        assert payload["error"] == "missing"
+        assert "Waiting for state snapshot" in payload["message"]
+
+    def test_corrupt_snapshot_is_reported_not_raised(self, tmp_path):
+        """WD-02: half-written JSON must not take the dashboard down."""
+        path = tmp_path / "state_snapshot.json"
+        path.write_text('{"saved_at": "2026-01-01T00:00:00", "total_nav": 10', encoding="utf-8")
+
+        snap, err = wd.load_snapshot(path)
+        assert snap is None and err == "corrupt"
+
+        payload = wd.build_state_payload(snap, err)
+        assert payload["available"] is False
+        assert payload["error"] == "corrupt"
+
+    def test_non_dict_json_is_corrupt(self, tmp_path):
+        """WD-03: a JSON list is not a snapshot."""
+        path = tmp_path / "state_snapshot.json"
+        path.write_text("[1, 2, 3]", encoding="utf-8")
+        snap, err = wd.load_snapshot(path)
+        assert snap is None and err == "corrupt"
+
+    def test_legacy_snapshot_still_renders(self, tmp_path):
+        """WD-04: a pre-web-dashboard snapshot yields defaults, never KeyError."""
+        now  = wd.utcnow()
+        snap = _snapshot(now)
+        payload = wd.build_state_payload(snap, None, now=now)
+
+        assert payload["available"] is True
+        assert payload["regime"]["name"] == "LOW_VOL_BULL"
+        assert payload["regime"]["probability"] == 0.0
+        assert payload["portfolio"]["nav"] == 100_500.0
+        assert payload["risk"]["cb_level"] == "NONE"
+        assert payload["risk"]["daily_dd_limit_pct"] == 0.03
+        assert payload["mode"] == "PAPER"
+        # Symbols-only fallback: one row per open position
+        assert [p["symbol"] for p in payload["positions"]] == ["SPY", "QQQ"]
+        assert payload["events"] == []
+
+    def test_enriched_snapshot_is_mapped(self, tmp_path):
+        """WD-05: the additive snapshot keys land in the right payload blocks."""
+        now  = wd.utcnow()
+        snap = _snapshot(
+            now,
+            mode                   = "DRY-RUN",
+            dry_run                = True,
+            cb_level               = "REDUCE_DAILY",
+            signals_paused         = True,
+            pnl_today              = -250.0,
+            pnl_pct                = -0.0025,
+            gross_exposure         = 50_250.0,
+            leverage               = 0.5,
+            regime_prob            = 0.81,
+            regime_stability_bars  = 4,
+            regime_flicker_count   = 2,
+            regime_flicker_window  = 20,
+            max_daily_trades       = 20,
+            drawdowns = {
+                "daily_pct": -0.012, "daily_limit_pct": 0.03,
+                "weekly_pct": -0.02, "weekly_limit_pct": 0.07,
+                "peak_pct": -0.005,  "peak_limit_pct": 0.10,
+            },
+            positions_detail = [{
+                "symbol": "SPY", "qty": 10.0, "avg_entry_price": 500.0,
+                "current_price": 510.0, "market_value": 5100.0,
+                "unrealised_pl": 100.0, "unrealised_pl_pct": 0.02,
+                "stop_price": 480.0, "weight_pct": 0.05,
+                "regime_at_entry": "LOW_VOL_BULL", "holding_bars": 7,
+            }],
+            recent_events = [{"time": now.isoformat(), "kind": "order", "text": "BUY SPY"}],
+        )
+        payload = wd.build_state_payload(snap, None, now=now)
+
+        assert payload["mode"] == "DRY-RUN"
+        assert payload["regime"]["probability"] == 0.81
+        assert payload["regime"]["stability_bars"] == 4
+        assert payload["risk"]["cb_level"] == "REDUCE_DAILY"
+        assert payload["risk"]["weekly_dd_pct"] == -0.02
+        assert payload["trading"]["signals_paused"] is True
+        assert payload["portfolio"]["pnl_today"] == -250.0
+        assert payload["portfolio"]["exposure_pct"] == pytest.approx(50_250.0 / 100_500.0)
+
+        pos = payload["positions"][0]
+        assert pos["symbol"] == "SPY"
+        assert pos["stop_price"] == 480.0
+        assert pos["weight_pct"] == 0.05
+        assert payload["events"][0]["text"] == "BUY SPY"
+
+    def test_staleness_flag(self):
+        """WD-06: 'stale' flips once saved_at is older than the threshold."""
+        now = wd.utcnow()
+        fresh = wd.build_state_payload(_snapshot(now - datetime.timedelta(minutes=2)), None, now=now)
+        old   = wd.build_state_payload(_snapshot(now - datetime.timedelta(minutes=40)), None, now=now)
+
+        assert fresh["stale"] is False
+        assert old["stale"] is True
+        assert old["age_seconds"] == pytest.approx(2400, abs=5)
+
+    def test_unparsable_saved_at_yields_unknown_age(self):
+        """A garbage timestamp must not raise — age is simply unknown."""
+        payload = wd.build_state_payload({"saved_at": "not-a-date", "total_nav": 1.0}, None)
+        assert payload["age_seconds"] is None
+        assert payload["stale"] is False
+
+
+# ---------------------------------------------------------------------------
+# WD-07 … WD-09  /healthz semantics
+# ---------------------------------------------------------------------------
+
+class TestHealthStatus:
+
+    def test_fresh_snapshot_during_market_hours_is_healthy(self):
+        """WD-07."""
+        snap = _snapshot(MARKET_OPEN_UTC - datetime.timedelta(minutes=1))
+        status, body = wd.health_status(snap, now=MARKET_OPEN_UTC)
+        assert status == 200 and body["status"] == "ok"
+        assert body["market_open"] is True
+
+    def test_stale_snapshot_during_market_hours_is_unhealthy(self):
+        """WD-08: older than 15 minutes with the market open → 503."""
+        snap = _snapshot(MARKET_OPEN_UTC - datetime.timedelta(minutes=20))
+        status, body = wd.health_status(snap, now=MARKET_OPEN_UTC)
+        assert status == 503 and body["status"] == "unhealthy"
+
+    def test_missing_snapshot_during_market_hours_is_unhealthy(self):
+        """WD-08b."""
+        status, _ = wd.health_status(None, now=MARKET_OPEN_UTC)
+        assert status == 503
+
+    def test_market_closed_is_always_healthy(self):
+        """WD-09: no bars are expected out of hours — staleness not enforced."""
+        status, body = wd.health_status(None, now=MARKET_CLOSED_UTC)
+        assert status == 200 and body["market_open"] is False
+
+    def test_is_market_hours_boundaries(self):
+        """09:30–16:00 ET on weekdays only."""
+        assert wd.is_market_hours(datetime.datetime(2026, 3, 4, 14, 35)) is True    # 09:35 ET
+        assert wd.is_market_hours(datetime.datetime(2026, 3, 4, 14, 20)) is False   # 09:20 ET
+        assert wd.is_market_hours(datetime.datetime(2026, 3, 4, 22, 0))  is False   # 17:00 ET
+        assert wd.is_market_hours(datetime.datetime(2026, 3, 7, 16, 0))  is False   # Saturday
+
+
+# ---------------------------------------------------------------------------
+# WD-10, WD-11, WD-15  Configuration
+# ---------------------------------------------------------------------------
+
+class TestWebDashboardConfig:
+
+    def test_public_host_without_token_is_refused(self, monkeypatch):
+        """WD-10: never publish the dashboard to the LAN unauthenticated."""
+        monkeypatch.delenv("DASHBOARD_AUTH_TOKEN", raising=False)
+        config = {"monitoring": {"web_dashboard": {"host": "0.0.0.0", "port": 8899}}}
+        with pytest.raises(ValueError, match="auth token"):
+            wd.load_web_config(config)
+
+    def test_public_host_with_token_is_allowed(self, monkeypatch):
+        monkeypatch.delenv("DASHBOARD_AUTH_TOKEN", raising=False)
+        config = {"monitoring": {"web_dashboard": {"host": "0.0.0.0", "auth_token": "s3cr3t"}}}
+        cfg = wd.load_web_config(config)
+        assert cfg.requires_auth is True and cfg.is_loopback is False
+
+    def test_cli_host_override_is_validated_too(self, monkeypatch):
+        """A --host flag cannot bypass the token requirement."""
+        monkeypatch.delenv("DASHBOARD_AUTH_TOKEN", raising=False)
+        with pytest.raises(ValueError):
+            wd.load_web_config({}, host="192.168.1.20")
+
+    def test_env_token_overrides_config(self, monkeypatch):
+        """WD-11: DASHBOARD_AUTH_TOKEN wins over settings.yaml."""
+        monkeypatch.setenv("DASHBOARD_AUTH_TOKEN", "from-env")
+        config = {"monitoring": {"web_dashboard": {"auth_token": "from-yaml"}}}
+        assert wd.load_web_config(config).auth_token == "from-env"
+
+        monkeypatch.setenv("DASHBOARD_AUTH_TOKEN", "   ")
+        assert wd.load_web_config(config).auth_token == "from-yaml"
+
+    def test_defaults_are_loopback(self, monkeypatch):
+        monkeypatch.delenv("DASHBOARD_AUTH_TOKEN", raising=False)
+        cfg = wd.load_web_config({})
+        assert cfg.host == "127.0.0.1" and cfg.port == 8899
+        assert cfg.requires_auth is False
+
+    def test_cli_port_override(self, monkeypatch):
+        monkeypatch.delenv("DASHBOARD_AUTH_TOKEN", raising=False)
+        config = {"monitoring": {"web_dashboard": {"port": 8899}}}
+        assert wd.load_web_config(config, port=9100).port == 9100
+
+    def test_reported_url(self, monkeypatch):
+        """WD-15: 0.0.0.0 is not browsable; public_url wins when configured."""
+        monkeypatch.delenv("DASHBOARD_AUTH_TOKEN", raising=False)
+        assert wd.WebDashboardConfig(host="127.0.0.1", port=8899).url == "http://127.0.0.1:8899"
+        assert wd.WebDashboardConfig(host="0.0.0.0", port=9000, auth_token="t").url == \
+            "http://127.0.0.1:9000"
+        assert wd.WebDashboardConfig(
+            host="0.0.0.0", port=9000, auth_token="t",
+            public_url="https://bot.example.ts.net/",
+        ).url == "https://bot.example.ts.net"
+
+
+# ---------------------------------------------------------------------------
+# WD-12 … WD-14  HTTP layer (auth)
+# ---------------------------------------------------------------------------
+
+class TestHttpEndpoints:
+    """Exercised through FastAPI's TestClient; skipped when FastAPI is absent."""
+
+    @pytest.fixture
+    def client_factory(self, tmp_path):
+        pytest.importorskip("fastapi", reason="FastAPI not installed")
+        from fastapi.testclient import TestClient
+
+        snap_path = _write(tmp_path / "state_snapshot.json", _snapshot(wd.utcnow()))
+        hist_path = tmp_path / "state_history.jsonl"
+        hist_path.write_text(
+            json.dumps({"timestamp": wd.utcnow().isoformat(), "nav": 100_500.0,
+                        "regime": "LOW_VOL_BULL", "cb_level": "NONE"}) + "\n",
+            encoding="utf-8",
+        )
+
+        def _make(token: str = ""):
+            cfg = wd.WebDashboardConfig(host="127.0.0.1", port=8899, auth_token=token)
+            app = wd.create_app(web_config=cfg, snapshot_path=snap_path, history_path=hist_path)
+            return TestClient(app)
+
+        return _make
+
+    def test_endpoints_open_without_token(self, client_factory):
+        """WD-12: loopback + no token → no auth wall."""
+        client = client_factory()
+        assert client.get("/").status_code == 200
+        assert client.get("/api/state").status_code == 200
+        assert client.get("/api/history").status_code == 200
+
+    def test_state_endpoint_shape(self, client_factory):
+        body = client_factory().get("/api/state").json()
+        assert body["available"] is True
+        for key in ("regime", "portfolio", "positions", "risk", "trading", "events"):
+            assert key in body
+
+    def test_history_endpoint_shape(self, client_factory):
+        body = client_factory().get("/api/history").json()
+        assert body["count"] == len(body["points"]) == 1
+        assert body["points"][0]["nav"] == 100_500.0
+
+    def test_token_required_when_configured(self, client_factory):
+        """WD-13: 401 without the token, 200 with header or query parameter."""
+        client = client_factory(token="s3cr3t")
+
+        assert client.get("/api/state").status_code == 401
+        assert client.get("/").status_code == 401
+        assert client.get("/api/history").status_code == 401
+        assert client.get("/api/state?token=wrong").status_code == 401
+
+        assert client.get("/api/state?token=s3cr3t").status_code == 200
+        assert client.get(
+            "/api/state", headers={"Authorization": "Bearer s3cr3t"}
+        ).status_code == 200
+        assert client.get("/", headers={"Authorization": "Bearer s3cr3t"}).status_code == 200
+
+    def test_healthz_never_requires_a_token(self, client_factory):
+        """WD-14: external monitors must reach /healthz without the secret."""
+        assert client_factory(token="s3cr3t").get("/healthz").status_code in (200, 503)
+
+    def test_index_page_is_self_contained(self, client_factory):
+        """No external script/style hosts — a strict-offline page."""
+        html = client_factory().get("/").text
+        assert "<title>regime-trader</title>" in html
+        assert "src=\"http" not in html and "href=\"http" not in html
+        assert "cdn" not in html.lower()
+
+    def test_missing_snapshot_returns_waiting_payload(self, tmp_path):
+        """The dashboard starts with no trading bot running."""
+        pytest.importorskip("fastapi", reason="FastAPI not installed")
+        from fastapi.testclient import TestClient
+
+        app = wd.create_app(
+            web_config    = wd.WebDashboardConfig(host="127.0.0.1"),
+            snapshot_path = tmp_path / "absent.json",
+            history_path  = tmp_path / "absent.jsonl",
+        )
+        client = TestClient(app)
+        assert client.get("/").status_code == 200          # page still served
+
+        body = client.get("/api/state").json()
+        assert body["available"] is False and body["error"] == "missing"
+        assert client.get("/api/history").json() == {
+            "session_start": None, "count": 0, "points": [],
+        }
+
+
+# ---------------------------------------------------------------------------
+# WD-16 … WD-19  History log
+# ---------------------------------------------------------------------------
+
+class TestHistoryLog:
+
+    def test_append_writes_one_line_per_record(self, tmp_path):
+        """WD-16."""
+        path = tmp_path / "logs" / "state_history.jsonl"
+        for nav in (100.0, 101.0, 102.0):
+            wd.append_history(
+                {"timestamp": wd.utcnow().isoformat(), "nav": nav,
+                 "regime": "LOW_VOL_BULL", "cb_level": "NONE"},
+                path=path,
+            )
+        lines = path.read_text(encoding="utf-8").strip().splitlines()
+        assert len(lines) == 3
+        assert [json.loads(l)["nav"] for l in lines] == [100.0, 101.0, 102.0]
+
+    def test_append_never_raises_on_unwritable_path(self, tmp_path):
+        """A broken log path must not disturb the trading loop."""
+        blocker = tmp_path / "blocker"
+        blocker.write_text("not a directory", encoding="utf-8")
+        wd.append_history({"timestamp": wd.utcnow().isoformat(), "nav": 1.0},
+                          path=blocker / "sub" / "history.jsonl")
+
+    def test_rotation_drops_records_older_than_retention(self, tmp_path):
+        """WD-17: only the last 30 days survive."""
+        path = tmp_path / "state_history.jsonl"
+        now  = wd.utcnow()
+        rows = [
+            {"timestamp": (now - datetime.timedelta(days=d)).isoformat(),
+             "nav": 100.0 + d, "regime": "LOW_VOL_BULL", "cb_level": "NONE"}
+            for d in (90, 45, 31, 29, 5, 0)
+        ]
+        path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+        dropped = wd.prune_history(path, retention_days=30, now=now)
+        assert dropped == 3
+
+        kept = wd.read_history(path)
+        assert len(kept) == 3
+        assert all(
+            wd._parse_iso(r["timestamp"]) >= now - datetime.timedelta(days=30) for r in kept
+        )
+
+    def test_prune_is_atomic_and_idempotent(self, tmp_path):
+        path = tmp_path / "state_history.jsonl"
+        now  = wd.utcnow()
+        path.write_text(
+            json.dumps({"timestamp": (now - datetime.timedelta(days=1)).isoformat(),
+                        "nav": 1.0}) + "\n",
+            encoding="utf-8",
+        )
+        assert wd.prune_history(path, retention_days=30, now=now) == 0
+        assert len(wd.read_history(path)) == 1
+        assert not list(path.parent.glob("*.tmp"))
+
+    def test_append_triggers_rotation(self, tmp_path):
+        """append_history prunes on its first call in a fresh process."""
+        path = tmp_path / "state_history.jsonl"
+        now  = wd.utcnow()
+        path.write_text(
+            json.dumps({"timestamp": (now - datetime.timedelta(days=400)).isoformat(),
+                        "nav": 1.0}) + "\n",
+            encoding="utf-8",
+        )
+        wd.append_history({"timestamp": now.isoformat(), "nav": 2.0},
+                          path=path, force_prune=True)
+        navs = [r["nav"] for r in wd.read_history(path)]
+        assert navs == [2.0]
+
+    def test_reader_skips_corrupt_lines(self, tmp_path):
+        """WD-18: a half-written line must not fail the whole request."""
+        path = tmp_path / "state_history.jsonl"
+        now  = wd.utcnow()
+        path.write_text(
+            json.dumps({"timestamp": now.isoformat(), "nav": 100.0}) + "\n"
+            + '{"timestamp": "2026-01-01T00:00:00", "nav": 9\n'          # truncated
+            + "\n"                                                       # blank
+            + json.dumps({"timestamp": now.isoformat(), "nav": 101.0}) + "\n",
+            encoding="utf-8",
+        )
+        assert [r["nav"] for r in wd.read_history(path)] == [100.0, 101.0]
+
+    def test_reader_limit_keeps_newest(self, tmp_path):
+        path = tmp_path / "state_history.jsonl"
+        now  = wd.utcnow()
+        path.write_text(
+            "\n".join(
+                json.dumps({"timestamp": now.isoformat(), "nav": float(i)}) for i in range(10)
+            ) + "\n",
+            encoding="utf-8",
+        )
+        assert [r["nav"] for r in wd.read_history(path, limit=3)] == [7.0, 8.0, 9.0]
+
+    def test_session_history_filters_on_session_start(self, tmp_path):
+        """WD-19: only points from the running session feed the equity curve."""
+        path = tmp_path / "state_history.jsonl"
+        now  = wd.utcnow()
+        start = now - datetime.timedelta(hours=1)
+        path.write_text(
+            "\n".join(json.dumps(r) for r in [
+                {"timestamp": (now - datetime.timedelta(days=2)).isoformat(), "nav": 1.0},
+                {"timestamp": (start + datetime.timedelta(minutes=5)).isoformat(), "nav": 2.0},
+                {"timestamp": now.isoformat(), "nav": 3.0},
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        out = wd.session_history({"session_start": start.isoformat()}, path=path)
+        assert out["count"] == 2
+        assert [p["nav"] for p in out["points"]] == [2.0, 3.0]
+
+    def test_session_history_falls_back_to_full_log(self, tmp_path):
+        """A restarted bot with no points yet still shows the previous curve."""
+        path = tmp_path / "state_history.jsonl"
+        now  = wd.utcnow()
+        path.write_text(
+            json.dumps({"timestamp": (now - datetime.timedelta(days=3)).isoformat(),
+                        "nav": 5.0}) + "\n",
+            encoding="utf-8",
+        )
+        out = wd.session_history({"session_start": now.isoformat()}, path=path)
+        assert out["count"] == 1 and out["session_start"] is None
+
+    def test_missing_history_file_reads_empty(self, tmp_path):
+        assert wd.read_history(tmp_path / "absent.jsonl") == []
+        assert wd.prune_history(tmp_path / "absent.jsonl") == 0
