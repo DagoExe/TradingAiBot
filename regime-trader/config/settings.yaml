@@ -164,3 +164,24 @@ monitoring:
 
   # Minimum gap (minutes) between repeated alerts for the same event type
   alert_rate_limit_minutes: 15
+
+  # Browser dashboard + JSON API — served by `python main.py --web-dashboard`
+  # in a SEPARATE process that only reads state_snapshot.json.
+  web_dashboard:
+    enabled: true
+
+    # Bind address.  127.0.0.1 = this machine only (recommended).  Any other
+    # host makes auth_token MANDATORY — start-up is refused without one.
+    # To reach the dashboard from another device, prefer a Tailscale /
+    # cloudflared tunnel over binding 0.0.0.0 (see README).
+    host: "127.0.0.1"
+    port: 8899
+
+    # Shared secret for `Authorization: Bearer <token>` / `?token=<token>`.
+    # NEVER commit a real token — set DASHBOARD_AUTH_TOKEN in .env instead;
+    # the environment variable takes precedence over this value.
+    auth_token: ""
+
+    # Optional externally reachable URL (tunnel / reverse proxy) reported by
+    # the Telegram /dashboard command.  Empty → http://<host>:<port>.
+    public_url: ""
