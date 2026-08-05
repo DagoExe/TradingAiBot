@@ -1558,3 +1558,45 @@ class TestBacktesterRiskCaps:
     def test_empty_signals_zero_allocation(self, full_config):
         bt, _ = self._backtester(full_config)
         assert bt._risk_capped_allocation([]) == 0.0
+
+
+class TestEmptyFoldNavContinuity:
+    """Fix #11: a failed fold must continue from start_nav, not initial_capital."""
+
+    def test_failed_fold_keeps_start_nav(self, full_config):
+        from backtest.backtester import Backtester, FoldIndices
+        cfg = {
+            **full_config,
+            "backtest": {"initial_capital": 100_000, "risk_free_rate": 0.045},
+            "broker":   {"timeframe": "1Day"},
+        }
+        bt   = Backtester(cfg, ["SPY"])
+        idx  = pd.date_range("2020-01-01", periods=100, freq="B")
+        bars = pd.DataFrame(
+            {"open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1.0},
+            index=idx,
+        )
+        fi  = FoldIndices(fold_id=1, train_start=0, train_end=50,
+                          test_start=50, test_end=100)
+        res = bt._empty_fold_result(1, fi, bars, start_nav=130_000.0)
+        assert (res.nav_series == 130_000.0).all(), (
+            "Failed fold NAV must stay flat at the previous fold's ending NAV"
+        )
+
+    def test_failed_fold_defaults_to_initial_capital(self, full_config):
+        from backtest.backtester import Backtester, FoldIndices
+        cfg = {
+            **full_config,
+            "backtest": {"initial_capital": 100_000, "risk_free_rate": 0.045},
+            "broker":   {"timeframe": "1Day"},
+        }
+        bt   = Backtester(cfg, ["SPY"])
+        idx  = pd.date_range("2020-01-01", periods=100, freq="B")
+        bars = pd.DataFrame(
+            {"open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1.0},
+            index=idx,
+        )
+        fi  = FoldIndices(fold_id=0, train_start=0, train_end=50,
+                          test_start=50, test_end=100)
+        res = bt._empty_fold_result(0, fi, bars)
+        assert (res.nav_series == 100_000.0).all()

@@ -4,6 +4,15 @@ core/signal_generator.py
 Combines HMM regime output, trend filter, and strategy rules into
 actionable rebalancing signals.
 
+NOTE — NOT part of the live loop
+--------------------------------
+The live pipeline in ``main.py`` calls
+:class:`~core.regime_strategies.StrategyOrchestrator` directly and
+validates each per-symbol signal through
+:class:`~core.risk_manager.RiskManager`.  This module is an OPTIONAL
+portfolio-level wrapper (single Signal with target weights + action);
+callers must supply ``bars_by_symbol`` for the strategies to size from.
+
 Pipeline
 --------
 1. Receive latest feature DataFrame from the data layer.
@@ -109,6 +118,7 @@ class SignalGenerator:
         features: pd.DataFrame,
         current_weights: Optional[pd.Series] = None,
         current_positions: Optional[dict[str, float]] = None,
+        bars_by_symbol: Optional[dict[str, pd.DataFrame]] = None,
     ) -> Signal:
         """
         Run the full signal pipeline and return a :class:`Signal`.
@@ -121,6 +131,10 @@ class SignalGenerator:
             Live portfolio weights; used for rebalance-threshold check.
         current_positions : dict, optional
             symbol → notional value for risk checks.
+        bars_by_symbol    : dict[str, pd.DataFrame], optional
+            Per-symbol OHLCV bars for the strategy layer.  REQUIRED for
+            non-zero target weights: without bars every strategy returns
+            None and the allocation degenerates to all-cash HOLD.
 
         Returns
         -------
@@ -164,7 +178,7 @@ class SignalGenerator:
                     action               = SignalAction.HALT,
                     target_weights       = pd.Series(dtype=float),
                     target_leverage      = 0.0,
-                    regime               = getattr(regime_state, "regime_name", VolRegime.MID),
+                    regime               = getattr(regime_state, "vol_regime", VolRegime.MID),
                     regime_state         = regime_state,
                     trend_confirmed      = trend_confirmed,
                     posterior_confidence = regime_state.probability,
@@ -180,14 +194,10 @@ class SignalGenerator:
             except Exception:
                 pass
 
-        # Build a minimal bars dict (strategies may not need it if weights
-        # are purely regime-driven; pass empty per-symbol frames)
-        bars_by_symbol: dict[str, pd.DataFrame] = {}
-
         try:
             allocation = self.strategies.get_target_allocation(
                 regime_state    = regime_state,
-                bars_by_symbol  = bars_by_symbol,
+                bars_by_symbol  = bars_by_symbol or {},
                 current_weights = current_weights,
                 is_flickering   = is_flickering,
             )
@@ -210,7 +220,7 @@ class SignalGenerator:
         action = self._resolve_action(allocation, current_weights)
 
         # ── Step 6: Apply reduce scaling if risk manager says reduce ──
-        risk_status = getattr(self.risk_manager, "_circuit_breaker_level", None)
+        risk_status = getattr(self.risk_manager, "circuit_breaker_level", None)
         if risk_status is not None:
             from core.risk_manager import CircuitBreakerLevel
             if risk_status in (
@@ -230,7 +240,9 @@ class SignalGenerator:
             allocation.notes += f"  [Low confidence {confidence:.2f} — size halved]"
 
         # ── Step 7: Determine VolRegime enum ──────────────────────────
-        regime_enum = getattr(regime_state, "regime_name", None)
+        # RegimeState carries the volatility tier directly in .vol_regime
+        # (.regime_name does not exist — the human label lives in .label).
+        regime_enum = getattr(regime_state, "vol_regime", None)
         if not isinstance(regime_enum, VolRegime):
             regime_name_str = getattr(regime_enum, "value", str(regime_enum)).upper()
             try:

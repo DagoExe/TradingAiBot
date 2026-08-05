@@ -63,10 +63,10 @@ OHLCV bars (Alpaca REST / WebSocket)
          │                 (independent of return-based label).
          │                 Uncertainty mode: halves size when flickering
          │                 or posterior probability < min_confidence (0.55).
-         ▼
-  SignalGenerator          Portfolio-level: REBALANCE | HOLD | REDUCE | HALT.
-  core/signal_generator.py 200-bar trend filter (always LONG default).
          │
+         │   (core/signal_generator.py is an OPTIONAL portfolio-level
+         │    wrapper with a 200-bar trend filter — NOT part of the
+         │    live loop, which validates per-symbol signals directly.)
          ▼
   RiskManager              10-step validation pipeline:
   core/risk_manager.py     1. Lock file / HALT_ALL
@@ -106,7 +106,8 @@ regime-trader/
 │   ├── hmm_engine.py          — HMM fit, forward algorithm, stability filter
 │   ├── regime_strategies.py   — LowVol / MidVol / HighVol strategies
 │   ├── risk_manager.py        — CircuitBreaker, RiskManager, PortfolioState
-│   └── signal_generator.py    — portfolio-level signal pipeline
+│   └── signal_generator.py    — optional portfolio-level wrapper
+│                                (not used by the live loop)
 ├── broker/
 │   ├── alpaca_client.py       — Alpaca REST + WebSocket client
 │   ├── order_executor.py      — order lifecycle management

@@ -428,7 +428,7 @@ class TestOrderExecutorModifyStop:
         """modify_stop() with a higher stop price (tighter) is accepted."""
         symbol   = "SPY"
         stop_oid = "stop-oid-123"
-        order_executor._stop_order_ids[symbol] = stop_oid
+        order_executor._stop_order_ids[symbol] = [stop_oid]
 
         # Broker returns current stop at 95.0; we're tightening to 97.0
         mock_alpaca_client.get_order.return_value = {"stop_price": "95.0"}
@@ -451,7 +451,7 @@ class TestOrderExecutorModifyStop:
         """modify_stop() with a lower stop price (widening) is rejected silently."""
         symbol   = "SPY"
         stop_oid = "stop-oid-456"
-        order_executor._stop_order_ids[symbol] = stop_oid
+        order_executor._stop_order_ids[symbol] = [stop_oid]
 
         # Broker returns current stop at 95.0; we're trying to widen to 90.0
         mock_alpaca_client.get_order.return_value = {"stop_price": "95.0"}
@@ -1147,3 +1147,145 @@ class TestCumulativeFillAccounting:
         position_tracker.on_fill(fill)
         position_tracker.on_fill(dict(fill))
         assert position_tracker.positions["SPY"].qty == pytest.approx(20.0)
+
+
+# ---------------------------------------------------------------------------
+# Regression tests — multi-stop-leg tracking (fix #9)
+# ---------------------------------------------------------------------------
+
+class TestMultiStopLegTracking:
+    """
+    Add-on buys create one stop leg per tranche: every leg must be tracked,
+    tightened and cancelled together.  Reduction sells must cancel the stop
+    legs first (Alpaca holds shares against them) and re-protect the
+    remainder with a fresh stop.
+    """
+
+    def _submit_bracket(self, order_executor, mock_alpaca_client,
+                        stop_leg_id, take_profit=None):
+        sig = _make_signal(take_profit=take_profit)
+        od  = _make_order_dict()
+        od["legs"] = (
+            [stop_leg_id] if take_profit is None else ["tp-leg", stop_leg_id]
+        )
+        mock_alpaca_client.submit_order.return_value = od
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.LimitOrderRequest", MagicMock()), \
+             patch("broker.order_executor.StopLossRequest", MagicMock()), \
+             patch("broker.order_executor.TakeProfitRequest", MagicMock()), \
+             patch("broker.order_executor.OrderClass", MagicMock()), \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            return order_executor.submit_bracket_order(
+                sig, current_price=100.0, qty=10.0
+            )
+
+    def test_addon_bracket_appends_second_leg(
+        self, order_executor, mock_alpaca_client
+    ):
+        self._submit_bracket(order_executor, mock_alpaca_client, "stop-leg-1")
+        self._submit_bracket(order_executor, mock_alpaca_client, "stop-leg-2")
+        assert order_executor._stop_order_ids["SPY"] == ["stop-leg-1", "stop-leg-2"], (
+            "Add-on bracket must APPEND its stop leg, not overwrite the first"
+        )
+
+    def test_bracket_with_take_profit_tracks_stop_not_tp(
+        self, order_executor, mock_alpaca_client
+    ):
+        """For BRACKET orders Alpaca returns legs=[take_profit, stop_loss]."""
+        self._submit_bracket(
+            order_executor, mock_alpaca_client, "stop-leg-x", take_profit=110.0
+        )
+        assert order_executor._stop_order_ids["SPY"] == ["stop-leg-x"]
+
+    def test_close_position_cancels_all_stop_legs(
+        self, order_executor, mock_alpaca_client
+    ):
+        order_executor._stop_order_ids["SPY"] = ["leg-a", "leg-b"]
+        mock_alpaca_client.cancel_order.return_value  = True
+        mock_alpaca_client.close_position.return_value = _make_order_dict(side="sell")
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True):
+            order_executor.close_position("SPY")
+
+        cancelled = [c.args[0] for c in mock_alpaca_client.cancel_order.call_args_list]
+        assert "leg-a" in cancelled and "leg-b" in cancelled
+        assert "SPY" not in order_executor._stop_order_ids
+
+    def test_modify_stop_tightens_every_leg(
+        self, order_executor, mock_alpaca_client
+    ):
+        order_executor._stop_order_ids["SPY"] = ["leg-a", "leg-b"]
+        mock_alpaca_client.get_order.return_value = {"stop_price": "95.0"}
+        mock_alpaca_client._rest_client = MagicMock()
+        mock_alpaca_client._ensure_connected = MagicMock()
+        mock_alpaca_client._with_retry = MagicMock(return_value=None)
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.ReplaceOrderRequest", MagicMock()):
+            ok = order_executor.modify_stop("SPY", new_stop=97.0)
+
+        assert ok is True
+        # One replace call per leg
+        assert mock_alpaca_client._with_retry.call_count == 2
+
+    def test_reduction_sell_cancels_stops_and_reprotects(
+        self, order_executor, mock_alpaca_client
+    ):
+        """Sell delta: cancel stop legs → sell → fresh stop for the remainder."""
+        order_executor._stop_order_ids["SPY"] = ["old-leg"]
+        mock_alpaca_client.cancel_order.return_value = True
+
+        sell_od = _make_order_dict(order_id="sell-oid", side="sell")
+        stop_od = _make_order_dict(order_id="new-stop-oid", side="sell")
+        mock_alpaca_client.submit_order.side_effect = [sell_od, stop_od]
+
+        # Position: $10,000 notional at $100 = 100 shares.
+        # Target: 20% of $10,000 NAV = $2,000 → sell 80 → 20 shares remain.
+        sig = _make_signal(position_size_pct=0.20, entry_price=100.0, stop_loss=95.0)
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.LimitOrderRequest", MagicMock()), \
+             patch("broker.order_executor.MarketOrderRequest", MagicMock()), \
+             patch("broker.order_executor.StopOrderRequest", MagicMock()), \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            records = order_executor.execute_signal(
+                signal            = sig,
+                current_prices    = {"SPY": 100.0},
+                current_positions = {"SPY": 10_000.0},
+                portfolio_nav     = 10_000.0,
+            )
+
+        assert records, "Sell order was not submitted"
+        # Old leg cancelled
+        cancelled = [c.args[0] for c in mock_alpaca_client.cancel_order.call_args_list]
+        assert "old-leg" in cancelled
+        # Remainder re-protected with a fresh tracked stop …
+        assert order_executor._stop_order_ids.get("SPY") == ["new-stop-oid"]
+        # … which must NOT be in _open_orders (it has to survive
+        # cancel_all_open_orders on shutdown, like bracket legs)
+        assert "new-stop-oid" not in order_executor._open_orders
+
+    def test_full_close_does_not_reprotect(
+        self, order_executor, mock_alpaca_client
+    ):
+        """Selling the whole position leaves no remainder → no new stop."""
+        order_executor._stop_order_ids["SPY"] = ["old-leg"]
+        mock_alpaca_client.cancel_order.return_value = True
+        mock_alpaca_client.submit_order.return_value = _make_order_dict(side="sell")
+
+        sig = _make_signal(direction=Direction.FLAT)   # target notional 0
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.LimitOrderRequest", MagicMock()), \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            order_executor.execute_signal(
+                signal            = sig,
+                current_prices    = {"SPY": 100.0},
+                current_positions = {"SPY": 10_000.0},
+                portfolio_nav     = 10_000.0,
+            )
+
+        # Only the sell limit was submitted — no protective stop for qty 0
+        assert mock_alpaca_client.submit_order.call_count == 1
+        assert order_executor._stop_order_ids.get("SPY") in (None, [])

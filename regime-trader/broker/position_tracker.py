@@ -450,6 +450,7 @@ class PositionTracker:
         drawdown_from_peak = (equity - peak_equity)        / max(peak_equity,        1.0)
 
         # Convert our extended Position objects to RiskManager's Position type
+        sector_map = self.config.get("broker", {}).get("sectors", {}) or {}
         rm_positions: Dict[str, RMPosition] = {}
         for sym, pos in positions_snapshot.items():
             rm_positions[sym] = RMPosition(
@@ -460,7 +461,7 @@ class PositionTracker:
                 current_price = pos.current_price,
                 entry_time    = pd.Timestamp(pos.entry_time)
                                if pos.entry_time else pd.Timestamp.utcnow(),
-                sector        = None,
+                sector        = sector_map.get(sym),
             )
 
         return PortfolioState(

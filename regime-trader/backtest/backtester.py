@@ -361,7 +361,7 @@ class Backtester:
                 engine = engine2
         except Exception as exc:
             logger.error("Fold %d: HMM fit failed: %s", fold_id, exc)
-            return self._empty_fold_result(fold_id, fold_indices, primary_bars)
+            return self._empty_fold_result(fold_id, fold_indices, primary_bars, start_nav)
 
         orchestrator = StrategyOrchestrator(
             self.config, fit_result.regime_infos, self.symbols
@@ -919,12 +919,22 @@ class Backtester:
                 )
 
     def _empty_fold_result(
-        self, fold_id: int, fi: FoldIndices, primary_bars: pd.DataFrame
+        self,
+        fold_id:      int,
+        fi:           FoldIndices,
+        primary_bars: pd.DataFrame,
+        start_nav:    Optional[float] = None,
     ) -> FoldResult:
-        """Return an empty fold result on HMM training failure."""
+        """
+        Return an empty (flat-NAV) fold result on HMM training failure.
+
+        The flat NAV continues from ``start_nav`` — the previous fold's
+        ending equity — so a failed fold doesn't teleport the equity curve
+        back to initial_capital and corrupt Sharpe / drawdown stats.
+        """
         start_ts = primary_bars.index[fi.train_start]
         end_ts   = primary_bars.index[min(fi.test_end - 1, len(primary_bars) - 1)]
-        cap      = self._bt_config.initial_capital
+        cap      = start_nav if start_nav is not None else self._bt_config.initial_capital
         nav      = pd.Series(
             [cap] * (fi.test_end - fi.test_start),
             index=primary_bars.index[fi.test_start: fi.test_end],

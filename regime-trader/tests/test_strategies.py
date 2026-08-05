@@ -722,3 +722,44 @@ class TestAliases:
         ]:
             inst = cls(strategy_config)
             assert isinstance(inst, BaseStrategy)
+
+
+class TestGetTargetWeightsPerSymbol:
+    """Fix #12: per-symbol allocations must not be flattened to the median."""
+
+    @staticmethod
+    def _sig(symbol: str, alloc: float, leverage: float = 1.0) -> Signal:
+        return Signal(
+            symbol=symbol, direction=Direction.LONG, confidence=0.8,
+            entry_price=100.0, stop_loss=95.0, take_profit=None,
+            position_size_pct=alloc, leverage=leverage,
+            regime_id=1, regime_name="NEUTRAL", regime_probability=0.8,
+            timestamp=None, reasoning="test", strategy_name="MidVolCautious",
+        )
+
+    @staticmethod
+    def _orchestrator(strategy_config, symbols):
+        from core.regime_strategies import StrategyOrchestrator
+        # get_target_weights does not consult the regime→strategy map,
+        # so an empty regime_infos list is sufficient here.
+        return StrategyOrchestrator(strategy_config, [], symbols)
+
+    def test_trend_conditional_allocations_preserved(self, strategy_config, symbols):
+        """MidVolCautious: 95% above EMA50 vs 60% below must survive weighting."""
+        orchestrator = self._orchestrator(strategy_config, symbols)
+        weights = orchestrator.get_target_weights([
+            self._sig("TRENDUP", 0.95),
+            self._sig("TRENDDOWN", 0.60),
+        ])
+        assert weights["TRENDUP"]   == pytest.approx(0.95 / 2)
+        assert weights["TRENDDOWN"] == pytest.approx(0.60 / 2)
+        assert weights["TRENDUP"] > weights["TRENDDOWN"]
+
+    def test_uniform_allocations_match_previous_total(self, strategy_config, symbols):
+        """With identical signals the total is unchanged vs the old median logic."""
+        orchestrator = self._orchestrator(strategy_config, symbols)
+        weights = orchestrator.get_target_weights([
+            self._sig("A", 0.95, leverage=1.25),
+            self._sig("B", 0.95, leverage=1.25),
+        ])
+        assert float(weights.sum()) == pytest.approx(0.95 * 1.25)

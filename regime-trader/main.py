@@ -282,6 +282,19 @@ def _generate_synthetic_bars(
     return pd.concat(frames)
 
 
+def _daily_bar_key(ts) -> pd.Timestamp:
+    """
+    Normalise a daily-bar timestamp to a naive date key.
+
+    yfinance stamps daily bars at midnight UTC while Alpaca stamps them at
+    04:00/05:00 UTC — same trading day, different timestamps.  Keying daily
+    bars by date makes same-day bars from any source replace each other in
+    the rolling buffer instead of duplicating the day (which would corrupt
+    log-returns, ATR and every downstream feature).
+    """
+    return pd.Timestamp(pd.Timestamp(ts).date())
+
+
 def _bars_for_symbol(bars: pd.DataFrame, symbol: str) -> pd.DataFrame:
     """Extract single-symbol DataFrame from multi-index or plain index."""
     if isinstance(bars.index, pd.MultiIndex):
@@ -337,6 +350,10 @@ class LiveTrader:
 
         self.symbols: List[str] = self._broker_cfg.get("symbols", ["SPY"])
 
+        # symbol → GICS-style sector bucket (settings.yaml broker.sectors).
+        # Feeds the RiskManager 30% sector-exposure cap.
+        self._sector_map: Dict[str, str] = self._broker_cfg.get("sectors", {}) or {}
+
         # ── Core components (set during startup) ──────────────────────────────
         self.alpaca_client   = None
         self.market_data     = None
@@ -361,9 +378,8 @@ class LiveTrader:
         }
 
         # Regime tracking
-        self._current_regime_state = None      # RegimeState | None
-        self._last_regime_name: str = "UNKNOWN"   # regime of most recent bar (dashboard)
-        self._last_regime_by_symbol: Dict[str, str] = {}
+        self._current_regime_state = None      # RegimeState | None (market-level, from primary)
+        self._last_regime_name: str = "UNKNOWN"   # market regime of most recent bar
         self._regime_history: List[dict]  = []
 
         # Session counters (restored from snapshot)
@@ -773,7 +789,7 @@ class LiveTrader:
                 for ts, row in df.iterrows():
                     self._bar_buffers[sym].append({
                         "symbol":    sym,
-                        "timestamp": ts,
+                        "timestamp": _daily_bar_key(ts),
                         "open":      float(row.get("open",   0)),
                         "high":      float(row.get("high",   0)),
                         "low":       float(row.get("low",    0)),
@@ -859,11 +875,27 @@ class LiveTrader:
                 logger.warning("Backfill returned no bars for %s.", sym)
                 continue
 
-            buf = self._bar_buffers[sym]
-            for ts, row in bars.tail(_BAR_BUFFER_SIZE).iterrows():
+            buf         = self._bar_buffers[sym]
+            alpaca_rows = bars.tail(_BAR_BUFFER_SIZE)
+
+            # NEVER mix price sources in one buffer: yfinance pre-fill data is
+            # adjusted, Alpaca is not.  Replace the pre-fill wholesale when the
+            # Alpaca history is at least as complete; otherwise keep the
+            # pre-fill untouched and skip the partial Alpaca data.
+            if len(alpaca_rows) < len(buf):
+                logger.warning(
+                    "Backfill for %s returned %d bars < %d already pre-filled — "
+                    "keeping pre-fill data (no source mixing).",
+                    sym, len(alpaca_rows), len(buf),
+                )
+                continue
+            buf.clear()
+
+            for ts, row in alpaca_rows.iterrows():
                 buf.append({
                     "symbol":    sym,
-                    "timestamp": pd.Timestamp(ts),
+                    "timestamp": (_daily_bar_key(ts) if timeframe == "1Day"
+                                  else pd.Timestamp(ts)),
                     "open":      float(row.get("open",   0)),
                     "high":      float(row.get("high",   0)),
                     "low":       float(row.get("low",    0)),
@@ -1067,11 +1099,16 @@ class LiveTrader:
         self._roll_session_counters(pd.Timestamp(ts))
 
         # ── 1. Buffer ─────────────────────────────────────────────────────────
-        # Same-timestamp bar (e.g. today's daily bar after backfill, or an
-        # intraday update of the current bar) replaces the last entry instead
-        # of duplicating it.
+        # Daily bars are keyed by DATE so a same-day bar from any source
+        # (Alpaca poller, yfinance fallback, backfill) replaces the last
+        # entry instead of duplicating the trading day.
+        if self._broker_cfg.get("timeframe", "1Day") == "1Day":
+            ts_key = _daily_bar_key(ts)
+            bar["timestamp"] = ts_key
+        else:
+            ts_key = pd.Timestamp(ts)
         buf = self._bar_buffers[sym]
-        if buf and pd.Timestamp(buf[-1].get("timestamp")) == pd.Timestamp(ts):
+        if buf and pd.Timestamp(buf[-1].get("timestamp")) == ts_key:
             buf[-1] = bar
         else:
             buf.append(bar)
@@ -1090,67 +1127,28 @@ class LiveTrader:
                 )
             return
 
-        # ── 2. Features ───────────────────────────────────────────────────────
-        try:
-            bars_df  = self._buffer_to_df(sym)
-            fs       = self.feature_eng.build_features(bars_df, symbol=sym)
-            feat_df  = fs.df[self.feature_eng.HMM_FEATURES].dropna()
-        except Exception as exc:
-            logger.warning("Feature computation failed for %s: %s", sym, exc)
+        # ── 2-5. Market regime — computed on the PRIMARY symbol ONLY ─────────
+        # The HMM is trained on the primary symbol's features; evaluating it
+        # on other symbols' features would score mismatched emission
+        # distributions.  The backtester likewise derives the regime from the
+        # primary alone.  The market-level regime is cached here and applied
+        # to every symbol's signals below.
+        primary = self.symbols[0]
+        if sym == primary:
+            self._update_market_regime(sym)
+
+        regime_state = self._current_regime_state
+        if regime_state is None:
+            # No market regime yet (primary still warming up / HMM error) —
+            # the circuit breaker must still run on every bar.
+            self._check_circuit_breaker(self._last_regime_name)
             return
 
-        if len(feat_df) < 2:
-            return
-
-        # ── 3. HMM prediction (forward algorithm — no lookahead) ─────────────
-        # reset_filter=True: the engine's stability/flicker filter is shared,
-        # so each symbol's full-window pass must start from a clean state or
-        # regime confirmations leak across symbols.
-        try:
-            regime_states = self.hmm_engine.predict_regime_filtered(
-                feat_df, reset_filter=True
-            )
-            regime_state  = regime_states[-1]   # current bar only
-        except Exception as exc:
-            logger.warning(
-                "HMM prediction error for %s: %s — holding regime %s",
-                sym, exc, self._last_regime_name,
-            )
-            return   # hold regime; keep stops active
-
-        # ── 4. Stability & ── 5. Flicker (built into HMMEngine) ──────────────
         is_confirmed  = regime_state.is_confirmed
         is_flickering = self.hmm_engine.is_flickering()
-        regime_name   = str(getattr(regime_state.label, "value", regime_state.label))
-
-        # Track regime changes per symbol — a single global comparison would
-        # report a fake "change" every time the loop moves to the next symbol.
-        prev_regime = self._last_regime_by_symbol.get(sym, "UNKNOWN")
-        if regime_name != prev_regime:
-            logger.info(
-                "Regime change [%s]: %s → %s  (confirmed=%s  prob=%.3f)",
-                sym, prev_regime, regime_name,
-                is_confirmed, regime_state.probability,
-            )
-            self.telegram.notify_regime_change(
-                symbol      = sym,
-                old_regime  = prev_regime,
-                new_regime  = regime_name,
-                probability = regime_state.probability,
-                confirmed   = is_confirmed,
-            )
-            self._last_regime_by_symbol[sym] = regime_name
-            self._regime_history.append({
-                "timestamp": str(pd.Timestamp.utcnow()),
-                "symbol":    sym,
-                "regime":    regime_name,
-                "confirmed": is_confirmed,
-                "prob":      regime_state.probability,
-            })
-        self._last_regime_name = regime_name
+        regime_name   = self._last_regime_name
 
         self.position_tracker.update_regime(sym, regime_name)
-        self._current_regime_state = regime_state
 
         # Only generate trading signals on confirmed, non-flickering, non-paused bars
         if not is_confirmed:
@@ -1190,6 +1188,67 @@ class LiveTrader:
         if self._should_retrain():
             self._retrain_weekly()
 
+    def _update_market_regime(self, primary: str) -> None:
+        """
+        Recompute the market-level regime from the primary symbol's features
+        and cache it in ``_current_regime_state`` / ``_last_regime_name``.
+
+        On feature or HMM errors the previous cached regime is retained
+        (stops stay active; no regime flip on transient failures).
+        """
+        try:
+            bars_df = self._buffer_to_df(primary)
+            fs      = self.feature_eng.build_features(bars_df, symbol=primary)
+            feat_df = fs.df[self.feature_eng.HMM_FEATURES].dropna()
+        except Exception as exc:
+            logger.warning("Feature computation failed for %s: %s", primary, exc)
+            return
+
+        if len(feat_df) < 2:
+            return
+
+        # Forward algorithm — no lookahead.  reset_filter=True because the
+        # full window is re-processed from scratch each bar; the stability
+        # filter must not accumulate state across passes.
+        try:
+            regime_states = self.hmm_engine.predict_regime_filtered(
+                feat_df, reset_filter=True
+            )
+            regime_state = regime_states[-1]   # current bar only
+        except Exception as exc:
+            logger.warning(
+                "HMM prediction error for %s: %s — holding regime %s",
+                primary, exc, self._last_regime_name,
+            )
+            return
+
+        regime_name = str(getattr(regime_state.label, "value", regime_state.label))
+        prev_regime = self._last_regime_name
+
+        if regime_name != prev_regime:
+            logger.info(
+                "Market regime change: %s → %s  (confirmed=%s  prob=%.3f)",
+                prev_regime, regime_name,
+                regime_state.is_confirmed, regime_state.probability,
+            )
+            self.telegram.notify_regime_change(
+                symbol      = primary,
+                old_regime  = prev_regime,
+                new_regime  = regime_name,
+                probability = regime_state.probability,
+                confirmed   = regime_state.is_confirmed,
+            )
+            self._regime_history.append({
+                "timestamp": str(pd.Timestamp.utcnow()),
+                "symbol":    primary,
+                "regime":    regime_name,
+                "confirmed": regime_state.is_confirmed,
+                "prob":      regime_state.probability,
+            })
+
+        self._last_regime_name     = regime_name
+        self._current_regime_state = regime_state
+
     def _execute_signals(self, signals, regime_state) -> None:
         """
         Steps 7a-c: validate each signal → submit / log rejection.
@@ -1197,7 +1256,17 @@ class LiveTrader:
         positions   = self.position_tracker.get_notionals()
         metrics     = self.position_tracker.get_metrics()
         nav         = metrics.total_nav
-        price_hist  = None   # TODO: wire price history from MarketData cache
+
+        # Price history from the rolling bar buffers → activates the
+        # RiskManager 60-day correlation check (0.85 reject / 0.70 half-size).
+        price_hist = self._build_price_history()
+
+        # Live NBBO spreads → activates the 0.5% bid-ask spread check.
+        spreads = self._fetch_bid_ask_spreads([s.symbol for s in signals])
+
+        # Sector metadata → activates the 30% sector-exposure cap.
+        for sig in signals:
+            sig.metadata.setdefault("sector", self._sector_map.get(sig.symbol))
 
         port_state = self.position_tracker.build_portfolio_state(
             circuit_breaker = self.circuit_breaker,
@@ -1207,6 +1276,7 @@ class LiveTrader:
             ),
             daily_trades    = self._daily_trades,
             price_history   = price_hist,
+            bid_ask_spreads = spreads,
             regime_name     = self._last_regime_name,
         )
 
@@ -1490,6 +1560,45 @@ class LiveTrader:
             self._feed_healthy = True
 
     # ── Private — helpers ─────────────────────────────────────────────────────
+
+    def _build_price_history(self) -> Dict[str, pd.Series]:
+        """
+        Build per-symbol daily close series from the rolling bar buffers.
+
+        Feeds the RiskManager 60-day correlation check; ≥ 20 observations
+        per symbol are required by the check, so short buffers are skipped.
+        """
+        history: Dict[str, pd.Series] = {}
+        for sym, buf in self._bar_buffers.items():
+            if len(buf) < 20:
+                continue
+            bars = list(buf)[-90:]   # correlation uses tail(60) of pct_change
+            history[sym] = pd.Series(
+                [float(b.get("close", 0.0)) for b in bars],
+                index=[pd.Timestamp(b.get("timestamp")) for b in bars],
+                name=sym,
+            )
+        return history
+
+    def _fetch_bid_ask_spreads(self, symbols: List[str]) -> Optional[Dict[str, float]]:
+        """
+        Fetch live NBBO spreads for ``symbols`` (fractional, e.g. 0.0002).
+
+        Feeds the RiskManager 0.5% max-spread check.  Returns None on any
+        failure — the check is then skipped for this bar rather than
+        blocking order flow on a quote outage.
+        """
+        try:
+            df = self.alpaca_client.get_latest_quotes(symbols)
+            if df is None or df.empty:
+                return None
+            return {
+                str(sym): float(row["spread_pct"])
+                for sym, row in df.iterrows()
+            }
+        except Exception as exc:
+            logger.debug("Spread fetch failed (%s) — spread check skipped.", exc)
+            return None
 
     def _buffer_to_df(self, symbol: str) -> pd.DataFrame:
         """Convert a symbol's bar deque into a DataFrame indexed by timestamp."""

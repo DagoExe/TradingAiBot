@@ -727,20 +727,25 @@ class StrategyOrchestrator:
         leverage:  Optional[float] = None,
     ) -> pd.Series:
         """
-        Convert per-symbol ``Signal`` objects into equal-weight target weights.
+        Convert per-symbol ``Signal`` objects into target weights.
 
-        Weight per symbol = (median position_size_pct) / n_long_symbols.
+        Weight per symbol = (its OWN position_size_pct / n_long_symbols)
+        × its leverage — per-symbol allocation differences (e.g.
+        MidVolCautious 95 % above EMA50 vs 60 % below) are preserved
+        instead of being flattened to the cross-symbol median.
         FLAT signals receive weight 0.
 
         Parameters
         ----------
         signals  : list[Signal]
-        leverage : float, optional   Override; defaults to signal leverage.
+        leverage : float, optional   Override applied to every symbol;
+                   defaults to each signal's own leverage.
 
         Returns
         -------
-        pd.Series   symbol → target weight (positive fractions summing to
-                    ≤ median_position_size_pct × leverage).
+        pd.Series   symbol → target weight (positive fractions; the sum
+                    equals mean(position_size_pct) × leverage when all
+                    signals share the same leverage).
         """
         if not signals:
             return pd.Series(dtype=float)
@@ -749,13 +754,14 @@ class StrategyOrchestrator:
         if not long_sigs:
             return pd.Series({s.symbol: 0.0 for s in signals})
 
-        total_alloc  = float(np.median([s.position_size_pct for s in long_sigs]))
-        eff_leverage = leverage or float(np.median([s.leverage for s in long_sigs]))
-        per_symbol   = (total_alloc / len(long_sigs)) * eff_leverage
-
+        n_long = len(long_sigs)
         weights: dict[str, float] = {}
         for sig in signals:
-            weights[sig.symbol] = per_symbol if sig.direction == Direction.LONG else 0.0
+            if sig.direction != Direction.LONG:
+                weights[sig.symbol] = 0.0
+                continue
+            eff_leverage = leverage if leverage is not None else sig.leverage
+            weights[sig.symbol] = (sig.position_size_pct / n_long) * eff_leverage
 
         return pd.Series(weights)
 

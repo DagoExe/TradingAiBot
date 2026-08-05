@@ -54,6 +54,7 @@ try:
         MarketOrderRequest,
         ReplaceOrderRequest,
         StopLossRequest,
+        StopOrderRequest,
         TakeProfitRequest,
     )
     from alpaca.trading.enums import (
@@ -68,6 +69,7 @@ except ImportError:  # pragma: no cover
     MarketOrderRequest  = None  # type: ignore[assignment,misc]
     ReplaceOrderRequest = None  # type: ignore[assignment,misc]
     StopLossRequest     = None  # type: ignore[assignment,misc]
+    StopOrderRequest    = None  # type: ignore[assignment,misc]
     TakeProfitRequest   = None  # type: ignore[assignment,misc]
     OrderClass          = None  # type: ignore[assignment,misc]
     OrderSide           = None  # type: ignore[assignment,misc]
@@ -199,7 +201,11 @@ class OrderExecutor:
         # Order state
         self._open_orders:    Dict[str, OrderRecord]    = {}  # order_id → record
         self._timers:         Dict[str, threading.Timer] = {}  # order_id → cancel timer
-        self._stop_order_ids: Dict[str, str]             = {}  # symbol → stop-leg order_id
+        # symbol → ALL live stop order-ids protecting that position.  A list,
+        # not a single id: each add-on bracket creates its own stop leg for
+        # its own quantity, and every leg must be tightened / cancelled
+        # together or an orphaned leg can sell shares we no longer hold.
+        self._stop_order_ids: Dict[str, List[str]]       = {}
         self._lock = threading.Lock()
 
         # Dry-run state: symbol → simulated notional ($). Stands in for the
@@ -309,15 +315,40 @@ class OrderExecutor:
                 qty           = abs_qty,
                 trade_id      = trade_id,
             )
+        elif side == "sell":
+            # Alpaca holds shares against open stop legs and rejects sells
+            # of held quantity — cancel every tracked stop first, then sell,
+            # then re-protect the remainder with a fresh stop.
+            cancelled = self._cancel_stop_orders(sym)
+            if cancelled:
+                logger.info(
+                    "execute_signal: cancelled %d stop leg(s) for %s before reduction sell",
+                    len(cancelled), sym,
+                )
+            rec = self.submit_order(
+                signal          = signal,
+                current_price   = price,
+                qty             = abs_qty,
+                side            = "sell",
+                retry_at_market = True,
+                trade_id        = trade_id,
+            )
+            if rec is not None:
+                remaining = self._remaining_shares(current_notional, price, abs_qty)
+                if remaining > 0 and signal.stop_loss and signal.stop_loss < price:
+                    self._submit_stop_order(
+                        symbol     = sym,
+                        qty        = remaining,
+                        stop_price = signal.stop_loss,
+                    )
         else:
-            # Simple limit order path
-            # Sell orders retry at market to guarantee execution
+            # Simple limit buy (brackets disabled or stop invalid)
             rec = self.submit_order(
                 signal          = signal,
                 current_price   = price,
                 qty             = abs_qty,
                 side            = side,
-                retry_at_market = (side == "sell"),
+                retry_at_market = False,
                 trade_id        = trade_id,
             )
 
@@ -492,10 +523,16 @@ class OrderExecutor:
 
         with self._lock:
             self._open_orders[record.order_id] = record
-            # legs[0] is the stop-loss leg (by Alpaca convention)
+            # Alpaca leg ordering: OTO (stop only) → legs[0] is the stop;
+            # BRACKET (take-profit + stop) → legs = [take_profit, stop_loss].
             legs = order_dict.get("legs") or []
+            stop_leg = None
             if legs:
-                self._stop_order_ids[signal.symbol] = legs[0]
+                stop_leg = legs[1] if (tp_request and len(legs) >= 2) else legs[0]
+            if stop_leg:
+                # Append — an add-on buy creates a second stop leg covering
+                # its own quantity; both legs must remain tracked.
+                self._stop_order_ids.setdefault(signal.symbol, []).append(stop_leg)
 
         logger.info(
             "Bracket order submitted: %s  qty=%.4f  entry=%.2f  stop=%.2f  "
@@ -514,68 +551,75 @@ class OrderExecutor:
         """
         Tighten the stop-loss for an existing bracket position.
 
-        Widening stops is categorically forbidden by this method.
-        ``new_stop`` MUST be higher (closer to market price) than the current
-        stop to be accepted.
+        EVERY tracked stop leg for the symbol is tightened (add-on buys
+        create one leg per tranche).  Widening stops is categorically
+        forbidden: legs whose current stop is already ≥ ``new_stop`` are
+        left untouched.
 
         Parameters
         ----------
         symbol   : str
-        new_stop : float   New stop price (must be strictly > current stop).
+        new_stop : float   New stop price (applied to legs below it).
 
         Returns
         -------
-        bool   True if the modification was accepted by the broker.
+        bool   True if at least one leg was successfully tightened.
         """
         _require_alpaca_py()
 
         with self._lock:
-            stop_order_id = self._stop_order_ids.get(symbol)
+            stop_ids = list(self._stop_order_ids.get(symbol) or [])
 
-        if not stop_order_id:
+        if not stop_ids:
             logger.warning("modify_stop: no tracked stop order for %s", symbol)
             return False
 
-        # Fetch current stop price to enforce the "only tighten" rule
-        try:
-            current_order = self.client.get_order(stop_order_id)
-        except Exception as exc:
-            logger.error(
-                "modify_stop: cannot fetch stop order %s for %s: %s",
-                stop_order_id, symbol, exc,
-            )
-            return False
-
-        current_stop = current_order.get("stop_price")
-        if current_stop is not None:
-            current_stop = float(current_stop)
-            if new_stop <= current_stop:
-                logger.warning(
-                    "modify_stop: new_stop=%.4f ≤ current_stop=%.4f for %s "
-                    "— widening stops is FORBIDDEN",
-                    new_stop, current_stop, symbol,
+        any_tightened = False
+        for stop_order_id in stop_ids:
+            # Fetch current stop price to enforce the "only tighten" rule
+            try:
+                current_order = self.client.get_order(stop_order_id)
+            except Exception as exc:
+                logger.error(
+                    "modify_stop: cannot fetch stop order %s for %s: %s",
+                    stop_order_id, symbol, exc,
                 )
-                return False
+                continue
 
-        try:
-            req = ReplaceOrderRequest(stop_price=round(new_stop, 2))
-            # Access the underlying rest_client via the AlpacaClient's internals
-            self.client._ensure_connected()
-            self.client._with_retry(
-                self.client._rest_client.replace_order_by_id,
-                stop_order_id,
-                req,
-            )
-            logger.info(
-                "modify_stop: %s stop tightened %.4f → %.4f",
-                symbol,
-                current_stop if current_stop is not None else 0.0,
-                new_stop,
-            )
-            return True
-        except Exception as exc:
-            logger.error("modify_stop: replace_order failed for %s: %s", symbol, exc)
-            return False
+            current_stop = current_order.get("stop_price")
+            if current_stop is not None:
+                current_stop = float(current_stop)
+                if new_stop <= current_stop:
+                    logger.warning(
+                        "modify_stop: new_stop=%.4f ≤ current_stop=%.4f for %s "
+                        "(leg %s) — widening stops is FORBIDDEN",
+                        new_stop, current_stop, symbol, stop_order_id,
+                    )
+                    continue
+
+            try:
+                req = ReplaceOrderRequest(stop_price=round(new_stop, 2))
+                # Access the underlying rest_client via the AlpacaClient's internals
+                self.client._ensure_connected()
+                self.client._with_retry(
+                    self.client._rest_client.replace_order_by_id,
+                    stop_order_id,
+                    req,
+                )
+                logger.info(
+                    "modify_stop: %s stop leg %s tightened %.4f → %.4f",
+                    symbol, stop_order_id,
+                    current_stop if current_stop is not None else 0.0,
+                    new_stop,
+                )
+                any_tightened = True
+            except Exception as exc:
+                logger.error(
+                    "modify_stop: replace_order failed for %s (leg %s): %s",
+                    symbol, stop_order_id, exc,
+                )
+
+        return any_tightened
 
     def cancel_order(self, order_id: str) -> bool:
         """
@@ -635,11 +679,9 @@ class OrderExecutor:
         """
         _require_alpaca_py()
 
-        # Cancel the stop-loss leg before closing to avoid double-fill
-        with self._lock:
-            stop_oid = self._stop_order_ids.pop(symbol, None)
-        if stop_oid:
-            self.client.cancel_order(stop_oid)
+        # Cancel ALL stop-loss legs before closing to avoid double-fill
+        # (add-on buys leave one leg per tranche)
+        self._cancel_stop_orders(symbol)
 
         try:
             order_dict = self.client.close_position(symbol)
@@ -927,6 +969,105 @@ class OrderExecutor:
             return round(raw, 3)   # Alpaca fractional precision = 3 dp
         else:
             return float(int(raw))  # truncate toward zero
+
+    def _cancel_stop_orders(self, symbol: str) -> List[str]:
+        """
+        Cancel and untrack every stop leg protecting ``symbol``.
+
+        Returns
+        -------
+        list[str]   Order-ids for which the cancel request succeeded.
+        """
+        with self._lock:
+            stop_ids = list(self._stop_order_ids.pop(symbol, None) or [])
+
+        cancelled: List[str] = []
+        for oid in stop_ids:
+            try:
+                if self.client.cancel_order(oid):
+                    cancelled.append(oid)
+            except Exception as exc:
+                logger.warning(
+                    "_cancel_stop_orders: cancel failed for %s leg %s: %s",
+                    symbol, oid, exc,
+                )
+        return cancelled
+
+    def _remaining_shares(
+        self,
+        current_notional: float,
+        price:            float,
+        sold_qty:         float,
+    ) -> float:
+        """
+        Shares remaining after a reduction sell (same rounding rules as
+        :meth:`_notional_to_shares`).
+        """
+        if price <= 0:
+            return 0.0
+        current_shares = current_notional / price
+        remaining = current_shares - sold_qty
+        if self._fractional:
+            remaining = round(remaining, 3)
+            return remaining if remaining >= 0.001 else 0.0
+        remaining = float(int(remaining))
+        return remaining if remaining >= 1.0 else 0.0
+
+    def _submit_stop_order(
+        self,
+        symbol:     str,
+        qty:        float,
+        stop_price: float,
+        trade_id:   Optional[str] = None,
+    ) -> Optional[OrderRecord]:
+        """
+        Submit a standalone protective stop (sell) order and track it in
+        ``_stop_order_ids``.
+
+        Used to re-protect the remaining shares after a reduction sell has
+        cancelled the original bracket stop legs.  GTC so the protection
+        outlives the trading day.
+        """
+        _require_alpaca_py()
+        if StopOrderRequest is None:
+            logger.warning(
+                "_submit_stop_order: StopOrderRequest unavailable — "
+                "%s remainder left without broker-side stop!", symbol,
+            )
+            return None
+
+        trade_id = trade_id or str(uuid.uuid4())
+        try:
+            request = StopOrderRequest(
+                symbol          = symbol,
+                qty             = qty,
+                side            = OrderSide.SELL,
+                time_in_force   = AlpacaTIF.GTC,
+                stop_price      = round(stop_price, 2),
+                client_order_id = trade_id,
+            )
+            order_dict = self.client.submit_order(request)
+        except Exception as exc:
+            logger.error(
+                "_submit_stop_order: failed for %s qty=%.4f stop=%.2f: %s",
+                symbol, qty, stop_price, exc,
+            )
+            return None
+
+        record            = _dict_to_record(order_dict, trade_id=trade_id)
+        record.stop_price = round(stop_price, 2)
+        record.trade_id   = trade_id
+        # Track ONLY in _stop_order_ids — protective stops must survive
+        # cancel_all_open_orders() on shutdown ("stops stay, broker-side"),
+        # exactly like bracket stop legs.
+        with self._lock:
+            self._stop_order_ids.setdefault(symbol, []).append(record.order_id)
+
+        logger.info(
+            "Protective stop re-established: %s qty=%.4f stop=%.2f (GTC)",
+            symbol, qty, stop_price,
+        )
+        return record
 
     def _submit_market_order(
         self,

@@ -28,6 +28,20 @@ broker:
   # Accepted: 1Min | 5Min | 15Min | 1Hour | 1Day
   timeframe: "1Day"
 
+  # symbol → sector bucket for the RiskManager 30% sector-exposure cap.
+  # Symbols missing from this map are exempt from the sector check.
+  sectors:
+    SPY:   "Broad Index"
+    QQQ:   "Broad Index"
+    AAPL:  "Technology"
+    MSFT:  "Technology"
+    NVDA:  "Technology"
+    AMD:   "Technology"
+    GOOGL: "Communication Services"
+    META:  "Communication Services"
+    AMZN:  "Consumer Discretionary"
+    TSLA:  "Consumer Discretionary"
+
 # ── HMM Regime Detection ─────────────────────────────────────────────────────
 hmm:
   # List of candidate hidden-state counts; best model selected via BIC/AIC
