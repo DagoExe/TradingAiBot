@@ -38,6 +38,12 @@ Telegram /dashboard
   WD-21  Disabled dashboard → "web dashboard non attiva"
   WD-22  Enabled + unreachable → URL plus a not-running warning
   WD-23  The notifier never imports FastAPI
+
+Snapshot round-trip (LiveTrader → file → dashboards)
+  WD-24  _save_snapshot_now() keeps every legacy key and adds the new ones
+  WD-25  The written snapshot renders identically in the web payload and in
+         the Rich dashboard (--dashboard), and appends one history point
+  WD-26  Snapshot writing survives a broken position tracker
 """
 
 from __future__ import annotations
@@ -656,6 +662,15 @@ class TestTelegramDashboardCommand:
         assert "http://127.0.0.1:8899" in reply
         assert "not available" in reply
 
+    def test_dashboard_command_is_registered(self):
+        """The handler must actually be wired into the Application."""
+        import inspect
+        from monitoring.telegram_notifier import TelegramNotifier
+
+        source = inspect.getsource(TelegramNotifier._run_application)
+        assert 'CommandHandler("dashboard"' in source
+        assert "/dashboard" in inspect.getsource(TelegramNotifier._cmd_help)
+
     def test_notifier_does_not_depend_on_fastapi(self):
         """WD-23: /dashboard must work with the web stack uninstalled."""
         import ast
@@ -671,3 +686,178 @@ class TestTelegramDashboardCommand:
 
         assert "fastapi" not in imported
         assert "uvicorn" not in imported
+
+
+# ---------------------------------------------------------------------------
+# WD-24 … WD-26  LiveTrader snapshot → dashboards round-trip
+# ---------------------------------------------------------------------------
+
+class TestSnapshotRoundTrip:
+    """
+    The web dashboard shows what LiveTrader writes, so the two must agree.
+
+    Builds a LiveTrader with stubbed broker components, writes a real
+    snapshot through _save_snapshot_now(), and reads it back through both
+    consumers — the web payload and the Rich dashboard's render_snapshot().
+    """
+
+    @pytest.fixture
+    def trader(self, tmp_path, monkeypatch):
+        import types
+        import main as main_mod
+        from broker.position_tracker import Position, PortfolioMetrics
+
+        config = {
+            "broker":   {"paper_trading": True, "symbols": ["SPY", "QQQ"]},
+            "hmm":      {"flicker_window": 20},
+            "strategy": {},
+            "risk":     {"daily_dd_halt": 0.03, "weekly_dd_halt": 0.07,
+                         "max_dd_from_peak": 0.10, "max_daily_trades": 20},
+        }
+        trader = main_mod.LiveTrader(config, dry_run=True)
+
+        spy = Position(
+            symbol="SPY", qty=10.0, avg_entry_price=500.0, current_price=510.0,
+            market_value=5100.0, unrealised_pl=100.0, unrealised_pl_pct=0.02,
+        )
+        spy.stop_price      = 480.0
+        spy.regime_at_entry = "LOW_VOL_BULL"
+        spy.holding_bars    = 7
+
+        metrics = PortfolioMetrics(
+            total_nav=100_000.0, cash=94_900.0, gross_long_exposure=5_100.0,
+            gross_short_exposure=0.0, net_exposure=5_100.0, leverage=0.051,
+            unrealised_pl=100.0, realised_pl_today=0.0,
+            positions={"SPY": spy}, weights=None,
+        )
+
+        tracker = types.SimpleNamespace(
+            get_metrics=lambda: metrics,
+            build_portfolio_state=lambda **_kw: types.SimpleNamespace(
+                daily_pnl=-0.012, weekly_pnl=-0.02, drawdown_from_peak=-0.005,
+            ),
+        )
+        trader.position_tracker = tracker
+        trader.circuit_breaker  = types.SimpleNamespace(
+            level=types.SimpleNamespace(value="REDUCE_DAILY")
+        )
+        trader.hmm_engine = types.SimpleNamespace(get_regime_flicker_rate=lambda: 3)
+        trader._current_regime_state = types.SimpleNamespace(
+            probability=0.83, consecutive_bars=4,
+        )
+        trader._last_regime_name  = "LOW_VOL_BULL"
+        trader._daily_trades      = 4
+        trader._daily_open_equity = 101_000.0
+        trader._peak_equity       = 102_000.0
+        trader._bar_count         = 120
+        trader._record_event("order", "BUY SPY qty=10.0000 (limit · DRY-RUN)")
+        trader._record_event("regime", "MID_VOL_NEUTRAL → LOW_VOL_BULL (p=83%)")
+
+        # Redirect both output files into tmp_path.  Both writers resolve
+        # their path from a default argument bound at import time, so the
+        # functions themselves are wrapped rather than the path constants.
+        snap_path = tmp_path / "state_snapshot.json"
+        hist_path = tmp_path / "state_history.jsonl"
+
+        real_save = main_mod._save_snapshot
+        monkeypatch.setattr(
+            main_mod, "_save_snapshot",
+            lambda state, path=None: real_save(state, snap_path),
+        )
+        real_append = wd.append_history
+        monkeypatch.setattr(
+            wd, "append_history",
+            lambda record, **_kw: real_append(record, path=hist_path),
+        )
+        return trader, snap_path, hist_path
+
+    def test_snapshot_keeps_legacy_keys_and_adds_new_ones(self, trader):
+        """WD-24: recovery and --dashboard must keep working unchanged."""
+        bot, snap_path, _ = trader
+        bot._save_snapshot_now()
+        snap = json.loads(snap_path.read_text(encoding="utf-8"))
+
+        legacy = {
+            "saved_at", "session_start", "current_regime", "daily_trades",
+            "trading_date", "daily_open_equity", "weekly_open_equity",
+            "peak_equity", "last_train_date", "regime_history", "dry_run",
+            "total_nav", "open_positions",
+        }
+        assert legacy <= set(snap)
+        assert snap["total_nav"] == 100_000.0
+        assert snap["open_positions"] == ["SPY"]
+
+        added = {
+            "mode", "cb_level", "signals_paused", "bar_count", "pnl_today",
+            "regime_prob", "regime_stability_bars", "regime_flicker_count",
+            "drawdowns", "positions_detail", "recent_events",
+        }
+        assert added <= set(snap)
+        assert snap["mode"] == "DRY-RUN"
+        assert snap["cb_level"] == "REDUCE_DAILY"
+        assert snap["regime_prob"] == 0.83
+        assert snap["regime_stability_bars"] == 4
+        assert snap["regime_flicker_count"] == 3
+        assert snap["drawdowns"]["daily_pct"] == -0.012
+        assert snap["drawdowns"]["daily_limit_pct"] == 0.03
+
+    def test_web_payload_and_rich_dashboard_agree(self, trader):
+        """WD-25: both consumers read the same snapshot into the same numbers."""
+        bot, snap_path, hist_path = trader
+        bot._save_snapshot_now()
+
+        snap, err = wd.load_snapshot(snap_path)
+        assert err is None
+        payload = wd.build_state_payload(snap, err)
+
+        assert payload["mode"] == "DRY-RUN"
+        assert payload["regime"]["name"] == "LOW_VOL_BULL"
+        assert payload["regime"]["probability"] == 0.83
+        assert payload["portfolio"]["nav"] == 100_000.0
+        assert payload["risk"]["cb_level"] == "REDUCE_DAILY"
+        assert payload["trading"]["daily_trades"] == 4
+        assert [e["kind"] for e in payload["events"]] == ["order", "regime"]
+
+        pos = payload["positions"][0]
+        assert pos["symbol"] == "SPY"
+        assert pos["current_price"] == 510.0
+        assert pos["stop_price"] == 480.0
+        assert pos["weight_pct"] == pytest.approx(0.051)
+
+        # Same snapshot through the Rich terminal dashboard (--dashboard path)
+        from monitoring.dashboard import Dashboard
+        dash = Dashboard({"broker": {"paper_trading": True}, "monitoring": {}})
+        dash.render_snapshot(snap)
+        assert dash.state.regime_name == payload["regime"]["name"]
+        assert dash.state.equity == payload["portfolio"]["nav"]
+        assert [p.symbol for p in dash.state.positions] == \
+            [p["symbol"] for p in payload["positions"]]
+
+        # One equity-curve point per save
+        points = wd.read_history(hist_path)
+        assert len(points) == 1
+        assert points[0]["nav"] == 100_000.0
+        assert points[0]["regime"] == "LOW_VOL_BULL"
+        assert points[0]["cb_level"] == "REDUCE_DAILY"
+
+        bot._save_snapshot_now()
+        assert len(wd.read_history(hist_path)) == 2
+
+    def test_snapshot_survives_a_broken_position_tracker(self, trader):
+        """WD-26: monitoring must never be the thing that stops the bot."""
+        bot, snap_path, _ = trader
+
+        def _boom(*_a, **_kw):
+            raise RuntimeError("broker connection lost")
+
+        bot.position_tracker.get_metrics            = _boom
+        bot.position_tracker.build_portfolio_state  = _boom
+        bot._save_snapshot_now()
+
+        snap = json.loads(snap_path.read_text(encoding="utf-8"))
+        assert snap["total_nav"] == 0.0
+        assert snap["open_positions"] == []
+        assert snap["positions_detail"] == []
+        # Falls back to the locally tracked equity baselines
+        assert snap["drawdowns"]["daily_pct"] == pytest.approx(-1.0)
+        assert wd.build_state_payload(snap, None)["available"] is True

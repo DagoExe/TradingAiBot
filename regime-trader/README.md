@@ -144,7 +144,7 @@ regime-trader/
 │   ├── test_strategies.py     — strategy layer (88 tests)
 │   ├── test_risk.py           — risk manager (105 tests)
 │   ├── test_orders.py         — order executor + position tracker (43 tests)
-│   └── test_web_dashboard.py  — web dashboard API, auth, history (45 tests)
+│   └── test_web_dashboard.py  — web dashboard API, auth, history (49 tests)
 └── main.py                    — CLI entry point
 ```
 
@@ -493,8 +493,8 @@ python -m pytest tests/test_orders.py::TestPaperTrading -v
 | `test_strategies.py` | 73 | All strategy classes, orchestrator, uncertainty mode |
 | `test_risk.py` | 105 | Circuit breaker, position sizing, correlation, orders |
 | `test_orders.py` | 43 + 6 skipped | Order executor, position tracker, paper trading |
-| `test_web_dashboard.py` | 45 | Snapshot parsing, auth, /healthz, history rotation |
-| **Total** | **332 + 6 skipped** | |
+| `test_web_dashboard.py` | 49 | Snapshot parsing, auth, /healthz, history rotation |
+| **Total** | **336 + 6 skipped** | |
 
 ---
 
