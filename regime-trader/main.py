@@ -1193,6 +1193,10 @@ class LiveTrader:
         self._bar_count += 1
         if self._bar_count % 5 == 0:
             self._refresh_dashboard()
+            # Keep state_snapshot.json fresh so `python main.py --dashboard`
+            # (separate terminal) shows live data — otherwise the snapshot
+            # is only written on shutdown/error.
+            self._save_snapshot_now()
 
         # ── 11. Weekly retrain check ─────────────────────────────────────────
         if self._should_retrain():
