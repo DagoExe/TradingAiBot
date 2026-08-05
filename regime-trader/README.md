@@ -93,6 +93,15 @@ OHLCV bars (Alpaca REST / WebSocket)
   Dashboard + Alerts       Rich 6-panel terminal dashboard (5-s refresh).
   monitoring/              SMTP email + Slack/Discord webhook.
                            Rate-limited: 1 alert per event type per 15 min.
+         │
+         ▼
+  state_snapshot.json      Atomic state write every 5 bars, plus one line
+  logs/state_history.jsonl appended to the 30-day equity log.
+         │
+         ▼
+  Web dashboard            SEPARATE process (`--web-dashboard`) that only
+  monitoring/web_dashboard.py READS those two files — the trading loop and
+                           the web server can each die without the other.
 ```
 
 ### File map
@@ -118,6 +127,10 @@ regime-trader/
 ├── monitoring/
 │   ├── logger.py              — 4 rotating JSON log files
 │   ├── dashboard.py           — Rich terminal dashboard
+│   ├── web_dashboard.py       — browser dashboard + JSON API (FastAPI,
+│   │                            separate process, reads the snapshot only)
+│   ├── web_static/index.html  — the dashboard page (no build step, no CDN)
+│   ├── telegram_notifier.py   — Telegram notifications + commands
 │   └── alerts.py              — multi-channel alert dispatcher
 ├── backtest/
 │   ├── backtester.py          — walk-forward engine, fill simulation;
@@ -129,8 +142,9 @@ regime-trader/
 │   ├── test_hmm.py            — HMM engine (38 tests)
 │   ├── test_look_ahead.py     — MANDATORY look-ahead bias (18 tests)
 │   ├── test_strategies.py     — strategy layer (88 tests)
-│   ├── test_risk.py           — risk manager (86 tests)
-│   └── test_orders.py         — order executor + position tracker (29 tests)
+│   ├── test_risk.py           — risk manager (105 tests)
+│   ├── test_orders.py         — order executor + position tracker (43 tests)
+│   └── test_web_dashboard.py  — web dashboard API, auth, history (45 tests)
 └── main.py                    — CLI entry point
 ```
 
@@ -217,6 +231,9 @@ python main.py [OPTIONS]
 | `--dry-run` | Start live loop but never submit orders; logs signals only |
 | `--train-only` | Fit HMM and exit; saves model to `config/` |
 | `--dashboard` | Show terminal dashboard (polls `state_snapshot.json`) |
+| `--web-dashboard` | Serve the browser dashboard + JSON API (separate process) |
+| `--host ADDR` | Web dashboard bind address (default `127.0.0.1`; a non-loopback host requires a token) |
+| `--port N` | Web dashboard port (default `8899`) |
 | `--start DATE` | Backtest start date (YYYY-MM-DD) |
 | `--end DATE` | Backtest end date (YYYY-MM-DD) |
 | `--symbols S [S …]` | Override symbol universe |
@@ -244,7 +261,133 @@ python main.py --train-only
 
 # Dashboard from another terminal while bot is running
 python main.py --dashboard
+
+# Browser dashboard on http://127.0.0.1:8899 (also from another terminal)
+python main.py --web-dashboard --port 8899
 ```
+
+---
+
+## Monitoring & Dashboards
+
+Four ways to watch the bot. They are independent — run any combination.
+
+| Surface | Command | Where it reads state from |
+|---|---|---|
+| Inline dashboard | `python main.py` | in-process, printed by the trading loop every 5 bars |
+| Terminal dashboard | `python main.py --dashboard` | polls `state_snapshot.json` every 3 s |
+| Web dashboard | `python main.py --web-dashboard` | reads `state_snapshot.json` + `logs/state_history.jsonl` |
+| Telegram | automatic when `TELEGRAM_*` is set | in-process callbacks (`/status`, `/dashboard`, …) |
+
+The trading loop writes `state_snapshot.json` atomically every 5 processed
+bars and appends one `{timestamp, nav, regime, cb_level}` line to
+`logs/state_history.jsonl` (rotated to the last 30 days). Both dashboards are
+**read-only consumers** of those files, so neither can disturb trading.
+
+### Web dashboard
+
+```bash
+# In a second terminal, with or without the trading bot running
+python main.py --web-dashboard          # http://127.0.0.1:8899
+```
+
+Started without a running bot it serves the page anyway and shows
+*"Waiting for state snapshot"* until the trading loop writes one. The page
+auto-refreshes every 5 s and shows the current regime (probability, stability
+bars, flicker rate), the session equity curve and NAV, daily P&L, open
+positions (qty, entry, last, P&L %, stop, weight), the circuit-breaker level
+with the daily / weekly / from-peak drawdown bars against their 3 % / 7 % /
+10 % limits, recent orders and regime changes, and a prominent
+DRY-RUN / PAPER / LIVE badge.
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /` | the dashboard page (one static HTML file, no build step, no CDN) |
+| `GET /api/state` | enriched snapshot as JSON |
+| `GET /api/history` | NAV / regime / circuit-breaker series for the equity curve |
+| `GET /healthz` | `200` when the snapshot is fresh **or** the market is closed; `503` when the market is open and the snapshot is older than 15 minutes |
+
+```bash
+curl http://127.0.0.1:8899/api/state
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8899/healthz
+```
+
+`/healthz` needs no token, so external monitoring can poll it directly.
+
+### Web dashboard security
+
+Configured under `monitoring.web_dashboard` in
+[`config/settings.yaml`](config/settings.yaml):
+
+```yaml
+monitoring:
+  web_dashboard:
+    enabled: true
+    host: "127.0.0.1"     # loopback only — the safe default
+    port: 8899
+    auth_token: ""        # leave empty; use DASHBOARD_AUTH_TOKEN instead
+    public_url: ""        # tunnel URL reported by the Telegram /dashboard command
+```
+
+Rules enforced at start-up:
+
+* **Default bind is `127.0.0.1`** — nothing outside this machine can connect.
+* **A non-loopback host requires a token.** `--host 0.0.0.0` (or any LAN
+  address) without one refuses to start rather than publishing your NAV.
+* With a token set, every route **except `/healthz`** requires
+  `Authorization: Bearer <token>` or `?token=<token>`; anything else gets `401`.
+* `DASHBOARD_AUTH_TOKEN` (in `.env`) **takes precedence** over
+  `auth_token` in settings.yaml — keep the secret out of version control.
+
+```bash
+# .env
+DASHBOARD_AUTH_TOKEN=$(python -c "import secrets; print(secrets.token_urlsafe(32))")
+```
+
+The API only ever exposes fields derived from the state snapshot — never API
+keys, the full account id, or anything from `.env`.
+
+### Reaching the dashboard from outside the LAN
+
+**Do not** port-forward `0.0.0.0:8899` from your router. The token would then
+travel in clear text over HTTP (and sit in browser history and proxy logs),
+and the port would be exposed to internet-wide scanning.
+
+Keep the server on loopback and let a tunnel handle identity and transport:
+
+```bash
+# Option A — Tailscale (private mesh; the dashboard stays off the public net)
+tailscale up
+python main.py --web-dashboard --host 127.0.0.1
+tailscale serve --bg 8899        # reachable at https://<machine>.<tailnet>.ts.net
+```
+
+```bash
+# Option B — Cloudflare Tunnel (public HTTPS hostname + Cloudflare Access)
+cloudflared tunnel --url http://127.0.0.1:8899
+# then put the hostname behind Cloudflare Access (email / SSO) before sharing it
+```
+
+Both give TLS and an identity layer in front of the app, so the dashboard token
+becomes a second factor instead of the only one. Set `public_url` to the tunnel
+URL so the Telegram `/dashboard` command reports the address you actually use.
+
+### Telegram
+
+With `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` set in `.env`:
+
+| Command | Reply |
+|---|---|
+| `/status` | NAV, P&L, regime, circuit-breaker level, mode |
+| `/positions` | open positions with per-symbol P&L |
+| `/regime` | current HMM regime + last 5 transitions |
+| `/dashboard` | web dashboard URL + the `/status` summary |
+| `/pause` `/resume` | suspend / re-enable signal generation |
+
+`/dashboard` reports whether the web dashboard is actually answering. If it is
+disabled in settings.yaml or not running, it replies *"web dashboard non
+attiva"* — the notifier never imports FastAPI, so Telegram works with the web
+stack uninstalled (and vice versa).
 
 ---
 
@@ -345,12 +488,13 @@ python -m pytest tests/test_orders.py::TestPaperTrading -v
 
 | File | Tests | Coverage |
 |---|---|---|
-| `test_hmm.py` | 44 | HMM engine, BIC, forward algorithm, stability |
-| `test_look_ahead.py` | 18 | Feature causality, forward vs Viterbi, determinism |
-| `test_strategies.py` | 88 | All strategy classes, orchestrator, uncertainty mode |
-| `test_risk.py` | 86 | Circuit breaker, position sizing, correlation, orders |
-| `test_orders.py` | 29 + 6 skipped | Order executor, position tracker, paper trading |
-| **Total** | **265 + 6 skipped** | |
+| `test_hmm.py` | 47 | HMM engine, BIC, forward algorithm, stability |
+| `test_look_ahead.py` | 19 | Feature causality, forward vs Viterbi, determinism |
+| `test_strategies.py` | 73 | All strategy classes, orchestrator, uncertainty mode |
+| `test_risk.py` | 105 | Circuit breaker, position sizing, correlation, orders |
+| `test_orders.py` | 43 + 6 skipped | Order executor, position tracker, paper trading |
+| `test_web_dashboard.py` | 45 | Snapshot parsing, auth, /healthz, history rotation |
+| **Total** | **332 + 6 skipped** | |
 
 ---
 
@@ -370,6 +514,12 @@ Expected output:
 - `[DRY RUN] Signal approved — no order submitted` logged
 - Dashboard panels all show data (no "N/A")
 - No `ERROR` or `CRITICAL` log lines
+
+```bash
+# 1b. Web dashboard: same numbers as the terminal dashboard, in a browser
+python main.py --web-dashboard        # third terminal → http://127.0.0.1:8899
+curl http://127.0.0.1:8899/api/state
+```
 
 ```bash
 # 2. Recovery test: kill the process and restart
