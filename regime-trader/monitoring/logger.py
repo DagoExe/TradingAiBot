@@ -30,6 +30,7 @@ import logging
 import logging.handlers
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -37,6 +38,13 @@ from typing import Any, Optional
 # ─── Module-level state ────────────────────────────────────────────────────────
 
 _LOGGER_REGISTRY: dict[str, logging.Logger] = {}
+
+# ONE RotatingFileHandler per log file, shared by every logger that writes to
+# it.  On Windows os.rename() during rollover fails if ANY open handle exists
+# on the file — multiple handlers on the same file (root + "main" + trade
+# loggers) guarantee that failure.  Sharing a single handler removes the
+# extra handles; handlers are internally locked so sharing is thread-safe.
+_FILE_HANDLER_REGISTRY: dict[str, logging.Handler] = {}
 
 # Thread-local trading context — injected into every log record
 _ctx = threading.local()
@@ -380,11 +388,55 @@ def _effective_log_dir() -> Path:
     return _LOG_DIR
 
 
+class _SafeRotatingFileHandler(logging.handlers.RotatingFileHandler):
+    """
+    RotatingFileHandler that degrades gracefully on Windows.
+
+    If the rollover rename fails (the log file is held open by another
+    process — tail, editor, antivirus — or by another handler), the
+    rotation is skipped, logging continues appending to the current file,
+    and further rollover attempts are suppressed for 60 s instead of
+    spamming '--- Logging error ---' tracebacks on every record.
+    """
+
+    _retry_after: float = 0.0
+
+    def shouldRollover(self, record: logging.LogRecord) -> bool:  # type: ignore[override]
+        if time.monotonic() < self._retry_after:
+            return False
+        return bool(super().shouldRollover(record))
+
+    def doRollover(self) -> None:  # type: ignore[override]
+        try:
+            super().doRollover()
+        except OSError:
+            # Rotation failed — back off and keep writing to the same file.
+            self._retry_after = time.monotonic() + 60.0
+            if self.stream is None or getattr(self.stream, "closed", False):
+                try:
+                    self.stream = self._open()
+                except OSError:
+                    pass
+
+
 def _make_file_handler(log_path: Path, level: int = logging.DEBUG) -> logging.Handler:
-    """Create a rotating JSON file handler."""
+    """
+    Return THE rotating JSON handler for ``log_path`` (shared, cached).
+
+    A single handler instance per file keeps exactly one OS handle open,
+    which is what allows rollover renames to succeed on Windows.
+    """
+    key = str(log_path.resolve()) if log_path.parent.exists() else str(log_path)
+    cached = _FILE_HANDLER_REGISTRY.get(key)
+    if cached is not None:
+        # Widen the handler level if a caller needs more verbosity
+        if level < cached.level:
+            cached.setLevel(level)
+        return cached
+
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        fh = logging.handlers.RotatingFileHandler(
+        fh = _SafeRotatingFileHandler(
             log_path,
             maxBytes    = _MAX_BYTES,
             backupCount = _BACKUP_COUNT,
@@ -392,6 +444,7 @@ def _make_file_handler(log_path: Path, level: int = logging.DEBUG) -> logging.Ha
         )
         fh.setFormatter(_JsonFormatter())
         fh.setLevel(level)
+        _FILE_HANDLER_REGISTRY[str(log_path.resolve())] = fh
         return fh
     except OSError as exc:
         logging.getLogger(__name__).warning(

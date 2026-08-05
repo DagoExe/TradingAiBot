@@ -727,7 +727,11 @@ class StrategyOrchestrator:
             if sig is not None:
                 signals.append(sig)
 
-        logger.info(
+        # DEBUG: this fires once per bar per symbol — in backtests and
+        # Monte-Carlo stress runs that is hundreds of thousands of lines,
+        # which floods main.log into permanent rollover.  Live regime
+        # changes are logged at INFO by main._update_market_regime.
+        logger.debug(
             "Orchestrator: regime=%s  strategy=%s  signals=%d  flickering=%s",
             getattr(regime_state.label, "value", regime_state.label),
             strategy.strategy_name,
