@@ -1,0 +1,42 @@
+# systemd service — alternative to Docker (runs Python directly in a venv)
+#
+# Install:
+#   sudo cp regime-trader.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable regime-trader
+#   sudo systemctl start regime-trader
+#
+# Logs:
+#   journalctl -u regime-trader -f
+
+[Unit]
+Description=regime-trader HMM trading bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/regime-trader
+EnvironmentFile=/home/ubuntu/regime-trader/.env
+
+# Activate the venv and run; adjust path if your venv is elsewhere
+ExecStart=/home/ubuntu/regime-trader/.venv/bin/python main.py --dry-run
+
+# Restart automatically on failure; wait 30 s between restarts
+Restart=on-failure
+RestartSec=30s
+
+# Prevent restart loops (max 5 restarts in 5 minutes)
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+# Give the process 15 s to shut down cleanly on SIGTERM
+TimeoutStopSec=15
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=regime-trader
+
+[Install]
+WantedBy=multi-user.target

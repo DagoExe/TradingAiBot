@@ -381,6 +381,13 @@ class LiveTrader:
         # Dashboard refresh counter
         self._bar_count = 0
 
+        # Signal-generation pause flag (toggled by /pause and /resume commands)
+        self._signals_paused = False
+
+        # Telegram notifier (optional — no-op if credentials absent)
+        from monitoring.telegram_notifier import TelegramNotifier
+        self.telegram = TelegramNotifier.from_env()
+
         if dry_run:
             logger.warning(
                 "⚠️  DRY-RUN MODE — no orders sent to the broker; simulated "
@@ -411,6 +418,10 @@ class LiveTrader:
         logger.info("[3/9] Loading HMM model …")
         self._load_or_train_hmm()
 
+        # ── 3b. Pre-fill bar buffers with historical daily data ────────────────
+        logger.info("[3b] Pre-filling bar buffers from yfinance …")
+        self._prefill_bar_buffers()
+
         # ── 4. RiskManager ────────────────────────────────────────────────────
         logger.info("[4/9] Initialising RiskManager …")
         self._init_risk_manager()
@@ -434,6 +445,13 @@ class LiveTrader:
         # ── 9. System online ──────────────────────────────────────────────────
         self._print_system_state()
         logger.info("[9/9] ✅  System online — waiting for bars …")
+
+        # ── Telegram: wire callbacks, start, send online message ─────────────
+        self.telegram.set_state_callback(self._get_bot_state)
+        self.telegram.set_pause_callbacks(self._pause_signals, self._resume_signals)
+        self.telegram.start()
+        self._telegram_notify_system_online()
+        self.telegram.schedule_daily_summary(self._get_bot_state)
 
     # ── Main loop ─────────────────────────────────────────────────────────────
 
@@ -473,6 +491,9 @@ class LiveTrader:
         """
         logger.info("Shutting down …")
         self._shutdown.set()
+
+        # Telegram: flush and stop sender thread
+        self.telegram.stop()
 
         # Stop streams
         if self.market_data is not None:
@@ -624,10 +645,13 @@ class LiveTrader:
             )
             bars = _bars_for_symbol(bar_data.df, primary)
         except Exception as exc:
-            logger.error("History fetch failed: %s — using synthetic data.", exc)
-            bars = _bars_for_symbol(
-                _generate_synthetic_bars([primary], None, None), primary
-            )
+            logger.warning("Alpaca history fetch failed: %s — trying yfinance …", exc)
+            bars = self._fetch_history_yfinance(primary, lookback)
+            if bars.empty:
+                logger.error("yfinance fallback also failed — using synthetic data.")
+                bars = _bars_for_symbol(
+                    _generate_synthetic_bars([primary], None, None), primary
+                )
 
         if bars.empty or len(bars) < min_bars:
             logger.error(
@@ -657,6 +681,112 @@ class LiveTrader:
             "HMM trained: n_states=%d  BIC=%.2f  saved=%s",
             self.hmm_fit_result.n_states, self.hmm_fit_result.bic, save_path,
         )
+
+    def _fetch_history_yfinance(self, symbol: str, lookback_bars: int) -> pd.DataFrame:
+        """
+        Fetch historical daily bars via yfinance (free, no subscription needed).
+        Returns a DataFrame indexed by timestamp with OHLCV columns, or empty df on error.
+        """
+        try:
+            import yfinance as yf
+            # lookback_bars are trading days; multiply by 1.6 for calendar days
+            calendar_days = int(lookback_bars * 1.6) + 30
+            end   = pd.Timestamp.now(tz="UTC")
+            start = end - pd.Timedelta(days=calendar_days)
+            logger.info(
+                "yfinance: downloading %s from %s to %s …",
+                symbol, start.date(), end.date(),
+            )
+            df = yf.download(
+                symbol,
+                start    = start.strftime("%Y-%m-%d"),
+                end      = end.strftime("%Y-%m-%d"),
+                interval = "1d",
+                auto_adjust = True,
+                progress = False,
+            )
+            if df.empty:
+                logger.warning("yfinance: empty response for %s", symbol)
+                return pd.DataFrame()
+
+            # Normalise columns to lowercase
+            df.columns = [c.lower() if isinstance(c, str) else c[0].lower() for c in df.columns]
+            df.index   = pd.to_datetime(df.index, utc=True)
+            df.index.name = "timestamp"
+            logger.info("yfinance: got %d bars for %s", len(df), symbol)
+            return df
+        except Exception as exc:
+            logger.error("yfinance fetch failed for %s: %s", symbol, exc)
+            return pd.DataFrame()
+
+    def _prefill_bar_buffers(self) -> None:
+        """
+        Pre-fill _bar_buffers with the last _BAR_BUFFER_SIZE daily bars for
+        every symbol using yfinance, so the HMM can start generating signals
+        immediately without waiting 252+ trading days.
+        """
+        try:
+            import yfinance as yf
+        except ImportError:
+            logger.warning("yfinance not installed — bar buffers will fill gradually.")
+            return
+
+        needed = _FEATURE_MIN_BARS + 50   # a bit extra for safety
+        calendar_days = int(needed * 1.6) + 30
+
+        end   = pd.Timestamp.now(tz="UTC")
+        start = end - pd.Timedelta(days=calendar_days)
+
+        logger.info(
+            "Pre-filling bar buffers: %d symbols × ~%d bars from yfinance …",
+            len(self.symbols), needed,
+        )
+
+        for sym in self.symbols:
+            try:
+                df = yf.download(
+                    sym,
+                    start       = start.strftime("%Y-%m-%d"),
+                    end         = end.strftime("%Y-%m-%d"),
+                    interval    = "1d",
+                    auto_adjust = True,
+                    progress    = False,
+                )
+                if df.empty:
+                    logger.warning("Pre-fill: no data for %s", sym)
+                    continue
+
+                # Normalise columns
+                df.columns = [
+                    c.lower() if isinstance(c, str) else c[0].lower()
+                    for c in df.columns
+                ]
+                df.index = pd.to_datetime(df.index, utc=True)
+
+                # Keep last _BAR_BUFFER_SIZE rows
+                df = df.tail(_BAR_BUFFER_SIZE)
+
+                for ts, row in df.iterrows():
+                    self._bar_buffers[sym].append({
+                        "symbol":    sym,
+                        "timestamp": ts,
+                        "open":      float(row.get("open",   0)),
+                        "high":      float(row.get("high",   0)),
+                        "low":       float(row.get("low",    0)),
+                        "close":     float(row.get("close",  0)),
+                        "volume":    float(row.get("volume", 0)),
+                    })
+
+                logger.info(
+                    "Pre-filled %s: %d bars (last close=%.2f)",
+                    sym, len(self._bar_buffers[sym]),
+                    df["close"].iloc[-1] if "close" in df.columns else 0,
+                )
+
+            except Exception as exc:
+                logger.warning("Pre-fill failed for %s: %s", sym, exc)
+
+        logger.info("Bar buffer pre-fill complete.")
 
     def _init_risk_manager(self) -> None:
         from core.risk_manager import RiskManager
@@ -783,11 +913,17 @@ class LiveTrader:
             )
 
     def _start_rest_bar_poller(self) -> None:
-        """Background thread: fetch latest daily bar per symbol via REST every 60 s.
+        """Background thread: fetch latest complete daily bar per symbol every 5 min.
 
-        Pushes normalised bar dicts onto _bar_queue exactly like the WebSocket
-        callback would.  Deduplicates by timestamp so the same bar is never
-        processed twice.
+        Uses the Alpaca REST bars endpoint (same one as backfill, so
+        timestamps match the buffered history) as primary source; falls back
+        to yfinance, then to Alpaca's get_latest_bar, on error.
+
+        Deduplicates by timestamp+close so the same trading day is never
+        queued twice, while still picking up in-place updates to today's
+        still-evolving daily bar — this eliminates the intraday regime-flicker
+        caused by processing many slightly-updated intraday bars as if they
+        were independent daily bars.
         """
         _last_ts:    Dict[str, Any]   = {}
         _last_close: Dict[str, float] = {}
@@ -813,12 +949,46 @@ class LiveTrader:
                 "volume":    float(row.get("volume", 0)),
             }
 
+        def _get_bar_yfinance(sym: str) -> Optional[dict]:
+            """Fallback: latest complete daily bar via yfinance, used when
+            the Alpaca REST call fails (e.g. feed outage or rate limit)."""
+            try:
+                import yfinance as yf
+                hist = yf.download(
+                    sym,
+                    period      = "5d",
+                    interval    = "1d",
+                    auto_adjust = True,
+                    progress    = False,
+                )
+                if hist.empty:
+                    return None
+                row = hist.iloc[-1]
+                ts  = pd.Timestamp(hist.index[-1])
+                if ts.tzinfo is None:
+                    ts = ts.tz_localize("America/New_York").tz_convert("UTC")
+                cols = {c.lower() if isinstance(c, str) else c[0].lower(): c for c in hist.columns}
+                return {
+                    "symbol":    sym,
+                    "timestamp": ts,
+                    "open":      float(row[cols.get("open",  "Open")]),
+                    "high":      float(row[cols.get("high",  "High")]),
+                    "low":       float(row[cols.get("low",   "Low")]),
+                    "close":     float(row[cols.get("close", "Close")]),
+                    "volume":    float(row[cols.get("volume","Volume")]),
+                }
+            except Exception as exc:
+                logger.debug("yfinance latest bar failed for %s: %s", sym, exc)
+                return None
+
         def _poll() -> None:
             while not self._shutdown.is_set():
                 for sym in self.symbols:
                     try:
                         if timeframe == "1Day":
                             bar = _fetch_daily_bar(sym)
+                            if bar is None:
+                                bar = _get_bar_yfinance(sym)
                         else:
                             bar = self.market_data.get_latest_bar(sym)
                         if bar is None or bar.get("timestamp") is None:
@@ -836,16 +1006,16 @@ class LiveTrader:
                             self._bar_queue.put_nowait(bar)
                             logger.debug("REST poll: bar update for %s @ %s", sym, ts)
                         except queue.Full:
-                            logger.warning("Bar queue full — dropping REST bar for %s", sym)
+                            logger.warning("Bar queue full — dropping bar for %s", sym)
                     except Exception as exc:
                         logger.warning("REST poll error for %s: %s", sym, exc)
-                # wait 60 s (interruptible by shutdown event)
-                self._shutdown.wait(60.0)
+                # poll every 5 minutes — daily bars change only once per day
+                self._shutdown.wait(300.0)
 
         t = threading.Thread(target=_poll, name="rest-bar-poller", daemon=True)
         t.start()
         logger.info(
-            "REST bar poller started — polling %d symbols every 60 s.",
+            "REST bar poller started — polling %d symbols every 5 min (Alpaca daily bars, yfinance fallback).",
             len(self.symbols),
         )
 
@@ -945,6 +1115,13 @@ class LiveTrader:
                 sym, prev_regime, regime_name,
                 is_confirmed, regime_state.probability,
             )
+            self.telegram.notify_regime_change(
+                symbol      = sym,
+                old_regime  = prev_regime,
+                new_regime  = regime_name,
+                probability = regime_state.probability,
+                confirmed   = is_confirmed,
+            )
             self._last_regime_by_symbol[sym] = regime_name
             self._regime_history.append({
                 "timestamp": str(pd.Timestamp.utcnow()),
@@ -958,9 +1135,11 @@ class LiveTrader:
         self.position_tracker.update_regime(sym, regime_name)
         self._current_regime_state = regime_state
 
-        # Only generate trading signals on confirmed, non-flickering bars
+        # Only generate trading signals on confirmed, non-flickering, non-paused bars
         if not is_confirmed:
             logger.debug("%s regime not yet confirmed — skipping signals.", sym)
+        elif self._signals_paused:
+            logger.debug("Signal generation paused (/pause command) — skipping.")
         else:
             # ── 6. Signals ────────────────────────────────────────────────────
             bars_by_sym = {sym: self._buffer_to_df(sym)}
@@ -1048,6 +1227,17 @@ class LiveTrader:
 
             # In dry-run the executor runs the full sizing pipeline but
             # simulates the fill and logs it to logs/dry_run_trades.jsonl.
+            self.telegram.notify_signal(
+                symbol    = final_sig.symbol,
+                direction = str(getattr(final_sig, "direction", "?")),
+                size_pct  = float(getattr(final_sig, "position_size_pct", 0.0)),
+                leverage  = float(getattr(final_sig, "leverage", 1.0)),
+                regime    = self._last_regime_name,
+                reason    = str(getattr(final_sig, "reason", "")
+                                or getattr(final_sig, "strategy_name", "")),
+                dry_run   = self.dry_run,
+            )
+
             try:
                 records = self.order_executor.execute_signal(
                     signal            = final_sig,
@@ -1063,6 +1253,17 @@ class LiveTrader:
                             " (DRY-RUN)" if self.dry_run else "",
                             rec.side, rec.symbol, rec.quantity,
                             rec.order_type, rec.trade_id,
+                        )
+                        # Telegram: order submitted to Alpaca
+                        self.telegram.notify_order_executed(
+                            symbol     = rec.symbol,
+                            side       = str(rec.side),
+                            quantity   = float(rec.quantity),
+                            order_type = str(rec.order_type),
+                            trade_id   = str(rec.trade_id),
+                            price      = float(
+                                current_prices.get(rec.symbol, 0.0) or 0.0
+                            ),
                         )
                         # Tag position with regime at entry
                         self.position_tracker.set_regime_at_entry(
@@ -1140,6 +1341,17 @@ class LiveTrader:
                 logger.warning(
                     "Circuit-breaker event: %s → %s",
                     event.breaker_type.value, event.action_taken,
+                )
+                metrics = None
+                try:
+                    metrics = self.position_tracker.get_metrics()
+                except Exception:
+                    pass
+                self.telegram.notify_circuit_breaker(
+                    level   = str(event.breaker_type.value),
+                    reason  = str(event.action_taken),
+                    nav     = float(metrics.total_nav if metrics else 0.0),
+                    dry_run = self.dry_run,
                 )
         except Exception as exc:
             logger.error("Circuit-breaker check failed: %s", exc)
@@ -1273,6 +1485,113 @@ class LiveTrader:
             nav, n_pos, cb_lvl,
         )
 
+    def _telegram_notify_system_online(self) -> None:
+        """Build and send the system-online Telegram message."""
+        try:
+            metrics  = self.position_tracker.get_metrics() if self.position_tracker else None
+            nav      = metrics.total_nav if metrics else 0.0
+            pos      = list(metrics.positions.keys()) if metrics else []
+            n_states = self.hmm_fit_result.n_states if self.hmm_fit_result else 0
+            mode     = (
+                "DRY-RUN" if self.dry_run
+                else ("PAPER" if self._broker_cfg.get("paper_trading", True) else "LIVE")
+            )
+            self.telegram.notify_system_online(
+                nav       = nav,
+                regime    = self._last_regime_name,
+                positions = pos,
+                n_states  = n_states,
+                mode      = mode,
+                symbols   = self.symbols,
+            )
+        except Exception as exc:
+            logger.debug("Telegram system-online notify failed: %s", exc)
+
+    def _get_bot_state(self) -> dict:
+        """
+        Full state dict consumed by Telegram command handlers and daily summary.
+
+        Keys used by commands
+        ---------------------
+        nav, pnl_today, pnl_pct, regime, regime_prob, regime_history,
+        cb_level, mode, signals_paused, daily_trades, dry_run,
+        positions (list[str]), positions_detail (list[dict])
+        """
+        metrics = None
+        try:
+            metrics = self.position_tracker.get_metrics() if self.position_tracker else None
+        except Exception:
+            pass
+
+        nav    = metrics.total_nav     if metrics else 0.0
+        unpl   = metrics.unrealised_pl if metrics else 0.0
+        pnl_pct = unpl / nav if nav > 1 else 0.0
+
+        # Circuit-breaker level
+        cb_level = "NORMAL"
+        try:
+            if self.circuit_breaker:
+                cb_level = str(self.circuit_breaker.level.value)
+        except Exception:
+            pass
+
+        mode = (
+            "DRY-RUN" if self.dry_run
+            else ("PAPER" if self._broker_cfg.get("paper_trading", True) else "LIVE")
+        )
+
+        # Current regime probability
+        regime_prob = 0.0
+        try:
+            if self._current_regime_state:
+                regime_prob = float(self._current_regime_state.probability)
+        except Exception:
+            pass
+
+        # Detailed positions for /positions command
+        positions_detail: list = []
+        positions_keys:   list = []
+        try:
+            if metrics and metrics.positions:
+                for sym, pos in metrics.positions.items():
+                    positions_keys.append(sym)
+                    entry = {
+                        "symbol":            sym,
+                        "qty":               float(getattr(pos, "qty",              0.0)),
+                        "unrealised_pl":     float(getattr(pos, "unrealised_pl",    0.0)),
+                        "unrealised_pl_pct": float(getattr(pos, "unrealised_pl_pct", 0.0)),
+                        "regime_at_entry":   str(getattr(pos, "regime_at_entry",   "?")),
+                    }
+                    positions_detail.append(entry)
+        except Exception:
+            pass
+
+        return {
+            "nav":              nav,
+            "pnl_today":        unpl,
+            "pnl_pct":          pnl_pct,
+            "regime":           self._last_regime_name,
+            "regime_prob":      regime_prob,
+            "regime_history":   self._regime_history[-10:],
+            "cb_level":         cb_level,
+            "mode":             mode,
+            "signals_paused":   self._signals_paused,
+            "daily_trades":     self._daily_trades,
+            "dry_run":          self.dry_run,
+            "positions":        positions_keys,
+            "positions_detail": positions_detail,
+        }
+
+    def _pause_signals(self) -> None:
+        """Suspend signal generation (called by /pause Telegram command)."""
+        self._signals_paused = True
+        logger.warning("Signal generation PAUSED via Telegram /pause command.")
+
+    def _resume_signals(self) -> None:
+        """Re-enable signal generation (called by /resume Telegram command)."""
+        self._signals_paused = False
+        logger.info("Signal generation RESUMED via Telegram /resume command.")
+
     def _print_session_summary(self) -> None:
         duration = datetime.datetime.utcnow() - self._session_start
         metrics  = None
@@ -1336,8 +1655,18 @@ def run_live(config: dict, args: argparse.Namespace) -> None:
     except KeyboardInterrupt:
         pass
     except Exception:
+        import traceback as _tb
+        tb_str = _tb.format_exc()
         logger.exception("Fatal error in live loop — saving state.")
         trader._save_snapshot_now()
+        try:
+            trader.telegram.notify_error(
+                error_type    = type(sys.exc_info()[1]).__name__,
+                message       = str(sys.exc_info()[1]),
+                traceback_str = tb_str,
+            )
+        except Exception:
+            pass
         raise
     finally:
         trader.shutdown()

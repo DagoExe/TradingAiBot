@@ -43,6 +43,9 @@ data/cache/
 state_snapshot.json
 trading_halted.lock
 
+# Docker override (local overrides only)
+docker-compose.override.yml
+
 # OS
 .DS_Store
 Thumbs.db

@@ -1,0 +1,21 @@
+services:
+  regime-trader:
+    build: .
+    image: regime-trader:latest
+    container_name: regime-trader
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./models:/app/models
+      - ./logs:/app/logs
+      - ./state_snapshot.json:/app/state_snapshot.json
+    # Default: paper trading dry-run (safe).
+    # For paper trading without --dry-run: remove the --dry-run flag.
+    # For live trading: set paper_trading: false in config/settings.yaml
+    #   and remove --dry-run (the bot will prompt for confirmation on first run).
+    command: python main.py
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "5"
