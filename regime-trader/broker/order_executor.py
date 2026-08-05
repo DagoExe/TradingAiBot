@@ -267,8 +267,13 @@ class OrderExecutor:
             current_notional = self._sim_positions.get(sym, current_notional)
         delta_notional   = target_notional - current_notional
 
-        # Rebalance threshold gate
-        if abs(delta_notional) / max(portfolio_nav, 1.0) < self._rebalance_th:
+        # Rebalance-threshold gate — EXISTING positions only.  An opening
+        # trade from flat must not be blocked by it: risk-capped target
+        # sizes (gap-risk cap, 1% rule) are routinely below the threshold
+        # and would otherwise never be opened at all.  The $100 minimum
+        # notional guard below still applies to every order.
+        has_position = abs(current_notional) > _MIN_ORDER_USD
+        if has_position and abs(delta_notional) / max(portfolio_nav, 1.0) < self._rebalance_th:
             logger.debug(
                 "execute_signal: %s delta=%.2f below rebalance_threshold=%.0f%% — skipped",
                 sym, delta_notional, self._rebalance_th * 100,

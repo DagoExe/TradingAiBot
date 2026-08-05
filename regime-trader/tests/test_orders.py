@@ -215,27 +215,58 @@ class TestOrderExecutorSignalExecution:
         self, mock_alpaca_client, risk_manager
     ):
         """
-        If the weight delta is smaller than rebalance_threshold no orders are submitted.
+        For an EXISTING position, a weight delta smaller than
+        rebalance_threshold submits no orders (anti-churn gate).
         """
-        # Use a high rebalance threshold (50%) so any normal signal is below it
+        # Use a high rebalance threshold (50%) so any normal delta is below it
         config = {
             "broker":   {"use_bracket_orders": False},
             "strategy": {"rebalance_threshold": 0.50},
             "risk":     {},
         }
         executor = OrderExecutor(mock_alpaca_client, risk_manager, config)
-        signal   = _make_signal(position_size_pct=0.20)  # 20% target, 0% current
-        # 20% × 100k = 20k delta; 20k / 100k = 20% < 50% threshold → skip
+        signal   = _make_signal(position_size_pct=0.20)  # 20% target
+        # Existing 15k → delta 5k = 5% of NAV < 50% threshold → skip
 
         records = executor.execute_signal(
             signal            = signal,
             current_prices    = {"SPY": 100.0},
-            current_positions = {},
+            current_positions = {"SPY": 15_000.0},
             portfolio_nav     = 100_000.0,
         )
 
         assert records == []
         mock_alpaca_client.submit_order.assert_not_called()
+
+    def test_opening_from_flat_ignores_rebalance_threshold(
+        self, mock_alpaca_client, risk_manager
+    ):
+        """
+        An opening trade from a flat book must NOT be blocked by the
+        rebalance threshold — risk-capped sizes (e.g. 5% after the gap-risk
+        cap) are routinely below it and would otherwise never be opened.
+        """
+        config = {
+            "broker":   {"use_bracket_orders": False},
+            "strategy": {"rebalance_threshold": 0.10},
+            "risk":     {},
+        }
+        executor = OrderExecutor(mock_alpaca_client, risk_manager, config)
+        signal   = _make_signal(position_size_pct=0.05)  # 5% target, flat book
+        mock_alpaca_client.submit_order.return_value = _make_order_dict()
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.LimitOrderRequest", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock(DAY="day")), \
+             patch("broker.order_executor.OrderSide", MagicMock(BUY="buy", SELL="sell")):
+            records = executor.execute_signal(
+                signal            = signal,
+                current_prices    = {"SPY": 100.0},
+                current_positions = {},
+                portfolio_nav     = 100_000.0,
+            )
+
+        assert len(records) == 1, "5% opening trade must be submitted from flat"
 
     def test_flat_signal_submits_sell(
         self, order_executor, mock_alpaca_client

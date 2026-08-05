@@ -111,6 +111,9 @@ def risk_cfg() -> dict:
         "max_single_position": 0.15,
         "max_concurrent":    5,
         "max_daily_trades":  20,
+        # Legacy 0.5% cap — RM-22 expectations were written against it
+        # (the shipping default is now 1%, tuned for the thin IEX feed).
+        "max_bid_ask_spread": 0.005,
     }
 
 
@@ -1663,3 +1666,21 @@ class TestDegenerateSizing:
         sig = _make_signal(entry_price=400.0, stop_loss=400.0,
                            position_size_pct=0.95)
         assert rm.compute_risk_capped_size(sig) == 0.0
+
+
+class TestConfigurableSpreadCap:
+    """risk.max_bid_ask_spread is configurable; shipping default is 1%."""
+
+    def test_default_is_one_percent(self):
+        rm2 = RiskManager({"risk": {}, "hmm": {}, "strategy": {}})
+        assert rm2._max_bid_ask_spread == pytest.approx(0.01)
+
+    def test_config_override_applies(self):
+        rm2 = RiskManager({"risk": {"max_bid_ask_spread": 0.02},
+                           "hmm": {}, "strategy": {}})
+        state = _make_portfolio_state(
+            buying_power    = 200_000.0,
+            bid_ask_spreads = {"SPY": 0.015},   # 1.5% < 2% override
+        )
+        dec = rm2.validate_signal(_make_signal(), state)
+        assert dec.rejection_code != RejectionReason.BID_ASK_TOO_WIDE

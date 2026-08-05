@@ -620,8 +620,11 @@ class RiskManager:
     #: Minimum position value in USD — orders below this threshold are rejected.
     MIN_POSITION_DOLLARS: float = 100.0
 
-    #: Maximum bid-ask spread fraction before an order is blocked.
-    MAX_BID_ASK_SPREAD: float = 0.005     # 0.5 %
+    #: Default maximum bid-ask spread fraction before an order is blocked.
+    #: Overridable via settings.yaml risk.max_bid_ask_spread — the free IEX
+    #: data feed shows thin NBBO quotes with apparent spreads well above the
+    #: consolidated tape, so 1% is a more realistic default than 0.5%.
+    MAX_BID_ASK_SPREAD: float = 0.01      # 1.0 %
 
     #: Seconds within which a duplicate (symbol, direction) order is blocked.
     DUPLICATE_WINDOW_SECONDS: int = 60
@@ -644,6 +647,8 @@ class RiskManager:
         self._max_concurrent        = int(  risk_cfg.get("max_concurrent",        5   ))
         self._max_daily_trades      = int(  risk_cfg.get("max_daily_trades",      20  ))
         self._max_dd_from_peak      = float(risk_cfg.get("max_dd_from_peak",      0.10))
+        self._max_bid_ask_spread    = float(risk_cfg.get("max_bid_ask_spread",
+                                                         self.MAX_BID_ASK_SPREAD))
 
         # Max correlated sector exposure (hardcoded per spec, not in settings)
         self._max_sector_exposure   = 0.30
@@ -1331,11 +1336,11 @@ class RiskManager:
         # 2. Bid-ask spread
         if portfolio_state.bid_ask_spreads:
             spread = portfolio_state.bid_ask_spreads.get(signal.symbol, 0.0)
-            if spread > self.MAX_BID_ASK_SPREAD:
+            if spread > self._max_bid_ask_spread:
                 return (
                     RejectionReason.BID_ASK_TOO_WIDE,
                     f"{signal.symbol} bid-ask spread {spread:.3%} > "
-                    f"max {self.MAX_BID_ASK_SPREAD:.3%}",
+                    f"max {self._max_bid_ask_spread:.3%}",
                 )
 
         # 3. Duplicate guard

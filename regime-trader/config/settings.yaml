@@ -131,6 +131,12 @@ risk:
   # Maximum drawdown from the all-time equity peak before emergency de-risking
   max_dd_from_peak: 0.10
 
+  # Maximum fractional bid-ask spread before an order is blocked.
+  # NOTE: the free IEX feed shows thin NBBO quotes with apparent spreads far
+  # wider than the consolidated tape — 1% is realistic for IEX; tighten to
+  # ~0.5% if you upgrade to the SIP data feed.
+  max_bid_ask_spread: 0.01
+
 # ── Backtesting ───────────────────────────────────────────────────────────────
 backtest:
   # One-way slippage applied per fill as a fraction of trade value

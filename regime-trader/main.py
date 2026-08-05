@@ -400,6 +400,10 @@ class LiveTrader:
         # Feed health
         self._feed_healthy = True
         self._last_bar_ts: Optional[pd.Timestamp] = None
+        # Wall-clock time the last bar was RECEIVED — staleness must be
+        # measured on this, not on the bar's own timestamp (a daily bar is
+        # stamped at the start of its trading day).
+        self._last_bar_received_at: Optional[pd.Timestamp] = None
 
         # Dashboard refresh counter
         self._bar_count = 0
@@ -1095,7 +1099,8 @@ class LiveTrader:
         if not sym or close <= 0:
             return
 
-        self._last_bar_ts = pd.Timestamp(ts)
+        self._last_bar_ts          = pd.Timestamp(ts)
+        self._last_bar_received_at = pd.Timestamp.now(tz="UTC")
         self._feed_healthy = True
 
         # ── 0. Daily / weekly counter rollover ────────────────────────────────
@@ -1546,19 +1551,33 @@ class LiveTrader:
 
     def _check_feed_health(self) -> None:
         """
-        Called each second when no bar arrives.  After 5 minutes of silence
-        pause signal generation (keeps stops active — they live in Alpaca).
+        Called each second when no bar arrives.
+
+        Staleness is measured from the WALL-CLOCK time the last bar was
+        received — never from the bar's own timestamp: a daily bar is
+        stamped at the start of its trading day, which would make the gap
+        look like ~12 h even while the 5-minute REST poller is delivering
+        updates normally.
+
+        The flag is informational: stop-losses live broker-side, and signal
+        generation resumes automatically with the next processed bar.
         """
-        if self._last_bar_ts is None:
+        if self._last_bar_received_at is None:
             return
-        gap = (pd.Timestamp.now(tz="UTC") - self._last_bar_ts).total_seconds()
-        if gap > 300 and self._feed_healthy:
+        # 1Day bars arrive from the 5-minute REST poller → tolerate 3 missed
+        # polls before declaring the feed stale; intraday keeps 5 minutes.
+        stale_after = (
+            900.0 if self._broker_cfg.get("timeframe", "1Day") == "1Day" else 300.0
+        )
+        gap = (pd.Timestamp.now(tz="UTC") - self._last_bar_received_at).total_seconds()
+        if gap > stale_after and self._feed_healthy:
             logger.warning(
-                "No bar received for %.0f s — pausing signal generation; stops remain active.",
-                gap,
+                "Bar feed stale — no bar received for %.0f s (threshold %.0f s); "
+                "stops remain active broker-side.",
+                gap, stale_after,
             )
             self._feed_healthy = False
-        elif gap <= 120 and not self._feed_healthy:
+        elif gap <= stale_after / 2 and not self._feed_healthy:
             logger.info("Bar feed resumed after %.0f s gap.", gap)
             self._feed_healthy = True
 
