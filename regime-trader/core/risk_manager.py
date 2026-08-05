@@ -308,9 +308,18 @@ class CircuitBreaker:
         self._history: List[CircuitBreakerEvent] = []
 
         # Highest-severity level reached within the current day / week
-        # (so a HALT doesn't downgrade to REDUCE after a partial recovery)
+        # (so a HALT doesn't downgrade to REDUCE after a partial recovery).
+        # _daily_max_level tracks DAILY-scoped levels only (REDUCE/HALT_DAILY);
+        # _weekly_max_level tracks WEEKLY-scoped levels only — this way a
+        # daily breaker never survives reset_daily() via the weekly ratchet.
         self._daily_max_level:  CircuitBreakerLevel = CircuitBreakerLevel.NONE
         self._weekly_max_level: CircuitBreakerLevel = CircuitBreakerLevel.NONE
+
+        # Persistent liquidation callback — registered once by the live loop
+        # so that EVERY update() call (validate_signal, fill handler, main
+        # loop) triggers forced liquidation on halt, not only the calls that
+        # happen to pass an explicit callback.
+        self._force_close_callback = None
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -350,28 +359,30 @@ class CircuitBreaker:
         -------
         CircuitBreakerLevel
         """
-        daily_dd  = portfolio_state.daily_pnl          # negative = loss
+        # P&L values are SIGNED fractions: negative = loss.  Only losses may
+        # trigger a breaker — a +3% day must never be treated like a -3% day.
+        daily_dd  = portfolio_state.daily_pnl
         weekly_dd = portfolio_state.weekly_pnl
         peak_dd   = portfolio_state.drawdown_from_peak
 
         # Peak-DD halt (highest priority — overrides everything)
-        if abs(peak_dd) >= self._peak_halt:
+        if peak_dd <= -self._peak_halt:
             return CircuitBreakerLevel.HALT_ALL
 
         # Weekly halt
-        if abs(weekly_dd) >= self._weekly_halt:
+        if weekly_dd <= -self._weekly_halt:
             return CircuitBreakerLevel.HALT_WEEKLY
 
         # Daily halt
-        if abs(daily_dd) >= self._daily_halt:
+        if daily_dd <= -self._daily_halt:
             return CircuitBreakerLevel.HALT_DAILY
 
         # Weekly reduce
-        if abs(weekly_dd) >= self._weekly_reduce:
+        if weekly_dd <= -self._weekly_reduce:
             return CircuitBreakerLevel.REDUCE_WEEKLY
 
         # Daily reduce
-        if abs(daily_dd) >= self._daily_reduce:
+        if daily_dd <= -self._daily_reduce:
             return CircuitBreakerLevel.REDUCE_DAILY
 
         return CircuitBreakerLevel.NONE
@@ -415,9 +426,10 @@ class CircuitBreaker:
 
         if self.is_halted:
             positions_closed = list(portfolio_state.positions.keys())
-            if force_close_callback is not None:
+            close_fn = force_close_callback or self._force_close_callback
+            if close_fn is not None:
                 try:
-                    force_close_callback(portfolio_state.positions)
+                    close_fn(portfolio_state.positions)
                 except Exception as exc:
                     logger.error("force_close_callback failed: %s", exc)
 
@@ -460,13 +472,17 @@ class CircuitBreaker:
             },
         )
 
-        # Update daily / weekly max levels
-        self._daily_max_level  = max(
-            self._daily_max_level, new_level, key=self._level_severity
-        )
-        self._weekly_max_level = max(
-            self._weekly_max_level, new_level, key=self._level_severity
-        )
+        # Update daily / weekly max levels — each ratchet tracks only the
+        # levels of its own scope, so reset_daily() cannot wipe the weekly
+        # ratchet and the weekly ratchet cannot pin a daily breaker.
+        if new_level in (CircuitBreakerLevel.REDUCE_DAILY, CircuitBreakerLevel.HALT_DAILY):
+            self._daily_max_level = max(
+                self._daily_max_level, new_level, key=self._level_severity
+            )
+        elif new_level in (CircuitBreakerLevel.REDUCE_WEEKLY, CircuitBreakerLevel.HALT_WEEKLY):
+            self._weekly_max_level = max(
+                self._weekly_max_level, new_level, key=self._level_severity
+            )
 
         return event
 
@@ -501,21 +517,39 @@ class CircuitBreaker:
         """Return True if the manual-deletion lock file exists."""
         return _HALT_LOCK_FILE.exists()
 
+    def set_force_close_callback(self, callback) -> None:
+        """
+        Register a persistent liquidation callback.
+
+        The callback is invoked with the positions dict whenever update()
+        escalates to a HALT level — regardless of which call site performed
+        the update.  Without this, a halt reached inside validate_signal()
+        (which passes no callback) would "consume" the level change and the
+        main loop's later update() would see no transition, leaving positions
+        open despite the documented "close ALL" behaviour.
+        """
+        self._force_close_callback = callback
+
     # ── Private helpers ───────────────────────────────────────────────────────
 
     def _apply_ratchet(self, new_level: CircuitBreakerLevel) -> CircuitBreakerLevel:
         """
         Prevent downgrading within a trading day / week once a higher
         circuit-breaker level has been reached.
+
+        The floor is the max of the daily and weekly ratchets, so a
+        REDUCE_WEEKLY survives reset_daily() + partial recovery until
+        reset_weekly() clears it.
         """
         # All-time halt can never be downgraded
         if self._level == CircuitBreakerLevel.HALT_ALL:
             return CircuitBreakerLevel.HALT_ALL
-        # Respect daily ratchet
-        if self._level_severity(new_level) < self._level_severity(self._daily_max_level):
-            # Still apply weekly ratchet if it's higher
-            return max(new_level, self._daily_max_level, key=self._level_severity)
-        return new_level
+        return max(
+            new_level,
+            self._daily_max_level,
+            self._weekly_max_level,
+            key=self._level_severity,
+        )
 
     @staticmethod
     def _level_severity(level: CircuitBreakerLevel) -> int:
@@ -1355,6 +1389,28 @@ class RiskManager:
         )
 
     # ── Convenience: compute position size for external callers ───────────────
+
+    def compute_risk_capped_size(self, signal: "Signal") -> float:
+        """
+        Deterministic per-signal size fraction, exactly as the live pipeline
+        computes it in validate_signal() steps 5-6:
+
+          1. 1%-risk sizing:      max_risk_per_trade × entry / |entry − stop|
+          2. capped at the strategy/regime max (signal.position_size_pct)
+          3. capped at max_single_position (15%)
+          4. capped by the overnight gap-risk rule (2% / 3× stop gap)
+
+        Used by the backtester so simulated allocations match what the live
+        RiskManager would actually approve.  Portfolio-level checks (exposure,
+        concurrency, correlation) are NOT applied here.
+
+        Returns
+        -------
+        float   Size as a fraction of NAV (pre-leverage).
+        """
+        size_pct, _ = self._compute_position_size(signal, None)
+        size_pct, _ = self._apply_gap_risk_cap(signal, None, size_pct)
+        return size_pct
 
     def compute_shares(
         self,

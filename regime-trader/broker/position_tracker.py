@@ -170,6 +170,12 @@ class PositionTracker:
         # Fill event callbacks
         self._on_fill_callbacks: List[Callable[[dict], None]] = []
 
+        # Per-order fill progress: order_id → (cumulative_qty, cumulative_avg_price).
+        # Alpaca's trade-update events report filled_qty/filled_avg_price as
+        # CUMULATIVE totals for the order, so position updates must apply only
+        # the incremental delta (otherwise partial_fill + fill double-counts).
+        self._order_fill_progress: Dict[str, tuple] = {}
+
     # ──────────────────────────────────────────────────────────────────────────
     # Public API — synchronisation
     # ──────────────────────────────────────────────────────────────────────────
@@ -545,16 +551,43 @@ class PositionTracker:
         filled_qty = float(fill_data.get("filled_qty") or 0)
         fill_price = float(fill_data.get("filled_avg_price") or 0)
         event      = fill_data.get("event", "")
+        order_id   = str(fill_data.get("order_id") or "")
 
-        if not sym or fill_price <= 0:
+        if not sym or fill_price <= 0 or filled_qty <= 0:
             return
 
         with self._lock:
-            self._record_fill(sym, filled_qty, fill_price, side)
+            # filled_qty/filled_avg_price are CUMULATIVE per order (Alpaca
+            # semantics) — convert to the incremental delta before recording,
+            # so a partial_fill followed by the final fill is not double-counted.
+            delta_qty   = filled_qty
+            delta_price = fill_price
+            if order_id:
+                prev_qty, prev_avg = self._order_fill_progress.get(order_id, (0.0, 0.0))
+                delta_qty = filled_qty - prev_qty
+                if delta_qty <= 0:
+                    logger.debug(
+                        "on_fill: %s order %s cumulative qty %.4f ≤ recorded %.4f "
+                        "— duplicate/out-of-order event ignored",
+                        sym, order_id, filled_qty, prev_qty,
+                    )
+                    return
+                # Incremental price from the cumulative averages:
+                #   inc_cost = cum_qty·cum_avg − prev_qty·prev_avg
+                delta_price = (filled_qty * fill_price - prev_qty * prev_avg) / delta_qty
+                if delta_price <= 0:
+                    delta_price = fill_price
+                self._order_fill_progress[order_id] = (filled_qty, fill_price)
+                # Bounded memory: drop the oldest half when the map grows large
+                if len(self._order_fill_progress) > 512:
+                    for k in list(self._order_fill_progress)[:256]:
+                        del self._order_fill_progress[k]
+
+            self._record_fill(sym, delta_qty, delta_price, side)
 
         logger.info(
-            "on_fill: %s  %s  qty=%.4f @ %.4f  event=%s",
-            sym, side, filled_qty, fill_price, event,
+            "on_fill: %s  %s  qty=%.4f @ %.4f  (cum=%.4f)  event=%s",
+            sym, side, delta_qty, delta_price, filled_qty, event,
         )
 
     def set_stop_price(self, symbol: str, stop_price: float) -> None:

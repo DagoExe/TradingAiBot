@@ -374,6 +374,10 @@ class LiveTrader:
         self._last_train_date: Optional[datetime.date] = None
         self._session_start = datetime.datetime.utcnow()
 
+        # Trading date of the last processed bar — drives the daily/weekly
+        # reset of circuit breaker, trade counters and open-equity baselines.
+        self._current_session_date: Optional[datetime.date] = None
+
         # Feed health
         self._feed_healthy = True
         self._last_bar_ts: Optional[pd.Timestamp] = None
@@ -798,6 +802,10 @@ class LiveTrader:
             self.alpaca_client, self.risk_manager, self.config,
             dry_run=self.dry_run,
         )
+        # Persistent liquidation hook: EVERY CircuitBreaker.update() call
+        # (validate_signal, fill handler, main loop) triggers forced close on
+        # halt — not only the main-loop call that used to pass a callback.
+        self.circuit_breaker.set_force_close_callback(self._force_close_positions)
 
     def _recover_snapshot(self) -> None:
         snap = _load_snapshot()
@@ -805,6 +813,12 @@ class LiveTrader:
             logger.info("No state snapshot found — fresh session.")
             return
         self._daily_trades       = int(snap.get("daily_trades",       0))
+        # The daily trade counter only carries over a same-day restart —
+        # a snapshot from a previous session date must not eat into today's
+        # max_daily_trades budget.
+        snap_date = snap.get("trading_date")
+        if snap_date != str(datetime.date.today()):
+            self._daily_trades = 0
         self._daily_open_equity  = float(snap.get("daily_open_equity",  0.0))
         self._weekly_open_equity = float(snap.get("weekly_open_equity", 0.0))
         self._peak_equity        = float(snap.get("peak_equity",        0.0))
@@ -1049,6 +1063,9 @@ class LiveTrader:
         self._last_bar_ts = pd.Timestamp(ts)
         self._feed_healthy = True
 
+        # ── 0. Daily / weekly counter rollover ────────────────────────────────
+        self._roll_session_counters(pd.Timestamp(ts))
+
         # ── 1. Buffer ─────────────────────────────────────────────────────────
         # Same-timestamp bar (e.g. today's daily bar after backfill, or an
         # intraday update of the current bar) replaces the last entry instead
@@ -1279,29 +1296,51 @@ class LiveTrader:
         regime_state,
     ) -> None:
         """
-        Tighten stops when regime shifts to high-vol or when price extends.
+        Ratchet the stop up to the ACTIVE STRATEGY's own stop formula.
 
-        Rules
-        -----
-        * High-vol regime → stop = max(current_stop, price × 0.95).
-        * Low-vol regime  → stop = max(current_stop, price − 3 × ATR).
-          (ATR not available here; use a conservative 1.5% proxy.)
-        * Only tighten — OrderExecutor.modify_stop enforces the rule.
+        Uses the same ATR/EMA50 formulas as regime_strategies.py so the live
+        stop never diverges from the documented strategy stops:
+
+        * LOW  vol → max(price − 3×ATR, EMA50 − 0.5×ATR)
+        * MID  vol → EMA50 − 0.5×ATR
+        * HIGH vol → EMA50 − 1.0×ATR
+        * always clamped to ≤ price − 0.5×ATR (LONG stop below entry)
+
+        Only tightens — OrderExecutor.modify_stop enforces the rule.  When
+        the regime is unconfirmed (regime_state is None) the stop is left
+        untouched instead of falling back to an arbitrary trailing proxy.
         """
         pos = self.position_tracker.positions.get(symbol)
         if pos is None or pos.qty <= 0:
             return
+        if regime_state is None:
+            return   # unconfirmed regime — keep the existing strategy stop
 
         from core.hmm_engine import VolRegime
+        from core.regime_strategies import BaseStrategy
 
-        if regime_state is not None:
-            vol_regime = regime_state.vol_regime
-            if vol_regime == VolRegime.HIGH:
-                proposed = round(current_price * 0.95, 2)
-            else:
-                proposed = round(current_price * 0.985, 2)   # 1.5% trailing proxy
-        else:
-            proposed = round(current_price * 0.985, 2)
+        try:
+            bars = self._buffer_to_df(symbol)
+            if len(bars) < 60:
+                return
+            atr   = BaseStrategy._compute_atr(bars["high"], bars["low"], bars["close"])
+            ema50 = BaseStrategy._compute_ema(bars["close"], 50)
+        except Exception as exc:
+            logger.debug("Trailing stop: indicator computation failed for %s: %s", symbol, exc)
+            return
+
+        if atr <= 0 or current_price <= 0:
+            return
+
+        vol_regime = regime_state.vol_regime
+        if vol_regime == VolRegime.HIGH:
+            proposed = ema50 - 1.0 * atr
+        elif vol_regime == VolRegime.LOW:
+            proposed = max(current_price - 3.0 * atr, ema50 - 0.5 * atr)
+        else:   # MID / UNKNOWN → cautious formula
+            proposed = ema50 - 0.5 * atr
+        # A LONG stop must always sit below the current price
+        proposed = round(min(proposed, current_price - 0.5 * atr), 2)
 
         current_stop = pos.stop_price or 0.0
         if proposed > current_stop and not self.dry_run:
@@ -1313,11 +1352,64 @@ class LiveTrader:
                     symbol, current_stop, proposed,
                 )
 
+    def _force_close_positions(self, positions) -> None:
+        """
+        Persistent CircuitBreaker liquidation callback (registered at startup).
+
+        Called by CircuitBreaker.update() on any escalation to a HALT level,
+        no matter which call site performed the update.
+        """
+        if self.dry_run:
+            logger.warning("DRY-RUN: circuit-breaker halt would close all positions.")
+            return
+        logger.critical("CIRCUIT BREAKER HALT — closing all positions!")
+        try:
+            self.order_executor.close_all_positions()
+        except Exception as exc:
+            logger.error("Forced liquidation failed: %s", exc)
+
+    def _roll_session_counters(self, bar_ts: pd.Timestamp) -> None:
+        """
+        Reset daily/weekly risk state when the bar date rolls to a new
+        trading day (and week).
+
+        Resets on a new day:  RiskManager daily counters + circuit-breaker
+        daily levels, PositionTracker daily open equity, local trade counter.
+        Additionally on a new ISO week: weekly circuit-breaker levels and
+        weekly open equity.
+        """
+        bar_date = bar_ts.date()
+        if self._current_session_date is None:
+            self._current_session_date = bar_date
+            return
+        if bar_date <= self._current_session_date:
+            return   # same day, or an out-of-order/backfill bar — no reset
+
+        new_week = (
+            bar_date.isocalendar()[:2]
+            != self._current_session_date.isocalendar()[:2]
+        )
+        self._current_session_date = bar_date
+        self._daily_trades = 0
+        try:
+            self.position_tracker.reset_daily_pnl()
+            self.risk_manager.reset_daily_counters(bar_ts)
+            if new_week:
+                self.position_tracker.reset_weekly_pnl()
+                self.risk_manager.reset_weekly_counters(bar_ts)
+        except Exception as exc:
+            logger.error("Session counter rollover failed: %s", exc)
+        logger.info(
+            "Session rollover → %s%s: daily counters reset.",
+            bar_date, " (new week — weekly counters reset)" if new_week else "",
+        )
+
     def _check_circuit_breaker(self, regime_name: str) -> None:
         """
         Build a fresh PortfolioState and run CircuitBreaker.update().
 
-        If a halt fires, close_all_positions is triggered via the callback.
+        If a halt fires, close_all_positions is triggered via the persistent
+        callback registered in _init_risk_manager.
         """
         try:
             port_state = self.position_tracker.build_portfolio_state(
@@ -1327,16 +1419,7 @@ class LiveTrader:
                 regime_name     = regime_name,
             )
 
-            def _force_close(positions):
-                if not self.dry_run:
-                    logger.critical(
-                        "CIRCUIT BREAKER HALT — closing all positions!"
-                    )
-                    self.order_executor.close_all_positions()
-                else:
-                    logger.warning("DRY-RUN: circuit-breaker halt would close all positions.")
-
-            event = self.circuit_breaker.update(port_state, force_close_callback=_force_close)
+            event = self.circuit_breaker.update(port_state)
             if event:
                 logger.warning(
                     "Circuit-breaker event: %s → %s",
@@ -1452,6 +1535,7 @@ class LiveTrader:
             "session_start":      self._session_start.isoformat(),
             "current_regime":     self._last_regime_name,
             "daily_trades":       self._daily_trades,
+            "trading_date":       str(datetime.date.today()),
             "daily_open_equity":  self._daily_open_equity,
             "weekly_open_equity": self._weekly_open_equity,
             "peak_equity":        self._peak_equity,

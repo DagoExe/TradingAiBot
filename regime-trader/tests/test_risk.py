@@ -1421,3 +1421,140 @@ class TestPhase9RequiredNames:
                                              portfolio_state=_make_portfolio_state())
         assert not passed
         assert "concurrent" in reason.lower() or "position" in reason.lower()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Regression tests — circuit-breaker sign, weekly ratchet, persistent callback
+# (fixes for: gains tripping breakers; ratchet lost after reset_daily;
+#  halts reached inside validate_signal never liquidating positions)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestCircuitBreakerSignFix:
+    """A profitable day/week must NEVER trigger a circuit breaker."""
+
+    def _state(self, daily_pnl=0.0, weekly_pnl=0.0, peak_dd=0.0) -> PortfolioState:
+        return _make_portfolio_state(
+            daily_pnl          = daily_pnl,
+            weekly_pnl         = weekly_pnl,
+            drawdown_from_peak = peak_dd,
+        )
+
+    def test_daily_gain_does_not_trigger(self, cb):
+        assert cb.check(self._state(daily_pnl=+0.03)) == CircuitBreakerLevel.NONE
+
+    def test_weekly_gain_does_not_trigger(self, cb):
+        assert cb.check(self._state(weekly_pnl=+0.08)) == CircuitBreakerLevel.NONE
+
+    def test_large_combined_gains_stay_none(self, cb):
+        event = cb.update(self._state(daily_pnl=+0.05, weekly_pnl=+0.09))
+        assert event is None
+        assert cb.level == CircuitBreakerLevel.NONE
+
+    def test_losses_still_trigger(self, cb):
+        assert cb.check(self._state(daily_pnl=-0.021)) == CircuitBreakerLevel.REDUCE_DAILY
+        assert cb.check(self._state(daily_pnl=-0.031)) == CircuitBreakerLevel.HALT_DAILY
+
+
+class TestWeeklyRatchetFix:
+    """The weekly ratchet must survive reset_daily() within the same week."""
+
+    def _state(self, daily_pnl=0.0, weekly_pnl=0.0) -> PortfolioState:
+        return _make_portfolio_state(daily_pnl=daily_pnl, weekly_pnl=weekly_pnl)
+
+    def test_weekly_reduce_survives_daily_reset(self, cb):
+        cb.update(self._state(weekly_pnl=-0.055))          # Monday: weekly reduce
+        assert cb.level == CircuitBreakerLevel.REDUCE_WEEKLY
+        cb.reset_daily()                                   # Tuesday open
+        cb.update(self._state(weekly_pnl=-0.02))           # partial recovery
+        assert cb.level == CircuitBreakerLevel.REDUCE_WEEKLY
+
+    def test_weekly_reset_clears_weekly_ratchet(self, cb):
+        cb.update(self._state(weekly_pnl=-0.055))
+        cb.reset_weekly()
+        cb.update(self._state(weekly_pnl=-0.02))
+        assert cb.level == CircuitBreakerLevel.NONE
+
+    def test_daily_ratchet_does_not_survive_daily_reset(self, cb):
+        """A daily breaker must NOT be pinned across days by the weekly ratchet."""
+        cb.update(self._state(daily_pnl=-0.025))           # REDUCE_DAILY
+        cb.reset_daily()
+        cb.update(self._state(daily_pnl=-0.005))           # benign next day
+        assert cb.level == CircuitBreakerLevel.NONE
+
+
+class TestPersistentForceCloseCallback:
+    """Any update() escalating to HALT must liquidate via the registered callback."""
+
+    def test_callback_fires_without_per_call_argument(self, cb):
+        closed: list = []
+        cb.set_force_close_callback(lambda positions: closed.append(dict(positions)))
+        pos   = {"SPY": _make_position("SPY")}
+        state = _make_portfolio_state(daily_pnl=-0.035, positions=pos)
+        cb.update(state)                                   # no per-call callback
+        assert cb.level == CircuitBreakerLevel.HALT_DAILY
+        assert len(closed) == 1
+        assert "SPY" in closed[0]
+
+    def test_per_call_callback_takes_precedence(self, cb):
+        persistent: list = []
+        per_call:   list = []
+        cb.set_force_close_callback(lambda p: persistent.append(1))
+        cb.update(
+            _make_portfolio_state(daily_pnl=-0.035),
+            force_close_callback=lambda p: per_call.append(1),
+        )
+        assert per_call == [1]
+        assert persistent == []
+
+
+class TestComputeRiskCappedSize:
+    """Public sizing helper used by the backtester to mirror live sizing."""
+
+    def test_gap_cap_binds(self, rm):
+        # entry 400, stop 380 → dist 20.
+        # 1% rule: 0.01·400/20 = 0.20 → regime max 0.15 → gap cap 0.02·400/(3·20) ≈ 0.1333
+        sig = _make_signal(entry_price=400.0, stop_loss=380.0, position_size_pct=0.95)
+        expected = (0.02 * 400.0) / (3.0 * 20.0)
+        assert rm.compute_risk_capped_size(sig) == pytest.approx(expected)
+
+    def test_single_position_cap_binds(self, rm):
+        # Very tight stop → huge 1% size → capped by regime max then 15% hard cap
+        sig = _make_signal(entry_price=400.0, stop_loss=399.0, position_size_pct=0.95)
+        assert rm.compute_risk_capped_size(sig) == pytest.approx(0.15)
+
+
+class TestBacktesterRiskCaps:
+    """Backtest allocations must obey the live RiskManager caps (fix #5)."""
+
+    def _backtester(self, full_config, n_symbols=10):
+        from backtest.backtester import Backtester
+        cfg = {
+            **full_config,
+            "backtest": {"risk_free_rate": 0.045},
+            "broker":   {"timeframe": "1Day"},
+        }
+        symbols = [f"SYM{i}" for i in range(n_symbols)]
+        return Backtester(cfg, symbols), symbols
+
+    def test_allocation_capped_at_gross_exposure(self, full_config):
+        bt, symbols = self._backtester(full_config, n_symbols=10)
+        signals = [
+            _make_signal(symbol=s, entry_price=400.0, stop_loss=380.0,
+                         position_size_pct=0.95, leverage=1.25)
+            for s in symbols
+        ]
+        alloc = bt._risk_capped_allocation(signals)
+        # per-symbol size = gap cap ≈ 0.1333 → Σ size ≈ 1.333 > 0.80 → scaled:
+        # total notional = 0.80 × 1.25 = 1.0
+        assert alloc == pytest.approx(0.80 * 1.25, rel=1e-6)
+
+    def test_single_symbol_not_scaled(self, full_config):
+        bt, _ = self._backtester(full_config, n_symbols=1)
+        sig   = _make_signal(entry_price=400.0, stop_loss=380.0,
+                             position_size_pct=0.95, leverage=1.25)
+        expected = (0.02 * 400.0) / (3.0 * 20.0) * 1.25
+        assert bt._risk_capped_allocation([sig]) == pytest.approx(expected)
+
+    def test_empty_signals_zero_allocation(self, full_config):
+        bt, _ = self._backtester(full_config)
+        assert bt._risk_capped_allocation([]) == 0.0

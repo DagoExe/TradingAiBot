@@ -119,7 +119,9 @@ regime-trader/
 │   ├── dashboard.py           — Rich terminal dashboard
 │   └── alerts.py              — multi-channel alert dispatcher
 ├── backtest/
-│   ├── backtester.py          — walk-forward engine, fill simulation
+│   ├── backtester.py          — walk-forward engine, fill simulation;
+│   │                            applies the LIVE RiskManager sizing caps
+│   │                            (1% risk, 15% single position, 80% gross)
 │   ├── performance.py         — Sharpe, Sortino, Calmar, regime breakdown
 │   └── stress_test.py         — crash injection, MC simulation (100 runs)
 ├── tests/
@@ -166,8 +168,8 @@ cp .env.example .env
 Edit `.env`:
 
 ```
-APCA_API_KEY_ID=your_paper_api_key
-APCA_API_SECRET_KEY=your_paper_api_secret
+ALPACA_API_KEY=your_paper_api_key
+ALPACA_SECRET_KEY=your_paper_api_secret
 ```
 
 > **Never commit `.env` to version control.**

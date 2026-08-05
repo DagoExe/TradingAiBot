@@ -1070,3 +1070,80 @@ class TestPaperTrading:
             )
         finally:
             paper_executor.close_all_positions()
+
+
+# ---------------------------------------------------------------------------
+# Regression tests — Alpaca fill events report CUMULATIVE filled_qty
+# ---------------------------------------------------------------------------
+
+class TestCumulativeFillAccounting:
+    """
+    Alpaca TradingStream events carry filled_qty / filled_avg_price as
+    CUMULATIVE order totals.  A partial_fill followed by the final fill must
+    not double-count shares (fix #4).
+    """
+
+    @staticmethod
+    def _fill(order_id, qty, price, event="partial_fill", side="buy", symbol="SPY"):
+        return {
+            "event":            event,
+            "order_id":         order_id,
+            "symbol":           symbol,
+            "side":             side,
+            "qty":              100.0,
+            "filled_qty":       qty,      # cumulative
+            "filled_avg_price": price,    # cumulative average
+            "status":           "partially_filled" if event == "partial_fill" else "filled",
+            "timestamp":        pd.Timestamp("2024-06-03 14:30:00"),
+        }
+
+    def test_partial_then_final_fill_not_double_counted(self, position_tracker):
+        oid = "order-cum-1"
+        position_tracker.on_fill(self._fill(oid, qty=50.0, price=100.0))
+        position_tracker.on_fill(self._fill(oid, qty=100.0, price=100.5, event="fill"))
+
+        pos = position_tracker.positions["SPY"]
+        assert pos.qty == pytest.approx(100.0), (
+            f"Expected 100 shares, got {pos.qty} — cumulative fill double-counted"
+        )
+        # Cost basis must equal the order's cumulative average price
+        assert pos.avg_entry_price == pytest.approx(100.5, rel=1e-9)
+
+    def test_duplicate_fill_event_ignored(self, position_tracker):
+        oid = "order-cum-2"
+        position_tracker.on_fill(self._fill(oid, qty=100.0, price=100.0, event="fill"))
+        # Broker resends the same terminal event
+        position_tracker.on_fill(self._fill(oid, qty=100.0, price=100.0, event="fill"))
+
+        assert position_tracker.positions["SPY"].qty == pytest.approx(100.0)
+
+    def test_incremental_price_reconstruction(self, position_tracker):
+        """50 @ 100 then cumulative 100 @ 101 → second tranche filled @ 102."""
+        oid = "order-cum-3"
+        position_tracker.on_fill(self._fill(oid, qty=50.0, price=100.0))
+        position_tracker.on_fill(self._fill(oid, qty=100.0, price=101.0, event="fill"))
+
+        pos = position_tracker.positions["SPY"]
+        assert pos.qty == pytest.approx(100.0)
+        assert pos.avg_entry_price == pytest.approx(101.0, rel=1e-9)
+
+    def test_sells_use_incremental_delta(self, position_tracker):
+        buy_oid, sell_oid = "order-cum-4", "order-cum-5"
+        position_tracker.on_fill(self._fill(buy_oid, qty=100.0, price=100.0, event="fill"))
+        # Partial sell 40, then final cumulative 80
+        position_tracker.on_fill(self._fill(sell_oid, qty=40.0, price=105.0, side="sell"))
+        position_tracker.on_fill(
+            self._fill(sell_oid, qty=80.0, price=105.0, side="sell", event="fill")
+        )
+        pos = position_tracker.positions["SPY"]
+        assert pos.qty == pytest.approx(20.0), (
+            f"Expected 20 residual shares, got {pos.qty}"
+        )
+
+    def test_events_without_order_id_fall_back_to_incremental(self, position_tracker):
+        """Legacy/test events without order_id keep the old incremental semantics."""
+        fill = self._fill("", qty=10.0, price=100.0, event="fill")
+        fill.pop("order_id")
+        position_tracker.on_fill(fill)
+        position_tracker.on_fill(dict(fill))
+        assert position_tracker.positions["SPY"].qty == pytest.approx(20.0)

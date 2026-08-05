@@ -8,6 +8,16 @@ It sets a target portfolio ALLOCATION each bar based on the detected
 volatility regime and rebalances when allocation changes >10 %.
 This mirrors how real systematic strategies are deployed.
 
+LIVE-EQUIVALENT RISK CAPS
+-------------------------
+Raw strategy allocations (95 % / 60 %, 1.25× leverage) are passed through
+the same RiskManager sizing rules the live pipeline applies before any
+order: per-signal 1%-risk sizing, regime max, 15 % single-position cap,
+overnight gap-risk cap, and the 80 % gross-exposure limit.  The simulated
+equity curve therefore reflects the allocations the live system would
+actually trade, not the theoretical strategy targets.
+(Not simulated: max_concurrent, correlation/sector checks, buying power.)
+
 Walk-forward design
 -------------------
 IS  = 252 bars (1 year)  — HMM training + BIC model selection
@@ -61,7 +71,8 @@ import numpy as np
 import pandas as pd
 
 from core.hmm_engine import HMMEngine
-from core.regime_strategies import StrategyOrchestrator
+from core.regime_strategies import Direction, StrategyOrchestrator
+from core.risk_manager import RiskManager
 from data.feature_engineering import FeatureEngineer
 
 logger = logging.getLogger(__name__)
@@ -175,6 +186,11 @@ class Backtester:
         )
 
         self._feature_engineer = FeatureEngineer(config)
+        # Same RiskManager as live — used to cap simulated allocations with
+        # the live per-signal sizing rules (1% risk, regime max, 15% single
+        # position, overnight gap cap) plus the gross-exposure limit.
+        self._risk_manager  = RiskManager(config)
+        self._max_exposure  = float(config.get("risk", {}).get("max_exposure", 0.80))
         # Lazily import to avoid circular dependency at module level
         self._perf_analyzer = None
 
@@ -484,8 +500,7 @@ class Backtester:
                 self.symbols, current_bars, regime_state,
                 engine.is_flickering(),
             )
-            target_weights  = orchestrator.get_target_weights(signals)
-            target_alloc    = float(target_weights.sum())
+            target_alloc = self._risk_capped_allocation(signals)
 
             # ── Rebalance check (10 % threshold) ─────────────────────────────
             drift = abs(target_alloc - state.current_allocation)
@@ -522,6 +537,50 @@ class Backtester:
         )
 
         return nav_series, regime_series, trade_df
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Live-equivalent risk capping
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def _risk_capped_allocation(self, signals: list) -> float:
+        """
+        Total portfolio allocation after applying the LIVE RiskManager rules.
+
+        Per signal (identical to validate_signal steps 5-6, via
+        RiskManager.compute_risk_capped_size):
+          size_i = min(1%·entry/|entry−stop|, regime max, 15% single-position,
+                       gap-risk cap)
+        Notional per symbol = size_i × leverage_i.
+
+        Then the gross-exposure limit is applied the same way live does:
+        when Σ size_i (pre-leverage) exceeds ``risk.max_exposure`` the
+        allocations are scaled down proportionally.
+
+        NOT simulated (as live checks that depend on runtime state):
+        max_concurrent, correlation, sector, buying power, spread, dedup.
+
+        Returns
+        -------
+        float   Total target allocation as a fraction of NAV (may exceed 1.0
+                only through leverage, matching live order notionals).
+        """
+        if not signals:
+            return 0.0
+
+        total_size     = 0.0
+        total_notional = 0.0
+        for sig in signals:
+            if sig.direction != Direction.LONG:
+                continue
+            size = self._risk_manager.compute_risk_capped_size(sig)
+            total_size     += size
+            total_notional += size * sig.leverage
+
+        if total_size <= 0:
+            return 0.0
+        if total_size > self._max_exposure > 0:
+            total_notional *= self._max_exposure / total_size
+        return float(total_notional)
 
     # ─────────────────────────────────────────────────────────────────────────
     # Rebalance execution
