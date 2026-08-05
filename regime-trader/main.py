@@ -16,6 +16,7 @@ Offline modes:
     python main.py --backtest  --start 2019-01-01 --end 2024-12-31 --compare
     python main.py --stress-test
     python main.py --dashboard
+    python main.py --web-dashboard [--port 8899]
 
 Options
 -------
@@ -25,6 +26,9 @@ Options
 --stress-test   Run all crash-injection / gap / misclassification scenarios.
 --compare       Add buy-and-hold / SMA200 / random benchmarks to back-test.
 --dashboard     Attach to a running instance and display its state snapshot.
+--web-dashboard Serve the browser dashboard + JSON API (separate process).
+--host ADDR     Web dashboard bind address (default: 127.0.0.1).
+--port N        Web dashboard port (default: 8899).
 --config PATH   Path to settings.yaml (default: config/settings.yaml).
 --start DATE    Back-test / stress start date (ISO-8601).
 --end   DATE    Back-test / stress end date (ISO-8601).
@@ -97,10 +101,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
                       help="Train HMM and exit.")
     mode.add_argument("--dashboard",   action="store_true",
                       help="Display live state from a running instance.")
+    mode.add_argument("--web-dashboard", dest="web_dashboard", action="store_true",
+                      help="Serve the browser dashboard + JSON API (separate process).")
 
     # ── Live modifiers ────────────────────────────────────────────────────────
     p.add_argument("--dry-run", dest="dry_run", action="store_true",
                    help="Full pipeline, no orders submitted.")
+
+    # ── Web dashboard ─────────────────────────────────────────────────────────
+    p.add_argument("--port", type=int, metavar="N",
+                   help="Web dashboard port (default: 8899 or settings.yaml).")
+    p.add_argument("--host", metavar="ADDR",
+                   help="Web dashboard bind address (default: 127.0.0.1). "
+                        "A non-loopback host requires an auth token.")
 
     # ── Config / symbols ──────────────────────────────────────────────────────
     p.add_argument("--config",   default="config/settings.yaml",
@@ -384,6 +397,10 @@ class LiveTrader:
         self._current_regime_state = None      # RegimeState | None (market-level, from primary)
         self._last_regime_name: str = "UNKNOWN"   # market regime of most recent bar
         self._regime_history: List[dict]  = []
+
+        # Recent operator-visible events (orders, regime changes, breakers).
+        # Monitoring only — surfaced by the web dashboard via the snapshot.
+        self._recent_events: Deque[dict] = collections.deque(maxlen=50)
 
         # Session counters (restored from snapshot)
         self._daily_trades       = 0
@@ -1259,6 +1276,12 @@ class LiveTrader:
                 "confirmed": regime_state.is_confirmed,
                 "prob":      regime_state.probability,
             })
+            self._record_event(
+                "regime",
+                f"{prev_regime} → {regime_name} "
+                f"(p={regime_state.probability:.0%}"
+                f"{'' if regime_state.is_confirmed else ', unconfirmed'})",
+            )
 
         self._last_regime_name     = regime_name
         self._current_regime_state = regime_state
@@ -1354,6 +1377,11 @@ class LiveTrader:
                             " (DRY-RUN)" if self.dry_run else "",
                             rec.side, rec.symbol, rec.quantity,
                             rec.order_type, rec.trade_id,
+                        )
+                        self._record_event(
+                            "order",
+                            f"{rec.side} {rec.symbol} qty={rec.quantity:.4f} "
+                            f"({rec.order_type}{' · DRY-RUN' if self.dry_run else ''})",
                         )
                         # Telegram: order submitted to Alpaca
                         self.telegram.notify_order_executed(
@@ -1508,6 +1536,10 @@ class LiveTrader:
                 logger.warning(
                     "Circuit-breaker event: %s → %s",
                     event.breaker_type.value, event.action_taken,
+                )
+                self._record_event(
+                    "breaker",
+                    f"{event.breaker_type.value}: {event.action_taken}",
                 )
                 metrics = None
                 try:
@@ -1677,12 +1709,105 @@ class LiveTrader:
         except Exception as exc:
             logger.debug("Dashboard refresh error: %s", exc)
 
+    def _record_event(self, kind: str, text: str) -> None:
+        """Append an operator-visible event to the ring buffer (never raises)."""
+        try:
+            self._recent_events.append({
+                "time": utcnow().isoformat(timespec="seconds"),
+                "kind": kind,
+                "text": text,
+            })
+        except Exception:
+            pass
+
+    def _mode_label(self) -> str:
+        """DRY-RUN / PAPER / LIVE — the label shown on every monitoring surface."""
+        if self.dry_run:
+            return "DRY-RUN"
+        return "PAPER" if self._broker_cfg.get("paper_trading", True) else "LIVE"
+
+    def _drawdown_block(self, nav: float) -> dict:
+        """
+        Current drawdowns vs the configured circuit-breaker limits.
+
+        Uses PositionTracker.build_portfolio_state() so the numbers match
+        exactly what the CircuitBreaker itself evaluates; falls back to the
+        locally tracked equity baselines if that call is unavailable.
+        """
+        risk = self._risk_cfg if isinstance(getattr(self, "_risk_cfg", None), dict) else {}
+        limits = {
+            "daily_limit_pct":  float(risk.get("daily_dd_halt",    0.03)),
+            "weekly_limit_pct": float(risk.get("weekly_dd_halt",   0.07)),
+            "peak_limit_pct":   float(risk.get("max_dd_from_peak", 0.10)),
+        }
+        daily = weekly = peak = 0.0
+        try:
+            port = self.position_tracker.build_portfolio_state(
+                circuit_breaker = self.circuit_breaker,
+                daily_trades    = self._daily_trades,
+                regime_name     = self._last_regime_name,
+            )
+            daily, weekly, peak = (
+                float(port.daily_pnl), float(port.weekly_pnl), float(port.drawdown_from_peak),
+            )
+        except Exception:
+            if self._daily_open_equity > 0:
+                daily = (nav - self._daily_open_equity) / self._daily_open_equity
+            if self._weekly_open_equity > 0:
+                weekly = (nav - self._weekly_open_equity) / self._weekly_open_equity
+            if self._peak_equity > 0:
+                peak = (nav - self._peak_equity) / self._peak_equity
+        return {
+            "daily_pct":  min(0.0, daily),
+            "weekly_pct": min(0.0, weekly),
+            "peak_pct":   min(0.0, peak),
+            **limits,
+        }
+
+    def _positions_detail(self, metrics) -> List[dict]:
+        """Per-position rows for the web dashboard (prices, stop, weight)."""
+        rows: List[dict] = []
+        if not metrics or not metrics.positions:
+            return rows
+        nav = float(getattr(metrics, "total_nav", 0.0) or 0.0)
+        for sym, pos in metrics.positions.items():
+            try:
+                market_value = float(getattr(pos, "market_value", 0.0) or 0.0)
+                stop         = getattr(pos, "stop_price", None)
+                rows.append({
+                    "symbol":            str(sym),
+                    "qty":               float(getattr(pos, "qty",               0.0) or 0.0),
+                    "avg_entry_price":   float(getattr(pos, "avg_entry_price",   0.0) or 0.0),
+                    "current_price":     float(getattr(pos, "current_price",     0.0) or 0.0),
+                    "market_value":      market_value,
+                    "unrealised_pl":     float(getattr(pos, "unrealised_pl",     0.0) or 0.0),
+                    "unrealised_pl_pct": float(getattr(pos, "unrealised_pl_pct", 0.0) or 0.0),
+                    "stop_price":        float(stop) if stop is not None else None,
+                    "weight_pct":        market_value / nav if nav > 1 else 0.0,
+                    "regime_at_entry":   str(getattr(pos, "regime_at_entry", "?") or "?"),
+                    "holding_bars":      int(getattr(pos, "holding_bars", 0) or 0),
+                })
+            except Exception:
+                continue
+        return rows
+
     def _save_snapshot_now(self) -> None:
         metrics = None
         try:
             metrics = self.position_tracker.get_metrics() if self.position_tracker else None
         except Exception:
             pass
+
+        nav  = float(metrics.total_nav if metrics else 0.0)
+        unpl = float(metrics.unrealised_pl if metrics else 0.0)
+        rs   = self._current_regime_state
+        cb_level = "NONE"
+        try:
+            if self.circuit_breaker:
+                cb_level = str(self.circuit_breaker.level.value)
+        except Exception:
+            pass
+
         state = {
             "saved_at":           utcnow().isoformat(),
             "session_start":      self._session_start.isoformat(),
@@ -1695,10 +1820,59 @@ class LiveTrader:
             "last_train_date":    str(self._last_train_date) if self._last_train_date else None,
             "regime_history":     self._regime_history[-50:],   # last 50 changes
             "dry_run":            self.dry_run,
-            "total_nav":          metrics.total_nav  if metrics else 0.0,
+            "total_nav":          nav,
             "open_positions":     list(metrics.positions.keys()) if metrics else [],
+
+            # ── Additive fields for the web dashboard / JSON API ─────────────
+            # Every key above keeps its original name and meaning: --dashboard
+            # and session recovery read the snapshot with .get() defaults, so
+            # older readers ignore everything below.
+            "mode":               self._mode_label(),
+            "cb_level":           cb_level,
+            "signals_paused":     self._signals_paused,
+            "bar_count":          self._bar_count,
+            "last_bar_time":      str(self._last_bar_ts) if self._last_bar_ts is not None else None,
+            "max_daily_trades":   int(self._risk_cfg.get("max_daily_trades", 20))
+                                  if isinstance(getattr(self, "_risk_cfg", None), dict) else 20,
+            "pnl_today":          unpl,
+            "pnl_pct":            unpl / nav if nav > 1 else 0.0,
+            "cash":               float(getattr(metrics, "cash", 0.0) or 0.0) if metrics else 0.0,
+            "gross_exposure":     float(getattr(metrics, "gross_long_exposure", 0.0) or 0.0)
+                                  if metrics else 0.0,
+            "leverage":           float(getattr(metrics, "leverage", 0.0) or 0.0) if metrics else 0.0,
+            "regime_prob":        float(getattr(rs, "probability", 0.0) or 0.0),
+            "regime_stability_bars": int(getattr(rs, "consecutive_bars", 0) or 0),
+            "regime_flicker_count":  self._flicker_count(),
+            "regime_flicker_window": int(self._hmm_cfg.get("flicker_window", 20)),
+            "drawdowns":          self._drawdown_block(nav),
+            "positions_detail":   self._positions_detail(metrics),
+            "recent_events":      list(self._recent_events),
         }
         _save_snapshot(state)
+        self._append_state_history(state)
+
+    def _flicker_count(self) -> int:
+        try:
+            return int(self.hmm_engine.get_regime_flicker_rate()) if self.hmm_engine else 0
+        except Exception:
+            return 0
+
+    def _append_state_history(self, state: dict) -> None:
+        """
+        Append one point to logs/state_history.jsonl for the web equity curve.
+
+        Best-effort: a failure here must never interrupt the trading loop.
+        """
+        try:
+            from monitoring.web_dashboard import append_history
+            append_history({
+                "timestamp": state["saved_at"],
+                "nav":       state["total_nav"],
+                "regime":    state["current_regime"],
+                "cb_level":  state["cb_level"],
+            })
+        except Exception as exc:
+            logger.debug("State history append failed: %s", exc)
 
     def _print_system_state(self) -> None:
         metrics = self.position_tracker.get_metrics() if self.position_tracker else None
@@ -1772,10 +1946,7 @@ class LiveTrader:
         except Exception:
             pass
 
-        mode = (
-            "DRY-RUN" if self.dry_run
-            else ("PAPER" if self._broker_cfg.get("paper_trading", True) else "LIVE")
-        )
+        mode = self._mode_label()
 
         # Current regime probability
         regime_prob = 0.0
@@ -1999,6 +2170,39 @@ def _fallback_dashboard_loop() -> None:
         pass
 
 
+def run_web_dashboard_mode(config: dict, args: argparse.Namespace) -> None:
+    """
+    Serve the browser dashboard + JSON API in this process.
+
+    Reads state_snapshot.json only — it never touches the trading loop, so it
+    starts (and stays up) whether or not a bot is running.
+    """
+    try:
+        from monitoring.web_dashboard import run_web_dashboard
+    except ImportError as exc:
+        print(
+            f"ERROR: web dashboard unavailable: {exc}\n"
+            f"Install the dependencies with:  pip install -r requirements.txt",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    try:
+        run_web_dashboard(
+            config,
+            host = getattr(args, "host", None),
+            port = getattr(args, "port", None),
+        )
+    except ValueError as exc:          # unsafe host / missing token
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+    except ImportError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        pass
+
+
 def run_backtest(config: dict, args: argparse.Namespace) -> None:
     """Walk-forward backtester with optional benchmark comparison."""
     from backtest.backtester  import Backtester
@@ -2184,6 +2388,11 @@ def main() -> None:
 
     if args.dashboard:
         run_dashboard(config, args)
+        logger.info("─── regime-trader exiting ───")
+        return
+
+    if getattr(args, "web_dashboard", False):
+        run_web_dashboard_mode(config, args)
         logger.info("─── regime-trader exiting ───")
         return
 
