@@ -39,6 +39,8 @@ Usage (one-shot from main.py)
 
 from __future__ import annotations
 
+from timeutils import utcnow
+
 import datetime
 import logging
 import threading
@@ -129,13 +131,13 @@ class DashboardState:
     hmm_age_days:    float = 0.0
     paper_mode:      bool  = True
     session_start:   datetime.datetime = field(
-        default_factory=datetime.datetime.utcnow
+        default_factory=utcnow
     )
     last_bar_time:   Optional[str] = None
 
     # ── Meta ───────────────────────────────────────────────────────────
     last_updated: datetime.datetime = field(
-        default_factory=datetime.datetime.utcnow
+        default_factory=utcnow
     )
     bar_count: int = 0
 
@@ -302,7 +304,7 @@ class Dashboard:
                 self._state.positions      = rows[: self._MAX_POSITIONS]
                 self._state.allocation_pct = total_long
 
-        s.last_updated = datetime.datetime.utcnow()
+        s.last_updated = utcnow()
         self.render(s)
 
     def update_signal(
@@ -391,7 +393,7 @@ class Dashboard:
             equity       = float(snap.get("total_nav", 0.0) or 0.0),
             paper_mode   = cfg_paper,
             bar_count    = 0,
-            last_updated = datetime.datetime.utcnow(),
+            last_updated = utcnow(),
         )
         # Reconstruct positions from list of symbols (no price data in snapshot)
         for sym in snap.get("open_positions", []):
@@ -428,7 +430,7 @@ class Dashboard:
         )
 
         # Title bar
-        elapsed = datetime.datetime.utcnow() - s.session_start
+        elapsed = utcnow() - s.session_start
         h, rem  = divmod(int(elapsed.total_seconds()), 3600)
         m, sc   = divmod(rem, 60)
         uptime  = f"{h:02d}:{m:02d}:{sc:02d}"
@@ -644,10 +646,10 @@ class Dashboard:
 
         print(sep)
         mode = "PAPER" if s.paper_mode else "LIVE"
-        elapsed = datetime.datetime.utcnow() - s.session_start
+        elapsed = utcnow() - s.session_start
         print(
             f"  regime-trader  |  {mode}  |  "
-            f"{datetime.datetime.utcnow().strftime('%H:%M:%S')} UTC  |  "
+            f"{utcnow().strftime('%H:%M:%S')} UTC  |  "
             f"up {int(elapsed.total_seconds()//3600):02d}:{int((elapsed.total_seconds()%3600)//60):02d}"
         )
         print(sep)

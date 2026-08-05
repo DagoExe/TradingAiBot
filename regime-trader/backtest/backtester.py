@@ -553,33 +553,31 @@ class Backtester:
         Notional per symbol = size_i × leverage_i.
 
         Then the gross-exposure limit is applied the same way live does:
-        when Σ size_i (pre-leverage) exceeds ``risk.max_exposure`` the
-        allocations are scaled down proportionally.
+        gross exposure is measured on NOTIONALS (size × leverage, i.e. the
+        market value the positions actually carry) and scaled down
+        proportionally when it exceeds ``risk.max_exposure``.
 
         NOT simulated (as live checks that depend on runtime state):
         max_concurrent, correlation, sector, buying power, spread, dedup.
 
         Returns
         -------
-        float   Total target allocation as a fraction of NAV (may exceed 1.0
-                only through leverage, matching live order notionals).
+        float   Total target allocation as a fraction of NAV, ≤ max_exposure.
         """
         if not signals:
             return 0.0
 
-        total_size     = 0.0
         total_notional = 0.0
         for sig in signals:
             if sig.direction != Direction.LONG:
                 continue
             size = self._risk_manager.compute_risk_capped_size(sig)
-            total_size     += size
             total_notional += size * sig.leverage
 
-        if total_size <= 0:
+        if total_notional <= 0:
             return 0.0
-        if total_size > self._max_exposure > 0:
-            total_notional *= self._max_exposure / total_size
+        if total_notional > self._max_exposure > 0:
+            total_notional = self._max_exposure
         return float(total_notional)
 
     # ─────────────────────────────────────────────────────────────────────────

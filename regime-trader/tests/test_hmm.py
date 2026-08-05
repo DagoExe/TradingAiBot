@@ -679,3 +679,46 @@ class TestPhase9RequiredNames:
                 f"BIC score missing for n_states={n} in all_bic_scores. "
                 "All candidate models must be logged even if not selected."
             )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Regression tests — detect_regime_change semantics (fix #15)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestDetectRegimeChangeSemantics:
+    """detect_regime_change must mean "change confirmed on the LAST bar",
+    not "any confirmed change in the last flicker_window bars"."""
+
+    def test_filter_just_confirmed_flag(self):
+        f = _RegimeStabilityFilter(stability_bars=2, flicker_window=20,
+                                   flicker_threshold=4)
+        f.update(0)                       # first observation
+        assert f.just_confirmed_change is False
+        f.update(1)                       # candidate bar 1/2
+        assert f.just_confirmed_change is False
+        f.update(1)                       # candidate bar 2/2 -> CONFIRMED
+        assert f.just_confirmed_change is True
+        f.update(1)                       # same regime persists
+        assert f.just_confirmed_change is False, (
+            "Flag must clear on the next bar — a change 1..20 bars ago is "
+            "flicker history, not a fresh confirmation"
+        )
+
+    def test_engine_detect_regime_change_delegates(self):
+        engine = HMMEngine({"stability_bars": 2, "flicker_window": 20,
+                            "flicker_threshold": 4})
+        flt = engine._stability_filter
+        flt.update(0)
+        flt.update(1)
+        flt.update(1)                     # freshly confirmed
+        assert engine.detect_regime_change() is True
+        flt.update(1)                     # no new confirmation
+        assert engine.detect_regime_change() is False
+
+    def test_reset_clears_flag(self):
+        f = _RegimeStabilityFilter(stability_bars=1)
+        f.update(0)
+        f.update(1)                       # stability_bars=1 -> instant confirm
+        assert f.just_confirmed_change is True
+        f.reset()
+        assert f.just_confirmed_change is False

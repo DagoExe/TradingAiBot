@@ -778,7 +778,9 @@ class RiskManager:
         modifications.extend(lev_mods)
 
         # ── Step 8: Portfolio limits ──────────────────────────────────────────
-        port_rejection = self._check_portfolio_limits(signal, portfolio_state, size_pct)
+        port_rejection = self._check_portfolio_limits(
+            signal, portfolio_state, size_pct, leverage
+        )
         if port_rejection:
             return self._reject(signal, port_rejection[0], port_rejection[1])
 
@@ -875,7 +877,7 @@ class RiskManager:
         """
         self._daily_trade_count = 0
         # Purge duplicate-guard entries older than today
-        cutoff = timestamp or pd.Timestamp.utcnow()
+        cutoff = timestamp or pd.Timestamp.now(tz="UTC")
         today_keys = []
         for k, v in self._last_order_times.items():
             if v.date() < cutoff.date():
@@ -987,8 +989,12 @@ class RiskManager:
         risk_distance = abs(entry - stop)
 
         if risk_distance < 1e-8:
-            # Degenerate stop — use signal's own size
-            return min(signal.position_size_pct, self._max_single_position), []
+            # Degenerate stop (stop ≈ entry): the 1% rule is undefined.
+            # Force size 0 so the order dies at the minimum-size guard
+            # instead of silently taking the full strategy size.
+            # (Unreachable via validate_signal — step 4 rejects stop ≥ entry —
+            # but direct callers must not bypass the risk rule.)
+            return 0.0, ["Degenerate stop distance — size forced to 0"]
 
         # Risk-based size
         risk_size_pct = (self._max_risk_per_trade * entry) / risk_distance
@@ -1133,14 +1139,17 @@ class RiskManager:
         signal:          "Signal",
         portfolio_state: PortfolioState,
         size_pct:        float,
+        leverage:        float = 1.0,
     ) -> Optional[Tuple[RejectionReason, str]]:
         """
         Check all portfolio-level concentration limits.
 
         Checks:
           • Max concurrent positions
-          • Max single-position weight
-          • Max total gross exposure (after adding the new position)
+          • Max single-position weight (pre-leverage size)
+          • Max total gross exposure (after adding the new position's
+            NOTIONAL — size × leverage — consistent with the market value
+            the position will actually carry)
           • Max sector exposure (if sector metadata available)
 
         Returns
@@ -1148,7 +1157,10 @@ class RiskManager:
         (RejectionReason, message) if a limit is violated, else None.
         """
         equity       = portfolio_state.equity
-        new_value    = size_pct * equity
+        # Existing positions are measured at market value, which already
+        # embeds their leverage — the new position must be measured the
+        # same way or 1.25× entries under-count gross exposure.
+        new_value    = size_pct * equity * leverage
         existing_pos = portfolio_state.positions
 
         # Max concurrent
@@ -1490,7 +1502,7 @@ def build_portfolio_state(
     -------
     PortfolioState
     """
-    ts = timestamp or pd.Timestamp.utcnow()
+    ts = timestamp or pd.Timestamp.now(tz="UTC")
 
     daily_pnl  = (equity - daily_open_equity)  / daily_open_equity  if daily_open_equity  > 0 else 0.0
     weekly_pnl = (equity - weekly_open_equity) / weekly_open_equity if weekly_open_equity > 0 else 0.0

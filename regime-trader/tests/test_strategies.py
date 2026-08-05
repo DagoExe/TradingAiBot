@@ -763,3 +763,26 @@ class TestGetTargetWeightsPerSymbol:
             self._sig("B", 0.95, leverage=1.25),
         ])
         assert float(weights.sum()) == pytest.approx(0.95 * 1.25)
+
+
+class TestShouldRebalanceOrphanPositions:
+    """Fix #19: a held position absent from the targets counts as deviation."""
+
+    @staticmethod
+    def _orchestrator(strategy_config, symbols):
+        from core.regime_strategies import StrategyOrchestrator
+        return StrategyOrchestrator(strategy_config, [], symbols)
+
+    def test_orphan_position_triggers_rebalance(self, strategy_config, symbols):
+        orch    = self._orchestrator(strategy_config, symbols)
+        current = pd.Series({"ORPHAN": 0.20})          # held, no data this bar
+        target  = pd.Series({"SPY": 0.20})             # ORPHAN missing entirely
+        assert orch.should_rebalance(current, target) is True, (
+            "A 20% position absent from the targets must trigger a rebalance"
+        )
+
+    def test_small_orphan_below_threshold_holds(self, strategy_config, symbols):
+        orch    = self._orchestrator(strategy_config, symbols)
+        current = pd.Series({"SPY": 0.20, "ORPHAN": 0.05})
+        target  = pd.Series({"SPY": 0.20})
+        assert orch.should_rebalance(current, target) is False

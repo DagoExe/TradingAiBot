@@ -1544,9 +1544,9 @@ class TestBacktesterRiskCaps:
             for s in symbols
         ]
         alloc = bt._risk_capped_allocation(signals)
-        # per-symbol size = gap cap ≈ 0.1333 → Σ size ≈ 1.333 > 0.80 → scaled:
-        # total notional = 0.80 × 1.25 = 1.0
-        assert alloc == pytest.approx(0.80 * 1.25, rel=1e-6)
+        # per-symbol size = gap cap ≈ 0.1333 → Σ notional ≈ 1.333×1.25 > 0.80
+        # → capped at max_exposure (gross measured on notionals, like live)
+        assert alloc == pytest.approx(0.80, rel=1e-6)
 
     def test_single_symbol_not_scaled(self, full_config):
         bt, _ = self._backtester(full_config, n_symbols=1)
@@ -1600,3 +1600,66 @@ class TestEmptyFoldNavContinuity:
                           test_start=50, test_end=100)
         res = bt._empty_fold_result(0, fi, bars)
         assert (res.nav_series == 100_000.0).all()
+
+
+class TestExposureIncludesLeverage:
+    """Fix #18: gross-exposure check must count the new position NOTIONAL
+    (size x leverage), like the market value it will actually carry."""
+
+    def test_leveraged_entry_rejected_at_gross_cap(self, rm):
+        # Existing gross: 2 positions x $32k = $64k = 64% of $100k equity.
+        positions = {
+            "SYMA": _make_position("SYMA", shares=320.0, current_price=100.0,
+                                   sector="Energy"),
+            "SYMB": _make_position("SYMB", shares=320.0, current_price=100.0,
+                                   sector="Utilities"),
+        }
+        # entry 400, stop 380 -> size = gap cap ~ 0.1333.
+        # Pre-leverage:  64% + 13.33% = 77.3%  < 80%  (old check would pass)
+        # With 1.25x:    64% + 16.67% = 80.7%  > 80%  -> must reject
+        sig = _make_signal(
+            symbol="NEWSYM", entry_price=400.0, stop_loss=380.0,
+            position_size_pct=0.95, leverage=1.25,
+            strategy_name="LowVolBullStrategy", regime_probability=0.80,
+            metadata={"sector": "Healthcare"},
+        )
+        state = _make_portfolio_state(
+            positions=positions, equity=100_000.0, buying_power=500_000.0,
+        )
+        dec = rm.validate_signal(sig, state)
+        assert not dec.approved
+        assert dec.rejection_code == RejectionReason.MAX_EXPOSURE_EXCEEDED
+
+    def test_unleveraged_entry_still_passes(self, rm):
+        positions = {
+            "SYMA": _make_position("SYMA", shares=320.0, current_price=100.0,
+                                   sector="Energy"),
+            "SYMB": _make_position("SYMB", shares=320.0, current_price=100.0,
+                                   sector="Utilities"),
+        }
+        sig = _make_signal(
+            symbol="NEWSYM", entry_price=400.0, stop_loss=380.0,
+            position_size_pct=0.95, leverage=1.0,
+            metadata={"sector": "Healthcare"},
+        )
+        state = _make_portfolio_state(
+            positions=positions, equity=100_000.0, buying_power=500_000.0,
+        )
+        dec = rm.validate_signal(sig, state)
+        assert dec.approved, f"Rejected: {dec.rejection_reason}"
+
+
+class TestDegenerateSizing:
+    """Fix #25: |entry - stop| ~ 0 must size to 0, never to the strategy max."""
+
+    def test_degenerate_stop_returns_zero(self, rm):
+        sig = _make_signal(entry_price=400.0, stop_loss=400.0,
+                           position_size_pct=0.95)
+        size, mods = rm._compute_position_size(sig, None)
+        assert size == 0.0
+        assert mods, "A modification note must document the forced size 0"
+
+    def test_degenerate_stop_zero_via_public_helper(self, rm):
+        sig = _make_signal(entry_price=400.0, stop_loss=400.0,
+                           position_size_pct=0.95)
+        assert rm.compute_risk_capped_size(sig) == 0.0

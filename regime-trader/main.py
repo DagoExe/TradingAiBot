@@ -37,6 +37,8 @@ Options
 
 from __future__ import annotations
 
+from timeutils import utcfromtimestamp, utcnow
+
 import argparse
 import collections
 import datetime
@@ -201,13 +203,13 @@ def _model_is_fresh(base_path: Path) -> bool:
     pkl = Path(f"{base_path}.pkl")
     if not pkl.exists():
         return False
-    age = datetime.datetime.utcnow() - datetime.datetime.utcfromtimestamp(pkl.stat().st_mtime)
+    age = utcnow() - utcfromtimestamp(pkl.stat().st_mtime)
     return age.days < _HMM_MAX_AGE_DAYS
 
 
 def _model_save_path() -> str:
     """Build a timestamped model base path."""
-    ts = datetime.datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+    ts = utcnow().strftime("%Y%m%d_%H%M%S")
     return str(_MODELS_DIR / f"hmm_{ts}")
 
 
@@ -316,7 +318,8 @@ class LiveTrader:
     Startup sequence
     ----------------
     1. Connect to Alpaca; verify account active.
-    2. Check market hours; wait if pre-market, exit if weekend.
+    2. Check market hours; wait if opening within the hour, otherwise
+       warn and continue (bars simply won't arrive until the open).
     3. Load or retrain HMM (stale if > _HMM_MAX_AGE_DAYS).
     4. Initialise RiskManager + CircuitBreaker from current portfolio.
     5. Sync PositionTracker against Alpaca's authoritative positions.
@@ -388,7 +391,7 @@ class LiveTrader:
         self._weekly_open_equity = 0.0
         self._peak_equity        = 0.0
         self._last_train_date: Optional[datetime.date] = None
-        self._session_start = datetime.datetime.utcnow()
+        self._session_start = utcnow()
 
         # Trading date of the last processed bar — drives the daily/weekly
         # reset of circuit breaker, trade counters and open-equity baselines.
@@ -580,7 +583,7 @@ class LiveTrader:
 
     def _check_market_hours(self) -> None:
         clock = self.alpaca_client.get_clock()
-        now   = pd.Timestamp.utcnow()
+        now   = pd.Timestamp.now(tz="UTC")
         logger.info(
             "Clock: is_open=%s  next_open=%s  next_close=%s",
             clock["is_open"],
@@ -628,7 +631,7 @@ class LiveTrader:
         if base_path and _model_is_fresh(base_path):
             try:
                 self.hmm_fit_result = self.hmm_engine.load_model(str(base_path))
-                self._last_train_date = datetime.datetime.utcfromtimestamp(
+                self._last_train_date = utcfromtimestamp(
                     Path(f"{base_path}.pkl").stat().st_mtime
                 ).date()
                 logger.info("Loaded HMM model from %s.pkl  (n_states=%d)",
@@ -979,7 +982,7 @@ class LiveTrader:
             """Latest TRUE daily bar (same endpoint as backfill, so timestamps
             match the buffered history).  get_latest_bar would return a
             1-minute bar, which must never be appended to a daily buffer."""
-            start = (pd.Timestamp.utcnow() - pd.Timedelta(days=7)).strftime("%Y-%m-%d")
+            start = (pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=7)).strftime("%Y-%m-%d")
             df = self.alpaca_client.get_bars([sym], "1Day", start=start)
             if df.empty:
                 return None
@@ -1086,7 +1089,7 @@ class LiveTrader:
         11. Weekly retrain check.
         """
         sym       = bar.get("symbol", "")
-        ts        = bar.get("timestamp", pd.Timestamp.utcnow())
+        ts        = bar.get("timestamp", pd.Timestamp.now(tz="UTC"))
         close     = float(bar.get("close", 0))
 
         if not sym or close <= 0:
@@ -1239,7 +1242,7 @@ class LiveTrader:
                 confirmed   = regime_state.is_confirmed,
             )
             self._regime_history.append({
-                "timestamp": str(pd.Timestamp.utcnow()),
+                "timestamp": str(pd.Timestamp.now(tz="UTC")),
                 "symbol":    primary,
                 "regime":    regime_name,
                 "confirmed": regime_state.is_confirmed,
@@ -1548,7 +1551,7 @@ class LiveTrader:
         """
         if self._last_bar_ts is None:
             return
-        gap = (pd.Timestamp.utcnow() - self._last_bar_ts).total_seconds()
+        gap = (pd.Timestamp.now(tz="UTC") - self._last_bar_ts).total_seconds()
         if gap > 300 and self._feed_healthy:
             logger.warning(
                 "No bar received for %.0f s — pausing signal generation; stops remain active.",
@@ -1640,7 +1643,7 @@ class LiveTrader:
         except Exception:
             pass
         state = {
-            "saved_at":           datetime.datetime.utcnow().isoformat(),
+            "saved_at":           utcnow().isoformat(),
             "session_start":      self._session_start.isoformat(),
             "current_regime":     self._last_regime_name,
             "daily_trades":       self._daily_trades,
@@ -1786,7 +1789,7 @@ class LiveTrader:
         logger.info("Signal generation RESUMED via Telegram /resume command.")
 
     def _print_session_summary(self) -> None:
-        duration = datetime.datetime.utcnow() - self._session_start
+        duration = utcnow() - self._session_start
         metrics  = None
         try:
             metrics = self.position_tracker.get_metrics() if self.position_tracker else None
@@ -1997,17 +2000,8 @@ def run_backtest(config: dict, args: argparse.Namespace) -> None:
         perf.export_csv(perf_obj, result.all_trades, result.regime_history, str(out))
         logger.info("Results exported to %s", out.resolve())
 
-    if args.stress_test:
-        logger.info("Running post-backtest stress tests …")
-        from backtest.stress_test import StressTester
-        tester  = StressTester(config, symbols)
-        single  = (bars if not isinstance(bars.index, pd.MultiIndex)
-                   else _bars_for_symbol(bars, symbols[0]).reset_index())
-        crash   = tester.run_crash_injection_montecarlo(
-            bars=single, n_sims=args.n_sims, verbose=args.verbose,
-        )
-        print(crash.summary())
-
+    # NOTE: --backtest and --stress-test are mutually exclusive CLI modes;
+    # to stress-test, run `python main.py --stress-test` separately.
     logger.info("Backtest complete.")
 
 

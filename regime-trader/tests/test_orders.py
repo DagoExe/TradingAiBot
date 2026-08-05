@@ -23,6 +23,8 @@ Test scope (PositionTracker)
 
 from __future__ import annotations
 
+from timeutils import utcnow
+
 import datetime
 import threading
 import uuid
@@ -361,7 +363,7 @@ class TestOrderExecutorCancellation:
             limit_price      = 100.1,
             time_in_force    = "day",
             status           = OrderStatus.NEW,
-            submitted_at     = datetime.datetime.utcnow(),
+            submitted_at     = utcnow(),
             trade_id         = str(uuid.uuid4()),
         )
         mock_alpaca_client.cancel_order.return_value = True
@@ -388,7 +390,7 @@ class TestOrderExecutorCancellation:
                 limit_price     = 100.0,
                 time_in_force   = "day",
                 status          = OrderStatus.NEW,
-                submitted_at    = datetime.datetime.utcnow(),
+                submitted_at    = utcnow(),
                 trade_id        = str(uuid.uuid4()),
             )
         mock_alpaca_client.cancel_order.return_value = True
@@ -413,7 +415,7 @@ class TestOrderExecutorCancellation:
             limit_price     = 100.0,
             time_in_force   = "day",
             status          = OrderStatus.FILLED,       # terminal
-            submitted_at    = datetime.datetime.utcnow(),
+            submitted_at    = utcnow(),
             trade_id        = str(uuid.uuid4()),
         )
         # open_orders property filters out terminal statuses
@@ -489,7 +491,7 @@ class TestOrderExecutorRefresh:
             limit_price     = 100.0,
             time_in_force   = "day",
             status          = OrderStatus.NEW,
-            submitted_at    = datetime.datetime.utcnow(),
+            submitted_at    = utcnow(),
             trade_id        = str(uuid.uuid4()),
         )
         # Broker says it's now filled
@@ -908,7 +910,7 @@ class TestPaperTrading:
             regime_id=0,
             regime_name="BULL",
             regime_probability=0.80,
-            timestamp=pd.Timestamp.utcnow(),
+            timestamp=pd.Timestamp.now(tz="UTC"),
             reasoning="paper-trading integration test",
             strategy_name="TestStrategy",
             metadata={"test_run": True},
@@ -1289,3 +1291,65 @@ class TestMultiStopLegTracking:
         # Only the sell limit was submitted — no protective stop for qty 0
         assert mock_alpaca_client.submit_order.call_count == 1
         assert order_executor._stop_order_ids.get("SPY") in (None, [])
+
+
+# ---------------------------------------------------------------------------
+# Regression tests — cancel race in _cancel_if_unfilled (fix #20)
+# ---------------------------------------------------------------------------
+
+class TestCancelIfUnfilledRace:
+    """A failed cancel (order just filled) must not fake CANCELLED status
+    nor fire the market retry (which would duplicate the fill)."""
+
+    def _seed_open_order(self, order_executor, oid):
+        order_executor._open_orders[oid] = OrderRecord(
+            order_id        = oid,
+            client_order_id = str(uuid.uuid4()),
+            symbol          = "SPY",
+            side            = "sell",
+            quantity        = 10.0,
+            order_type      = "limit",
+            limit_price     = 99.9,
+            time_in_force   = "day",
+            status          = OrderStatus.NEW,
+            submitted_at    = utcnow(),
+            trade_id        = str(uuid.uuid4()),
+        )
+
+    def test_failed_cancel_keeps_status_and_skips_retry(
+        self, order_executor, mock_alpaca_client
+    ):
+        oid = "race-oid-1"
+        self._seed_open_order(order_executor, oid)
+        # Broker still reports it open, but the cancel fails (just filled)
+        mock_alpaca_client.get_order.return_value    = {"status": "new"}
+        mock_alpaca_client.cancel_order.return_value = False
+        sig = _make_signal()
+
+        order_executor._cancel_if_unfilled(oid, sig, 10.0, "sell",
+                                           retry_at_market=True)
+
+        assert order_executor._open_orders[oid].status != OrderStatus.CANCELLED, (
+            "Status must not be faked to CANCELLED when the cancel failed"
+        )
+        mock_alpaca_client.submit_order.assert_not_called()
+
+    def test_successful_cancel_sets_status_and_retries(
+        self, order_executor, mock_alpaca_client
+    ):
+        oid = "race-oid-2"
+        self._seed_open_order(order_executor, oid)
+        mock_alpaca_client.get_order.return_value    = {"status": "new"}
+        mock_alpaca_client.cancel_order.return_value = True
+        mock_alpaca_client.submit_order.return_value = _make_order_dict(side="sell")
+        sig = _make_signal()
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.MarketOrderRequest", MagicMock()), \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            order_executor._cancel_if_unfilled(oid, sig, 10.0, "sell",
+                                               retry_at_market=True)
+
+        assert order_executor._open_orders[oid].status == OrderStatus.CANCELLED
+        mock_alpaca_client.submit_order.assert_called_once()

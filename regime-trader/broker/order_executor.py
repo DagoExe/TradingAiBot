@@ -25,6 +25,8 @@ All submissions go through :class:`~broker.alpaca_client.AlpacaClient`.
 
 from __future__ import annotations
 
+from timeutils import utcnow
+
 import json
 import logging
 import threading
@@ -850,7 +852,7 @@ class OrderExecutor:
         the trade is appended to ``logs/dry_run_trades.jsonl`` so the session
         leaves a persistent, inspectable trail.
         """
-        now    = datetime.datetime.utcnow()
+        now    = utcnow()
         record = OrderRecord(
             order_id          = f"dry-{trade_id[:8]}",
             client_order_id   = trade_id,
@@ -1203,7 +1205,18 @@ class OrderExecutor:
             side, order_id, _LIMIT_TIMEOUT_SECS,
             " (+ market retry)" if retry_at_market else "",
         )
-        self.client.cancel_order(order_id)
+        cancelled = self.client.cancel_order(order_id)
+        if not cancelled:
+            # The order likely filled in the race window — do NOT mark it
+            # CANCELLED (the fill event / refresh will set the true status)
+            # and do NOT fire a market retry, which would duplicate the fill.
+            logger.warning(
+                "Cancel failed for %s — order may have just filled; "
+                "skipping market retry, awaiting fill/refresh status.",
+                order_id,
+            )
+            return
+
         with self._lock:
             rec.status = OrderStatus.CANCELLED
 
@@ -1250,7 +1263,7 @@ def _dict_to_record(order_dict: dict, trade_id: str = "") -> OrderRecord:
         status           = _parse_status(str(order_dict.get("status", ""))),
         submitted_at     = (
             pd.Timestamp(submitted_at).to_pydatetime()
-            if submitted_at else datetime.datetime.utcnow()
+            if submitted_at else utcnow()
         ),
         filled_at        = (
             pd.Timestamp(filled_at).to_pydatetime() if filled_at else None

@@ -29,6 +29,8 @@ On every "fill" or "partial_fill" event from TradingStream:
 
 from __future__ import annotations
 
+from timeutils import utcnow
+
 import logging
 import threading
 from dataclasses import dataclass, field
@@ -83,7 +85,7 @@ class Position:
     unrealised_pl:     float
     unrealised_pl_pct: float
     side:              str = "long"
-    last_updated:      datetime.datetime = field(default_factory=datetime.datetime.utcnow)
+    last_updated:      datetime.datetime = field(default_factory=utcnow)
 
     # Extended tracking fields
     entry_time:        Optional[datetime.datetime] = None
@@ -112,7 +114,7 @@ class Position:
             self.unrealised_pl / self.cost_basis
             if self.cost_basis > 0 else 0.0
         )
-        self.last_updated     = datetime.datetime.utcnow()
+        self.last_updated     = utcnow()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -133,7 +135,7 @@ class PortfolioMetrics:
     realised_pl_today:   float
     positions:           Dict[str, Position]
     weights:             pd.Series          # symbol → weight fraction of NAV
-    timestamp:           datetime.datetime = field(default_factory=datetime.datetime.utcnow)
+    timestamp:           datetime.datetime = field(default_factory=utcnow)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -244,7 +246,7 @@ class PositionTracker:
                     )
 
             self._positions  = new_positions
-            self._last_sync  = datetime.datetime.utcnow()
+            self._last_sync  = utcnow()
 
         logger.info(
             "PositionTracker.sync: %d positions  equity=%.2f  cash=%.2f",
@@ -359,7 +361,7 @@ class PositionTracker:
             realised_pl_today    = realised_today,
             positions            = positions_snapshot,
             weights              = pd.Series(weights_map, dtype=float),
-            timestamp            = datetime.datetime.utcnow(),
+            timestamp            = utcnow(),
         )
 
     def get_weights(self) -> pd.Series:
@@ -460,7 +462,7 @@ class PositionTracker:
                 stop_loss     = pos.stop_price or (pos.avg_entry_price * 0.95),
                 current_price = pos.current_price,
                 entry_time    = pd.Timestamp(pos.entry_time)
-                               if pos.entry_time else pd.Timestamp.utcnow(),
+                               if pos.entry_time else pd.Timestamp.now(tz="UTC"),
                 sector        = sector_map.get(sym),
             )
 
@@ -478,7 +480,7 @@ class PositionTracker:
             circuit_breaker_status  = circuit_breaker.level,
             flicker_rate            = flicker_rate,
             daily_trades_count      = daily_trades,
-            timestamp               = pd.Timestamp.utcnow(),
+            timestamp               = pd.Timestamp.now(tz="UTC"),
             price_history           = price_history,
             bid_ask_spreads         = bid_ask_spreads,
             regime_name             = regime_name,
@@ -658,7 +660,7 @@ class PositionTracker:
             unrealised_pl     = unpl,
             unrealised_pl_pct = unpl_pct,
             side              = str(raw.get("side", "long")),
-            last_updated      = datetime.datetime.utcnow(),
+            last_updated      = utcnow(),
             entry_time        = None,   # populated from local state if known
             stop_price        = None,
             regime_at_entry   = None,
@@ -685,7 +687,7 @@ class PositionTracker:
         fill_price : float
         side       : str     "buy" | "sell"
         """
-        now = datetime.datetime.utcnow()
+        now = utcnow()
 
         if side == "buy":
             existing = self._positions.get(symbol)

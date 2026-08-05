@@ -157,7 +157,7 @@ class SignalGenerator:
                 trend_confirmed    = False,
                 posterior_confidence = 0.0,
                 notes              = f"HMM error: {exc}",
-                timestamp          = pd.Timestamp.utcnow(),
+                timestamp          = pd.Timestamp.now(tz="UTC"),
             )
 
         # ── Step 2: Trend filter ───────────────────────────────────────
@@ -183,7 +183,7 @@ class SignalGenerator:
                     trend_confirmed      = trend_confirmed,
                     posterior_confidence = regime_state.probability,
                     notes                = f"Circuit breaker HALT: {level.name}",
-                    timestamp            = pd.Timestamp.utcnow(),
+                    timestamp            = pd.Timestamp.now(tz="UTC"),
                 )
 
         # ── Step 4: Allocation from strategy layer ────────────────────
@@ -259,7 +259,7 @@ class SignalGenerator:
             trend_confirmed      = trend_confirmed,
             posterior_confidence = confidence,
             notes                = allocation.notes,
-            timestamp            = pd.Timestamp.utcnow(),
+            timestamp            = pd.Timestamp.now(tz="UTC"),
         )
 
         return self._annotate_signal(signal)
@@ -318,8 +318,9 @@ class SignalGenerator:
         target  = allocation.target_weights.reindex(all_syms, fill_value=0.0)
         current = current_weights.reindex(all_syms, fill_value=0.0)
 
+        # Strictly greater — consistent with StrategyOrchestrator.should_rebalance
         max_delta = (target - current).abs().max()
-        if max_delta >= self._rebalance_threshold:
+        if max_delta > self._rebalance_threshold:
             return SignalAction.REBALANCE
 
         return SignalAction.HOLD

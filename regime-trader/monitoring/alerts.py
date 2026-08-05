@@ -28,6 +28,8 @@ One dispatch per ``event_type`` per ``alert_rate_limit_minutes`` (default 15).
 
 from __future__ import annotations
 
+from timeutils import utcnow
+
 import email.mime.multipart
 import email.mime.text
 import json
@@ -88,7 +90,7 @@ class Alert:
     level:      AlertLevel
     message:    str
     details:    dict           = field(default_factory=dict)
-    timestamp:  datetime.datetime = field(default_factory=datetime.datetime.utcnow)
+    timestamp:  datetime.datetime = field(default_factory=utcnow)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -523,7 +525,7 @@ class AlertDispatcher:
         last = self._last_sent.get(event_type_key)
         if last is None:
             return False
-        delta = datetime.datetime.utcnow() - last
+        delta = utcnow() - last
         return delta.total_seconds() < self._rate_limit_minutes * 60
 
     # ─── Email body ───────────────────────────────────────────────────────────

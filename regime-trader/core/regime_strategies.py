@@ -50,10 +50,21 @@ MidVolCautiousStrategy : price > EMA50 → 95 % / 1.0×
 HighVolDefensiveStrategy: 60 % alloc, 1.0× leverage  (LONG — never short)
                           Stop: EMA50 − 1.0×ATR
 
+STOP CLAMP (all three strategies)
+---------------------------------
+Every stop is additionally clamped to ≤ price − 0.5×ATR: a LONG stop must
+never sit at or above the entry price, which the EMA50-based formulas can
+otherwise produce when price dips below EMA50.  Note that for
+HighVolDefensive this clamp can make the effective stop TIGHTER than the
+nominal EMA50 − 1.0×ATR when price is under EMA50.
+
 UNCERTAINTY MODE
 ----------------
-Activates when: regime_probability < min_confidence (0.55) OR is_flickering.
-Effect: position_size_pct × 0.5, leverage forced to 1.0×.
+Activates when ANY of:
+  • regime_probability < min_confidence (0.55)
+  • the HMM is_flickering
+  • the regime is in transition (new candidate not yet confirmed)
+Effect: position_size_pct × 0.5, confidence × 0.5, leverage forced to 1.0×.
 Marker: " [UNCERTAINTY — size halved]" appended to Signal.reasoning.
 
 REBALANCING
@@ -221,7 +232,8 @@ class BaseStrategy(ABC):
         bars         : pd.DataFrame
             OHLCV data for the symbol (latest bar last).
             Required columns: ``open``, ``high``, ``low``, ``close``,
-            ``volume``.  Must have at least 200 rows for EMA200 / SMA200.
+            ``volume``.  Must have at least 55 rows (EMA50 + ATR(14)
+            warm-up — enforced by :meth:`_validate_bars`).
         regime_state : RegimeState
             Current filtered regime from ``HMMEngine``.
 
@@ -239,11 +251,13 @@ class BaseStrategy(ABC):
         is_uncertain: bool,
     ) -> Signal:
         """
-        When in uncertainty mode, halve position sizes and cap leverage at 1.0×.
+        When in uncertainty mode, halve position size AND confidence, and
+        cap leverage at 1.0×.
 
-        Uncertainty triggers when:
+        Uncertainty triggers when (see :meth:`_is_uncertain`):
           • regime posterior < ``min_confidence``, OR
-          • HMM is flickering (rapid regime oscillation)
+          • HMM is flickering (rapid regime oscillation), OR
+          • the regime is in transition (candidate not yet confirmed)
 
         Parameters
         ----------
@@ -268,7 +282,8 @@ class BaseStrategy(ABC):
 
     def _is_uncertain(self, regime_state: "RegimeState", is_flickering: bool) -> bool:
         """
-        Return True when confidence is below threshold or regime is flickering.
+        Return True when confidence is below threshold, the regime is
+        flickering, or the regime is still in transition (unconfirmed).
         """
         return (
             regime_state.probability < self._min_confidence
@@ -786,8 +801,13 @@ class StrategyOrchestrator:
         if current_weights is None or current_weights.empty:
             return True
 
-        current_aligned = current_weights.reindex(target_weights.index, fill_value=0.0)
-        max_dev = (target_weights - current_aligned).abs().max()
+        # Union of symbols: a position held but ABSENT from the targets
+        # (e.g. missing data this bar) still counts as a deviation —
+        # otherwise it would never be rebalanced away.
+        all_syms = target_weights.index.union(current_weights.index)
+        target   = target_weights.reindex(all_syms, fill_value=0.0)
+        current  = current_weights.reindex(all_syms, fill_value=0.0)
+        max_dev  = (target - current).abs().max()
 
         logger.debug("Rebalance check: max_deviation=%.4f  threshold=%.4f", max_dev,
                      self._rebalance_threshold)
@@ -1031,8 +1051,10 @@ class RegimeStrategies:
         """
         if self._orchestrator is not None:
             return self._orchestrator.should_rebalance(current_weights, target_weights)
-        current_aligned = current_weights.reindex(target_weights.index, fill_value=0.0)
-        return bool((target_weights - current_aligned).abs().max() > self._rebalance_threshold)
+        all_syms = target_weights.index.union(current_weights.index)
+        target   = target_weights.reindex(all_syms, fill_value=0.0)
+        current  = current_weights.reindex(all_syms, fill_value=0.0)
+        return bool((target - current).abs().max() > self._rebalance_threshold)
 
     def scale_for_uncertainty(
         self,

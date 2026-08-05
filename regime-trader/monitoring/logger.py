@@ -23,6 +23,8 @@ Rotation
 
 from __future__ import annotations
 
+from timeutils import utcfromtimestamp
+
 import json
 import logging
 import logging.handlers
@@ -265,7 +267,7 @@ class _JsonFormatter(logging.Formatter):
         record.message = record.getMessage()
 
         # Use datetime.strftime so %f (microseconds) works on all platforms
-        ts = _dt.datetime.utcfromtimestamp(record.created).strftime(
+        ts = utcfromtimestamp(record.created).strftime(
             "%Y-%m-%dT%H:%M:%S.%f"
         ) + "+00:00"
 
@@ -348,7 +350,7 @@ class _RichConsoleHandler(logging.Handler):
             msg         = record.getMessage()
             style       = self._LEVEL_STYLE.get(record.levelname, "white")
             # Use datetime directly — logging.Handler has no formatTime()
-            ts          = _dt.datetime.utcfromtimestamp(record.created).strftime("%H:%M:%S")
+            ts          = utcfromtimestamp(record.created).strftime("%H:%M:%S")
             level_tag   = f"[{style}]{record.levelname:<8}[/{style}]"
             name_tag    = f"[dim cyan]{record.name}[/dim cyan]"
 

@@ -166,7 +166,7 @@ class MarketData:
         BarData
         """
         tf  = timeframe or self.config.get("broker", {}).get("timeframe", "1Day")
-        end_ts  = pd.Timestamp(end, tz="UTC") if end else pd.Timestamp.utcnow()
+        end_ts  = pd.Timestamp(end, tz="UTC") if end else pd.Timestamp.now(tz="UTC")
 
         # Convert lookback bars to a calendar start date
         bars_per_day = _bars_per_day(tf)
@@ -280,9 +280,9 @@ class MarketData:
         pd.DataFrame  Multi-index (symbol, timestamp).
         """
         if start is None:
-            start = (pd.Timestamp.utcnow() - pd.Timedelta(days=5 * 365)).isoformat()
+            start = (pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=5 * 365)).isoformat()
         if end is None:
-            end = pd.Timestamp.utcnow().isoformat()
+            end = pd.Timestamp.now(tz="UTC").isoformat()
 
         bar_data = self.fetch_date_range(
             symbols   = symbols,

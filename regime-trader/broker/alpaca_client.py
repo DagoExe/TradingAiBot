@@ -619,7 +619,7 @@ class AlpacaClient:
                     "filled_qty":       float(o.filled_qty or 0) if o else 0.0,
                     "filled_avg_price": float(o.filled_avg_price or 0) if o else 0.0,
                     "status":           str(o.status.value) if o else None,
-                    "timestamp":        pd.Timestamp.utcnow(),
+                    "timestamp":        pd.Timestamp.now(tz="UTC"),
                 })
             except Exception as exc:
                 logger.error("trade_update handler error: %s", exc)

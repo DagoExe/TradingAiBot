@@ -35,6 +35,8 @@ The STRATEGY layer independently sorts by VOLATILITY for allocation decisions.
 
 from __future__ import annotations
 
+from timeutils import utcnow
+
 import copy
 import datetime
 import logging
@@ -181,7 +183,7 @@ class HMMFitResult:
     n_features:       int
     feature_names:    list[str]
     training_date:    datetime.datetime = field(
-        default_factory=datetime.datetime.utcnow
+        default_factory=utcnow
     )
 
 
@@ -234,6 +236,7 @@ class _RegimeStabilityFilter:
         self._consecutive_bars:  int = 0
         self._bar_index:         int = 0
         self._change_bar_indices: list[int] = []   # bar indices of confirmed changes
+        self._just_confirmed_change: bool = False  # True only right after a confirm
 
     # ── Public ────────────────────────────────────────────────────────────────
 
@@ -253,6 +256,7 @@ class _RegimeStabilityFilter:
             (confirmed_state, just_confirmed_change, in_transition)
         """
         self._bar_index += 1
+        self._just_confirmed_change = False
 
         # ── First observation ────────────────────────────────────────────────
         if self._confirmed_regime is None:
@@ -282,6 +286,7 @@ class _RegimeStabilityFilter:
             self._confirmed_regime = self._candidate_regime
             self._consecutive_bars = self._candidate_count
             self._change_bar_indices.append(self._bar_index)
+            self._just_confirmed_change = True
             # DEBUG: live mode re-runs the filter over the full history every
             # bar, so per-change WARNINGs would flood the log. The current-bar
             # regime change is logged at INFO by the caller (main).
@@ -302,6 +307,11 @@ class _RegimeStabilityFilter:
     def consecutive_bars(self) -> int:
         return self._consecutive_bars
 
+    @property
+    def just_confirmed_change(self) -> bool:
+        """True only if the most recent update() confirmed a regime change."""
+        return self._just_confirmed_change
+
     def get_flicker_rate(self) -> int:
         """Number of confirmed regime changes in the last ``flicker_window`` bars."""
         cutoff = self._bar_index - self.flicker_window
@@ -318,6 +328,7 @@ class _RegimeStabilityFilter:
         self._consecutive_bars  = 0
         self._bar_index         = 0
         self._change_bar_indices.clear()
+        self._just_confirmed_change = False
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -473,7 +484,7 @@ class HMMEngine:
             n_regimes      = best_n,
             bic            = best_bic,
             log_likelihood = float(best_model.score(X)),
-            training_date  = datetime.datetime.utcnow(),
+            training_date  = utcnow(),
             feature_names  = feature_names or list(features.columns),
             regime_labels  = [r.value for r in regime_labels],
             regime_infos   = regime_infos,
@@ -722,15 +733,14 @@ class HMMEngine:
         """
         Return ``True`` only if the *most recent* :meth:`update_regime_online`
         or :meth:`predict_regime_filtered` call produced a freshly confirmed
-        regime change.
+        regime change (i.e. the last processed bar completed the
+        ``stability_bars`` confirmation of a NEW regime).
 
         This wraps the stability-filter state; it is meaningful only
-        immediately after an update call.
+        immediately after an update call.  For the rolling count of recent
+        changes use :meth:`get_regime_flicker_rate` instead.
         """
-        # A change was confirmed if the filter just set a new confirmed regime
-        # (tracked by whether the last update returned just_confirmed=True).
-        # For simplicity, expose flicker rate > 0 in the last bar as a proxy.
-        return self._stability_filter.get_flicker_rate() > 0
+        return self._stability_filter.just_confirmed_change
 
     def get_regime_flicker_rate(self) -> int:
         """

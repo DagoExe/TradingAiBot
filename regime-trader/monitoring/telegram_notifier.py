@@ -26,6 +26,8 @@ notify_error
 
 from __future__ import annotations
 
+from timeutils import utcnow
+
 import asyncio
 import datetime
 import logging
@@ -63,11 +65,11 @@ def _esc(text: Any) -> str:
 
 
 def _ts_utc() -> str:
-    return datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")
+    return utcnow().strftime("%Y-%m-%d %H:%M UTC")
 
 
 def _ts_short() -> str:
-    return datetime.datetime.utcnow().strftime("%H:%M:%S UTC")
+    return utcnow().strftime("%H:%M:%S UTC")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -624,4 +626,4 @@ class TelegramNotifier:
         if tz is not None:
             return datetime.datetime.now(tz)
         # Fallback: UTC-5 (EST, ignores DST)
-        return datetime.datetime.utcnow() - datetime.timedelta(hours=5)
+        return utcnow() - datetime.timedelta(hours=5)
