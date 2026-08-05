@@ -405,8 +405,10 @@ class LiveTrader:
         # stamped at the start of its trading day).
         self._last_bar_received_at: Optional[pd.Timestamp] = None
 
-        # Dashboard refresh counter
+        # Dashboard refresh counter + cached Dashboard instance (recreating
+        # it every refresh resets the session uptime to 00:00:00)
         self._bar_count = 0
+        self._dashboard = None
 
         # Signal-generation pause flag (toggled by /pause and /resume commands)
         self._signals_paused = False
@@ -1640,8 +1642,24 @@ class LiveTrader:
         """Write/update the dashboard; fall back gracefully if stub."""
         try:
             from monitoring.dashboard import Dashboard
-            dash = Dashboard(self.config)
+            if self._dashboard is None:
+                self._dashboard = Dashboard(self.config)
+            dash    = self._dashboard
             metrics = self.position_tracker.get_metrics()
+
+            # Regime panel (probability / stability / flicker) — set BEFORE
+            # update(), which renders the frame.
+            rs = self._current_regime_state
+            dash.update_regime(
+                name           = self._last_regime_name,
+                probability    = float(getattr(rs, "probability", 0.0) or 0.0),
+                stability_bars = int(getattr(rs, "consecutive_bars", 0) or 0),
+                flicker_count  = (
+                    int(self.hmm_engine.get_regime_flicker_rate())
+                    if self.hmm_engine is not None else 0
+                ),
+                flicker_window = int(self._hmm_cfg.get("flicker_window", 20)),
+            )
             dash.update(
                 regime     = self._last_regime_name,
                 nav        = metrics.total_nav,
