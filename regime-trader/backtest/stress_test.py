@@ -442,9 +442,12 @@ class StressTester:
             if self._circuit_breaker_fired(nav):
                 circuit_hits += 1
 
-            if verbose and (sim + 1) % 10 == 0:
+            # Progress heartbeat — always on: a 100-sim MC run takes ~30+
+            # minutes and without this line there is no way to tell how far
+            # along it is.
+            if (sim + 1) % 10 == 0:
                 logger.info(
-                    "  MC crash injection: sim %d/%d  max_dd_so_far=%.2f%%",
+                    "  MC crash injection: sim %d/%d  mean_max_dd_so_far=%.2f%%",
                     sim + 1, n_sims, float(np.mean(all_max_dds)) * 100,
                 )
 
