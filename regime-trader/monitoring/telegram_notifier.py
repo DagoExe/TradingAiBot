@@ -21,7 +21,11 @@ notify_signal               /positions — open positions with P&L per symbol
 notify_order_executed       /regime    — current HMM state + last 5 changes
 notify_circuit_breaker      /pause     — suspend signal generation
 notify_daily_summary        /resume    — re-enable signal generation
-notify_error
+notify_error                /dashboard — web dashboard URL + status summary
+
+The /dashboard command only needs the ``monitoring.web_dashboard`` config
+section and a stdlib HTTP probe — this module never imports FastAPI, so it
+works exactly the same whether or not the web dashboard is installed or up.
 """
 
 from __future__ import annotations
@@ -104,6 +108,9 @@ class TelegramNotifier:
         self._pause_callback:  Optional[Callable[[], None]]           = None
         self._resume_callback: Optional[Callable[[], None]]           = None
 
+        # monitoring.web_dashboard section — powers /dashboard
+        self._web_cfg: Dict[str, Any] = {}
+
         # Set by _run_application; used for cross-thread sends and stop
         self._loop:       Optional[asyncio.AbstractEventLoop] = None
         self._app         = None          # telegram.ext.Application
@@ -130,6 +137,18 @@ class TelegramNotifier:
     def set_state_callback(self, cb: Callable[[], Dict[str, Any]]) -> None:
         """Register the callable that returns current bot state for commands."""
         self._state_callback = cb
+
+    def set_web_dashboard_config(self, config: Optional[dict]) -> None:
+        """
+        Register settings.yaml so ``/dashboard`` can report the dashboard URL.
+
+        Accepts either the full settings dict or the ``web_dashboard`` section
+        itself.  No FastAPI import happens here or anywhere in this module.
+        """
+        cfg = config or {}
+        section = ((cfg.get("monitoring", {}) or {}).get("web_dashboard", {}) or {}) \
+            if "monitoring" in cfg else cfg
+        self._web_cfg = dict(section or {})
 
     def set_pause_callbacks(
         self,
@@ -401,6 +420,7 @@ class TelegramNotifier:
         app.add_handler(CommandHandler("status",    self._cmd_status))
         app.add_handler(CommandHandler("positions", self._cmd_positions))
         app.add_handler(CommandHandler("regime",    self._cmd_regime))
+        app.add_handler(CommandHandler("dashboard", self._cmd_dashboard))
         app.add_handler(CommandHandler("pause",     self._cmd_pause))
         app.add_handler(CommandHandler("resume",    self._cmd_resume))
 
@@ -423,6 +443,7 @@ class TelegramNotifier:
             "/status       — NAV, P&amp;L, regime, circuit breaker\n"
             "/positions    — open positions with P&amp;L per symbol\n"
             "/regime       — HMM regime + last 5 transitions\n"
+            "/dashboard    — web dashboard URL + status summary\n"
             "/pause        — suspend signal generation\n"
             "/resume       — re-enable signal generation\n"
             "/help         — this message",
@@ -434,7 +455,13 @@ class TelegramNotifier:
         if state is None:
             await update.message.reply_text("⚠️ Bot state not available yet.")
             return
+        await update.message.reply_text(
+            self._status_text(state), parse_mode="HTML"
+        )
 
+    @staticmethod
+    def _status_text(state: Dict[str, Any]) -> str:
+        """Render the /status body — shared with /dashboard."""
         nav      = float(state.get("nav",          0.0))
         pnl      = float(state.get("pnl_today",    0.0))
         pnl_pct  = float(state.get("pnl_pct",      0.0))
@@ -448,7 +475,7 @@ class TelegramNotifier:
         pnl_icon  = "🟢" if pnl >= 0 else "🔴"
         pause_tag = "\n⏸ <i>Signal generation is PAUSED</i>" if paused else ""
 
-        await update.message.reply_text(
+        return (
             f"📋 <b>Status</b>{pause_tag}\n\n"
             f"<pre>"
             f"{'NAV':<16} ${nav:>12,.2f}\n"
@@ -459,8 +486,7 @@ class TelegramNotifier:
             f"{'Trades Today':<16} {trades:>12}\n"
             f"{'Mode':<16} {_esc(mode):>12}\n"
             f"</pre>\n"
-            f"{pnl_icon} <i>{_ts_utc()}</i>",
-            parse_mode="HTML",
+            f"{pnl_icon} <i>{_ts_utc()}</i>"
         )
 
     async def _cmd_positions(self, update, context) -> None:
@@ -533,6 +559,45 @@ class TelegramNotifier:
             parse_mode="HTML",
         )
 
+    async def _cmd_dashboard(self, update, context) -> None:
+        """Web dashboard URL + the /status summary."""
+        if not bool(self._web_cfg.get("enabled", False)):
+            await update.message.reply_text(
+                "🖥 <b>Web dashboard</b>\n\n"
+                "Web dashboard non attiva — it is disabled in settings.yaml "
+                "(<code>monitoring.web_dashboard.enabled</code>).\n\n"
+                "Start it with <code>python main.py --web-dashboard</code>.",
+                parse_mode="HTML",
+            )
+            return
+
+        url       = self._dashboard_url()
+        reachable = self._probe_dashboard(url)
+        icon      = "🟢" if reachable else "🔴"
+        note      = (
+            "" if reachable else
+            "\n\n⚠️ <i>Web dashboard non attiva — nothing is answering at that "
+            "address. Start it with</i> <code>python main.py --web-dashboard</code>"
+        )
+        auth_note = (
+            "\n<i>Token required — append </i><code>?token=…</code><i> to the URL.</i>"
+            if self._dashboard_token_required() else ""
+        )
+
+        state   = self._safe_state()
+        summary = (
+            "\n\n" + self._status_text(state) if state is not None
+            else "\n\n⚠️ Bot state not available yet."
+        )
+
+        await update.message.reply_text(
+            f"🖥 <b>Web dashboard</b>  {icon}\n\n"
+            f"<a href=\"{_esc(url)}\">{_esc(url)}</a>{auth_note}{note}"
+            f"{summary}",
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+
     async def _cmd_pause(self, update, context) -> None:
         if self._pause_callback is None:
             await update.message.reply_text("⚠️ Pause callback not registered.")
@@ -566,6 +631,47 @@ class TelegramNotifier:
             )
 
     # ── Private — helpers ─────────────────────────────────────────────────────
+
+    def _dashboard_url(self) -> str:
+        """Browsable dashboard URL from config (public_url wins when set)."""
+        public = str(self._web_cfg.get("public_url", "") or "").strip()
+        if public:
+            return public.rstrip("/")
+        host = str(self._web_cfg.get("host", "127.0.0.1") or "127.0.0.1").strip()
+        port = self._web_cfg.get("port", 8899)
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            port = 8899
+        if host in ("0.0.0.0", "::", ""):
+            host = "127.0.0.1"          # wildcard binds are not browsable as-is
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"          # IPv6 literal
+        return f"http://{host}:{port}"
+
+    def _dashboard_token_required(self) -> bool:
+        return bool(
+            os.environ.get("DASHBOARD_AUTH_TOKEN", "").strip()
+            or str(self._web_cfg.get("auth_token", "") or "").strip()
+        )
+
+    @staticmethod
+    def _probe_dashboard(url: str, timeout: float = 2.0) -> bool:
+        """
+        True when something answers ``/healthz`` at *url*.
+
+        stdlib-only and never raises — /healthz needs no token, and any HTTP
+        response (including 503 for a stale snapshot) proves the process is up.
+        """
+        import urllib.error
+        import urllib.request
+        try:
+            with urllib.request.urlopen(url.rstrip("/") + "/healthz", timeout=timeout):
+                return True
+        except urllib.error.HTTPError:
+            return True                 # answered — just not "healthy"
+        except Exception:
+            return False
 
     def _safe_state(self) -> Optional[Dict[str, Any]]:
         if self._state_callback is None:

@@ -495,6 +495,7 @@ class LiveTrader:
         # ── Telegram: wire callbacks, start, send online message ─────────────
         self.telegram.set_state_callback(self._get_bot_state)
         self.telegram.set_pause_callbacks(self._pause_signals, self._resume_signals)
+        self.telegram.set_web_dashboard_config(self.config)
         self.telegram.start()
         self._telegram_notify_system_online()
         self.telegram.schedule_daily_summary(self._get_bot_state)

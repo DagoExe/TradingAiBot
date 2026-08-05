@@ -32,6 +32,12 @@ History log
   WD-17  Records older than the retention window are pruned
   WD-18  Corrupt lines are skipped by the reader
   WD-19  session_history filters on session_start, falling back to full log
+
+Telegram /dashboard
+  WD-20  URL resolution (public_url, wildcard host, bad port)
+  WD-21  Disabled dashboard → "web dashboard non attiva"
+  WD-22  Enabled + unreachable → URL plus a not-running warning
+  WD-23  The notifier never imports FastAPI
 """
 
 from __future__ import annotations
@@ -513,3 +519,155 @@ class TestHistoryLog:
     def test_missing_history_file_reads_empty(self, tmp_path):
         assert wd.read_history(tmp_path / "absent.jsonl") == []
         assert wd.prune_history(tmp_path / "absent.jsonl") == 0
+
+
+# ---------------------------------------------------------------------------
+# WD-20 … WD-23  Telegram /dashboard command
+# ---------------------------------------------------------------------------
+
+class _FakeMessage:
+    """Captures reply_text() calls from a command handler."""
+
+    def __init__(self) -> None:
+        self.replies: list = []
+
+    async def reply_text(self, text, **kwargs):
+        self.replies.append(text)
+
+
+class _FakeUpdate:
+    def __init__(self) -> None:
+        self.message = _FakeMessage()
+
+
+class TestTelegramDashboardCommand:
+
+    @pytest.fixture
+    def notifier(self):
+        from monitoring.telegram_notifier import TelegramNotifier
+        return TelegramNotifier()          # disabled (no token) — handlers still callable
+
+    def test_config_accepts_full_settings_or_section(self, notifier):
+        notifier.set_web_dashboard_config(
+            {"monitoring": {"web_dashboard": {"host": "127.0.0.1", "port": 8899}}}
+        )
+        assert notifier._dashboard_url() == "http://127.0.0.1:8899"
+
+        notifier.set_web_dashboard_config({"host": "127.0.0.1", "port": 9001})
+        assert notifier._dashboard_url() == "http://127.0.0.1:9001"
+
+    def test_url_resolution(self, notifier):
+        """WD-20."""
+        notifier.set_web_dashboard_config({"public_url": "https://bot.example.ts.net/"})
+        assert notifier._dashboard_url() == "https://bot.example.ts.net"
+
+        notifier.set_web_dashboard_config({"host": "0.0.0.0", "port": 8899})
+        assert notifier._dashboard_url() == "http://127.0.0.1:8899"
+
+        notifier.set_web_dashboard_config({"host": "127.0.0.1", "port": "not-a-port"})
+        assert notifier._dashboard_url() == "http://127.0.0.1:8899"
+
+    def test_token_requirement_detection(self, notifier, monkeypatch):
+        monkeypatch.delenv("DASHBOARD_AUTH_TOKEN", raising=False)
+        notifier.set_web_dashboard_config({"host": "127.0.0.1"})
+        assert notifier._dashboard_token_required() is False
+
+        notifier.set_web_dashboard_config({"host": "127.0.0.1", "auth_token": "abc"})
+        assert notifier._dashboard_token_required() is True
+
+        notifier.set_web_dashboard_config({"host": "127.0.0.1"})
+        monkeypatch.setenv("DASHBOARD_AUTH_TOKEN", "from-env")
+        assert notifier._dashboard_token_required() is True
+
+    def test_probe_treats_any_http_answer_as_alive(self, notifier, monkeypatch):
+        """503 from /healthz still proves the dashboard process is running."""
+        import urllib.error
+        import urllib.request
+
+        def _raise_503(*_a, **_kw):
+            raise urllib.error.HTTPError("u", 503, "unhealthy", {}, None)
+
+        monkeypatch.setattr(urllib.request, "urlopen", _raise_503)
+        assert notifier._probe_dashboard("http://127.0.0.1:8899") is True
+
+        def _raise_conn(*_a, **_kw):
+            raise urllib.error.URLError("connection refused")
+
+        monkeypatch.setattr(urllib.request, "urlopen", _raise_conn)
+        assert notifier._probe_dashboard("http://127.0.0.1:8899") is False
+
+    def test_disabled_dashboard_replies_not_active(self, notifier):
+        """WD-21."""
+        import asyncio
+        notifier.set_web_dashboard_config({"enabled": False})
+        update = _FakeUpdate()
+        asyncio.run(notifier._cmd_dashboard(update, None))
+
+        assert len(update.message.replies) == 1
+        assert "non attiva" in update.message.replies[0]
+
+    def test_enabled_but_unreachable_reports_url_and_warning(self, notifier, monkeypatch):
+        """WD-22: the URL is still useful; the warning says it is not running."""
+        import asyncio
+        monkeypatch.setattr(notifier, "_probe_dashboard", lambda *_a, **_kw: False)
+        notifier.set_web_dashboard_config(
+            {"enabled": True, "host": "127.0.0.1", "port": 8899}
+        )
+        notifier.set_state_callback(lambda: {
+            "nav": 100_000.0, "pnl_today": -120.0, "pnl_pct": -0.0012,
+            "regime": "LOW_VOL_BULL", "cb_level": "NONE", "daily_trades": 2,
+            "mode": "PAPER", "signals_paused": False,
+        })
+        update = _FakeUpdate()
+        asyncio.run(notifier._cmd_dashboard(update, None))
+
+        reply = update.message.replies[0]
+        assert "http://127.0.0.1:8899" in reply
+        assert "non attiva" in reply
+        assert "LOW_VOL_BULL" in reply          # /status summary is reused
+
+    def test_reachable_dashboard_includes_status_summary(self, notifier, monkeypatch):
+        import asyncio
+        monkeypatch.setattr(notifier, "_probe_dashboard", lambda *_a, **_kw: True)
+        notifier.set_web_dashboard_config(
+            {"enabled": True, "host": "127.0.0.1", "port": 8899, "auth_token": "abc"}
+        )
+        notifier.set_state_callback(lambda: {
+            "nav": 100_000.0, "pnl_today": 250.0, "pnl_pct": 0.0025,
+            "regime": "MID_VOL_NEUTRAL", "cb_level": "NONE", "daily_trades": 5,
+            "mode": "DRY-RUN", "signals_paused": True,
+        })
+        update = _FakeUpdate()
+        asyncio.run(notifier._cmd_dashboard(update, None))
+
+        reply = update.message.replies[0]
+        assert "non attiva" not in reply
+        assert "?token=" in reply                # token hint when auth is on
+        assert "DRY-RUN" in reply and "PAUSED" in reply
+
+    def test_state_unavailable_still_reports_the_url(self, notifier, monkeypatch):
+        import asyncio
+        monkeypatch.setattr(notifier, "_probe_dashboard", lambda *_a, **_kw: True)
+        notifier.set_web_dashboard_config({"enabled": True})
+        update = _FakeUpdate()
+        asyncio.run(notifier._cmd_dashboard(update, None))
+
+        reply = update.message.replies[0]
+        assert "http://127.0.0.1:8899" in reply
+        assert "not available" in reply
+
+    def test_notifier_does_not_depend_on_fastapi(self):
+        """WD-23: /dashboard must work with the web stack uninstalled."""
+        import ast
+        import monitoring.telegram_notifier as tn
+
+        tree = ast.parse(Path(tn.__file__).read_text(encoding="utf-8"))
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(a.name.split(".")[0] for a in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module.split(".")[0])
+
+        assert "fastapi" not in imported
+        assert "uvicorn" not in imported
