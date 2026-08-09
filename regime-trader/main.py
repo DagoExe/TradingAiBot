@@ -72,6 +72,8 @@ logger: logging.Logger = logging.getLogger("regime-trader")
 # ─── Paths ────────────────────────────────────────────────────────────────────
 _MODELS_DIR      = ROOT / "models"
 _SNAPSHOT_PATH   = ROOT / "state_snapshot.json"
+_BARS_PATH       = ROOT / "state_bars.json"   # OHLC buffers for the web dashboard
+_BARS_KEEP       = 240          # bars per symbol exported to state_bars.json
 _HMM_MAX_AGE_DAYS = 7           # retrain if model file is older than this
 _BAR_BUFFER_SIZE  = 600         # rolling bars kept per symbol (>252 for features)
 _FEATURE_MIN_BARS = 252         # bars needed before HMM inference
@@ -183,6 +185,25 @@ def _save_snapshot(state: dict, path: Path = _SNAPSHOT_PATH) -> None:
         logger.debug("State snapshot saved → %s", path)
     except Exception as exc:
         logger.error("Failed to save state snapshot: %s", exc)
+
+
+def _save_bars(payload: dict, path: Path = _BARS_PATH) -> None:
+    """
+    Atomically write state_bars.json — the OHLC buffers for the web dashboard.
+
+    Kept OUT of state_snapshot.json on purpose: the snapshot is read on every
+    start-up for session recovery and must stay small, while this file is a
+    few hundred kB of chart data nothing else depends on.  Written without
+    indentation for the same reason.
+    """
+    tmp = path.with_suffix(".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, default=str)
+        tmp.replace(path)
+        logger.debug("Bar export saved → %s", path)
+    except Exception as exc:
+        logger.debug("Failed to save bar export: %s", exc)
 
 
 def _load_snapshot(path: Path = _SNAPSHOT_PATH) -> Optional[dict]:
@@ -1851,6 +1872,43 @@ class LiveTrader:
         }
         _save_snapshot(state)
         self._append_state_history(state)
+        self._save_bars_now()
+
+    def _save_bars_now(self) -> None:
+        """
+        Export the tail of every bar buffer to state_bars.json.
+
+        Feeds the web dashboard's OHLC candles.  Read-only over the buffers
+        and fully guarded: a failure here must never interrupt the loop.
+        """
+        try:
+            symbols: Dict[str, List[dict]] = {}
+            for sym, buf in self._bar_buffers.items():
+                rows = []
+                for bar in list(buf)[-_BARS_KEEP:]:
+                    try:
+                        rows.append({
+                            "timestamp": str(bar.get("timestamp")),
+                            "open":      float(bar.get("open",   0.0) or 0.0),
+                            "high":      float(bar.get("high",   0.0) or 0.0),
+                            "low":       float(bar.get("low",    0.0) or 0.0),
+                            "close":     float(bar.get("close",  0.0) or 0.0),
+                            "volume":    float(bar.get("volume", 0.0) or 0.0),
+                        })
+                    except (TypeError, ValueError):
+                        continue
+                if rows:
+                    symbols[str(sym)] = rows
+            if not symbols:
+                return
+            _save_bars({
+                "saved_at":  utcnow().isoformat(),
+                "timeframe": str(self._broker_cfg.get("timeframe", "1Day")),
+                "primary":   self.symbols[0] if self.symbols else None,
+                "symbols":   symbols,
+            })
+        except Exception as exc:
+            logger.debug("Bar export failed: %s", exc)
 
     def _flicker_count(self) -> int:
         try:

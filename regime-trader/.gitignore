@@ -41,6 +41,7 @@ data/cache/
 
 # Runtime state (machine-specific — never deploy or commit)
 state_snapshot.json
+state_bars.json
 trading_halted.lock
 
 # Docker override (local overrides only)
