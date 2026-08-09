@@ -5,9 +5,10 @@ Read-only web dashboard for regime-trader.
 
 Runs in a SEPARATE process from the trading loop (``python main.py
 --web-dashboard``) and never imports or touches trading state in-process:
-its only input is ``state_snapshot.json`` — written atomically by
-``LiveTrader._save_snapshot_now()`` — plus the append-only equity log at
-``logs/state_history.jsonl``.  If the trading loop dies the dashboard stays
+its only inputs are the files ``LiveTrader._save_snapshot_now()`` writes
+atomically: ``state_snapshot.json``, the OHLC export ``state_bars.json``, and
+the append-only equity log ``logs/state_history.jsonl``.
+If the trading loop dies the dashboard stays
 up (showing a stale-data banner); if the dashboard dies the trading loop is
 unaffected.
 
@@ -16,6 +17,7 @@ Endpoints
 GET /              Single self-contained HTML page (no build step, no CDN).
 GET /api/state     Enriched snapshot as JSON — also consumed by Telegram.
 GET /api/history   NAV / regime / circuit-breaker series for the equity curve.
+GET /api/bars      OHLC candles per symbol, from the loop's bar buffers.
 GET /healthz       200 when the snapshot is fresh (or the market is closed),
                    503 when the market is open and the snapshot is stale.
 
@@ -54,6 +56,7 @@ logger = logging.getLogger(__name__)
 # ─── Paths ────────────────────────────────────────────────────────────────────
 ROOT           = Path(__file__).resolve().parent.parent
 SNAPSHOT_PATH  = ROOT / "state_snapshot.json"
+BARS_PATH      = ROOT / "state_bars.json"
 HISTORY_PATH   = ROOT / "logs" / "state_history.jsonl"
 INDEX_PATH     = Path(__file__).resolve().parent / "web_static" / "index.html"
 
@@ -64,6 +67,7 @@ LOOPBACK_HOSTS    = {"127.0.0.1", "localhost", "::1"}
 STALE_AFTER_SECS  = 15 * 60      # /healthz threshold at market hours
 HISTORY_RETENTION_DAYS = 30
 HISTORY_MAX_POINTS     = 5000    # cap returned by /api/history
+BARS_MAX_POINTS        = 500     # cap returned by /api/bars
 _PRUNE_INTERVAL_SECS   = 3600.0  # at most one history rewrite per hour
 
 _ENV_TOKEN_VAR = "DASHBOARD_AUTH_TOKEN"
@@ -425,6 +429,91 @@ def health_status(
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# OHLC bars  (state_bars.json)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def load_bars(path: Path = BARS_PATH) -> Tuple[Optional[dict], Optional[str]]:
+    """
+    Read ``state_bars.json`` — the OHLC export written by the trading loop.
+
+    Same contract as :func:`load_snapshot`: ``(data, error)``, never raises.
+    A bot running an older build simply has no such file.
+    """
+    try:
+        if not Path(path).exists():
+            return None, "missing"
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None, "corrupt"
+    except OSError as exc:
+        logger.debug("Bar export unreadable (%s): %s", path, exc)
+        return None, "unreadable"
+    if not isinstance(data, dict) or not isinstance(data.get("symbols"), dict):
+        return None, "corrupt"
+    return data, None
+
+
+def build_bars_payload(
+    data: Optional[dict],
+    error: Optional[str] = None,
+    symbol: Optional[str] = None,
+    limit: int = BARS_MAX_POINTS,
+) -> dict:
+    """
+    Candles for one symbol plus the list of symbols the UI can switch between.
+
+    An unknown or omitted *symbol* falls back to the exporter's primary symbol,
+    then to the first one available — the page never has to guess.
+    """
+    if data is None:
+        return {
+            "available": False,
+            "error":     error or "missing",
+            "message":   {
+                "missing":    "No bar export yet — the trading bot writes it once bars arrive.",
+                "corrupt":    "Bar export is corrupt — waiting for the next write.",
+                "unreadable": "Bar export could not be read.",
+            }.get(error or "", "Bar export unavailable."),
+            "symbols":   [],
+            "symbol":    None,
+            "bars":      [],
+        }
+
+    all_symbols = sorted(str(s) for s in (data.get("symbols") or {}))
+    chosen = symbol if symbol in all_symbols else None
+    if chosen is None:
+        primary = data.get("primary")
+        chosen  = primary if primary in all_symbols else (all_symbols[0] if all_symbols else None)
+
+    rows: List[dict] = []
+    for bar in (data.get("symbols", {}).get(chosen) or []):
+        if not isinstance(bar, dict):
+            continue
+        rows.append({
+            "timestamp": str(bar.get("timestamp", "")),
+            "open":      _f(bar.get("open")),
+            "high":      _f(bar.get("high")),
+            "low":       _f(bar.get("low")),
+            "close":     _f(bar.get("close")),
+            "volume":    _f(bar.get("volume")),
+        })
+    if limit and limit > 0:
+        rows = rows[-limit:]
+
+    return {
+        "available":     bool(rows),
+        "error":         None if rows else "empty",
+        "saved_at":      data.get("saved_at"),
+        "timeframe":     str(data.get("timeframe") or ""),
+        "symbols":       all_symbols,
+        "symbol":        chosen,
+        "count":         len(rows),
+        "bars":          rows,
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # History log  (logs/state_history.jsonl)
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -600,6 +689,7 @@ def create_app(
     web_config: Optional[WebDashboardConfig] = None,
     snapshot_path: Path = SNAPSHOT_PATH,
     history_path:  Path = HISTORY_PATH,
+    bars_path:     Path = BARS_PATH,
 ):
     """
     Build the FastAPI application.
@@ -610,6 +700,7 @@ def create_app(
     web_config    : pre-resolved :class:`WebDashboardConfig`.
     snapshot_path : override for tests.
     history_path  : override for tests.
+    bars_path     : override for tests.
     """
     # NOTE: parameters of the route/dependency functions below are annotated
     # with builtins only.  This module uses `from __future__ import annotations`,
@@ -632,6 +723,7 @@ def create_app(
     app.state.web_config    = cfg
     app.state.snapshot_path = snapshot_path
     app.state.history_path  = history_path
+    app.state.bars_path     = bars_path
 
     def require_token(
         token: str = Query(default=""),
@@ -663,6 +755,14 @@ def create_app(
     def api_history(limit: int = Query(default=HISTORY_MAX_POINTS, ge=1, le=50000)) -> JSONResponse:
         snap, _ = load_snapshot(app.state.snapshot_path)
         return JSONResponse(session_history(snap, app.state.history_path, limit=limit))
+
+    @app.get("/api/bars", dependencies=[Depends(require_token)])
+    def api_bars(
+        symbol: str = Query(default=""),
+        limit:  int = Query(default=BARS_MAX_POINTS, ge=1, le=2000),
+    ) -> JSONResponse:
+        data, err = load_bars(app.state.bars_path)
+        return JSONResponse(build_bars_payload(data, err, symbol=symbol or None, limit=limit))
 
     @app.get("/healthz")
     def healthz() -> JSONResponse:

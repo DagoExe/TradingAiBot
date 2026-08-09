@@ -113,6 +113,19 @@
   .tag.risk   { color: var(--amber); }
   .tag.halt   { color: var(--red); }
 
+  /* ── Candles ────────────────────────────────────────────────────────── */
+  .cardhead { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; margin-bottom: 10px; }
+  .cardhead h2 { margin: 0; }
+  .cardhead .sub { margin-left: auto; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 4px; }
+  .tabs button {
+    font: inherit; font-size: 12px; padding: 2px 9px; border-radius: 5px; cursor: pointer;
+    color: var(--muted); background: var(--panel-2); border: 1px solid var(--line);
+  }
+  .tabs button:hover { color: var(--text); border-color: #33455a; }
+  .tabs button.on { color: var(--bg); background: var(--blue); border-color: var(--blue); font-weight: 700; }
+  #candles { height: auto; aspect-ratio: 1000 / 340; }
+
   .empty { color: var(--muted); font-size: 13px; padding: 10px 0; }
   .banner {
     grid-column: span 12; border: 1px solid var(--amber); color: var(--amber);
@@ -185,6 +198,16 @@
   <section class="card c7">
     <h2>Open positions</h2>
     <div id="positionsWrap"></div>
+  </section>
+
+  <!-- OHLC candles -->
+  <section class="card c12">
+    <div class="cardhead">
+      <h2>Price bars — OHLC</h2>
+      <div id="symTabs" class="tabs"></div>
+      <span id="barsMeta" class="sub">—</span>
+    </div>
+    <svg id="candles" viewBox="0 0 1000 340" aria-label="OHLC candles"></svg>
   </section>
 
   <!-- Events -->
@@ -346,6 +369,192 @@
       body + "</tbody></table>";
   }
 
+  // ── OHLC candles ───────────────────────────────────────────────────────
+  var SELECTED = null;      // symbol shown in the candle panel
+  var TABS_KEY = "";        // rebuild the tab row only when the universe changes
+  var POSITIONS = {};       // symbol → position row, for entry/stop overlays
+
+  function renderTabs(symbols) {
+    var key = symbols.join(",");
+    if (key === TABS_KEY) {
+      Array.prototype.forEach.call($("symTabs").children, function (b) {
+        b.className = b.dataset.sym === SELECTED ? "on" : "";
+      });
+      return;
+    }
+    TABS_KEY = key;
+    var box = $("symTabs");
+    box.innerHTML = "";
+    symbols.forEach(function (sym) {
+      var b = document.createElement("button");
+      b.textContent = sym;
+      b.dataset.sym = sym;
+      b.className = sym === SELECTED ? "on" : "";
+      b.addEventListener("click", function () {
+        SELECTED = sym;
+        renderTabs(symbols);
+        loadBars();
+      });
+      box.appendChild(b);
+    });
+  }
+
+  function svgEl(name, attrs) {
+    var el = document.createElementNS("http://www.w3.org/2000/svg", name);
+    for (var k in attrs) if (attrs[k] !== null && attrs[k] !== undefined) el.setAttribute(k, attrs[k]);
+    return el;
+  }
+
+  function candleMessage(msg) {
+    var svg = $("candles");
+    svg.innerHTML = "";
+    svg.appendChild(svgEl("text", {
+      x: 500, y: 170, fill: "#7f8ea3", "font-size": 14, "text-anchor": "middle"
+    })).textContent = msg;
+  }
+
+  function renderCandles(data) {
+    var svg = $("candles");
+    if (!data || !data.available || !data.bars || data.bars.length < 2) {
+      text($("barsMeta"), data && data.timeframe ? data.timeframe : "—");
+      candleMessage((data && data.message) || "No bars for this symbol yet.");
+      return;
+    }
+
+    var bars = data.bars;
+    var W = 1000, H = 340;
+    var L = 8, R = 66, T = 12;                 // right margin holds the price axis
+    var PH = 236;                              // price plot height
+    var VT = T + PH + 18, VH = 40;             // volume histogram band
+    var plotW = W - L - R;
+
+    var hi = -Infinity, lo = Infinity, maxVol = 0;
+    bars.forEach(function (b) {
+      if (b.high > hi) hi = b.high;
+      if (b.low < lo) lo = b.low;
+      if (b.volume > maxVol) maxVol = b.volume;
+    });
+
+    // Entry / stop overlays must stay inside the visible price range
+    var pos = POSITIONS[data.symbol];
+    if (pos) {
+      [pos.avg_entry_price, pos.stop_price].forEach(function (v) {
+        if (v && v > 0) { hi = Math.max(hi, v); lo = Math.min(lo, v); }
+      });
+    }
+    var span = (hi - lo) || Math.max(hi * 0.01, 1);
+    hi += span * 0.06; lo -= span * 0.06;
+
+    var n = bars.length;
+    var step = plotW / n;
+    var cw = Math.max(1, Math.min(14, step * 0.68));
+    var x = function (i) { return L + step * (i + 0.5); };
+    var y = function (v) { return T + PH - ((v - lo) / (hi - lo)) * PH; };
+
+    var frag = document.createDocumentFragment();
+
+    // Horizontal grid + price axis
+    for (var g = 0; g <= 4; g++) {
+      var price = lo + (hi - lo) * (g / 4);
+      var gy = y(price);
+      frag.appendChild(svgEl("line", {
+        x1: L, y1: gy, x2: W - R, y2: gy, stroke: "#223040",
+        "stroke-width": 1, "stroke-dasharray": g === 0 ? "" : "3 5",
+        "vector-effect": "non-scaling-stroke"
+      }));
+      var lbl = svgEl("text", {
+        x: W - R + 6, y: gy + 3.5, fill: "#7f8ea3", "font-size": 11
+      });
+      lbl.textContent = price.toFixed(2);
+      frag.appendChild(lbl);
+    }
+
+    // Volume histogram
+    bars.forEach(function (b, i) {
+      if (!maxVol) return;
+      var vh = Math.max(1, (b.volume / maxVol) * VH);
+      frag.appendChild(svgEl("rect", {
+        x: x(i) - cw / 2, y: VT + VH - vh, width: cw, height: vh,
+        fill: b.close >= b.open ? "#35d07f" : "#f2555a", opacity: .28
+      }));
+    });
+
+    // Candles
+    bars.forEach(function (b, i) {
+      var up = b.close >= b.open;
+      var colour = up ? "#35d07f" : "#f2555a";
+      var cx = x(i);
+      frag.appendChild(svgEl("line", {
+        x1: cx, y1: y(b.high), x2: cx, y2: y(b.low),
+        stroke: colour, "stroke-width": 1, "vector-effect": "non-scaling-stroke"
+      }));
+      var top = y(Math.max(b.open, b.close));
+      var bot = y(Math.min(b.open, b.close));
+      frag.appendChild(svgEl("rect", {
+        x: cx - cw / 2, y: top, width: cw, height: Math.max(1, bot - top),
+        fill: up ? "rgba(53,208,127,.55)" : "rgba(242,85,90,.55)",
+        stroke: colour, "stroke-width": 1, "vector-effect": "non-scaling-stroke"
+      }));
+    });
+
+    // Entry / stop overlays for an open position on this symbol
+    function overlay(value, colour, label) {
+      if (!value || value <= 0) return;
+      var ly = y(value);
+      frag.appendChild(svgEl("line", {
+        x1: L, y1: ly, x2: W - R, y2: ly, stroke: colour, "stroke-width": 1,
+        "stroke-dasharray": "5 4", "vector-effect": "non-scaling-stroke", opacity: .85
+      }));
+      var t = svgEl("text", { x: L + 4, y: ly - 4, fill: colour, "font-size": 10 });
+      t.textContent = label + " " + value.toFixed(2);
+      frag.appendChild(t);
+    }
+    if (pos) {
+      overlay(pos.avg_entry_price, "#4aa3ff", "entry");
+      overlay(pos.stop_price, "#e8b23a", "stop");
+    }
+
+    // Last close marker
+    var last = bars[n - 1];
+    var lastY = y(last.close);
+    var lastColour = last.close >= last.open ? "#35d07f" : "#f2555a";
+    frag.appendChild(svgEl("rect", {
+      x: W - R + 2, y: lastY - 8, width: R - 6, height: 16, rx: 3, fill: lastColour
+    }));
+    var lastLbl = svgEl("text", {
+      x: W - R + 6, y: lastY + 3.5, fill: "#0b0f14", "font-size": 11, "font-weight": 700
+    });
+    lastLbl.textContent = last.close.toFixed(2);
+    frag.appendChild(lastLbl);
+
+    // Time axis: first, middle, last
+    [0, Math.floor((n - 1) / 2), n - 1].forEach(function (i, k) {
+      var t = svgEl("text", {
+        x: x(i), y: H - 6, fill: "#7f8ea3", "font-size": 11,
+        "text-anchor": k === 0 ? "start" : k === 2 ? "end" : "middle"
+      });
+      t.textContent = clock(bars[i].timestamp).slice(0, 16);
+      frag.appendChild(t);
+    });
+
+    svg.innerHTML = "";
+    svg.appendChild(frag);
+
+    var chg = bars[0].close ? (last.close - bars[0].close) / bars[0].close : 0;
+    text($("barsMeta"),
+      data.timeframe + " · " + n + " bars · " + money(last.close) +
+      " (" + (chg >= 0 ? "+" : "") + pct(chg, 2) + " over window)");
+  }
+
+  function loadBars() {
+    var q = "/api/bars?limit=300" + (SELECTED ? "&symbol=" + encodeURIComponent(SELECTED) : "");
+    return api(q).then(function (data) {
+      if (data.symbol) SELECTED = data.symbol;
+      renderTabs(data.symbols || []);
+      renderCandles(data);
+    });
+  }
+
   // ── Events ─────────────────────────────────────────────────────────────
   function renderEvents(events) {
     var ul = $("events");
@@ -402,13 +611,23 @@
   function tick() {
     api("/api/state").then(function (s) {
       renderHeader(s);
-      if (!s.available) { blank(); return; }
+      if (!s.available) {
+        blank();
+        return loadBars();          // bars may exist even with no snapshot
+      }
       renderRegime(s.regime || {});
       renderPortfolio(s.portfolio || {});
       renderRisk(s.risk || {}, s.trading || { daily_trades: 0, max_daily_trades: 0 });
       renderPositions(s.positions || []);
       renderEvents(s.events || []);
-      return api("/api/history?limit=2000").then(function (h) { renderCurve(h.points || []); });
+
+      POSITIONS = {};
+      (s.positions || []).forEach(function (p) { POSITIONS[p.symbol] = p; });
+      if (SELECTED === null && s.positions && s.positions.length) SELECTED = s.positions[0].symbol;
+
+      return api("/api/history?limit=2000")
+        .then(function (h) { renderCurve(h.points || []); })
+        .then(loadBars);
     }).catch(function (err) {
       var b = $("banner");
       b.className = "banner err"; b.style.display = "";
