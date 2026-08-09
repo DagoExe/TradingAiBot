@@ -95,12 +95,13 @@ OHLCV bars (Alpaca REST / WebSocket)
                            Rate-limited: 1 alert per event type per 15 min.
          │
          ▼
-  state_snapshot.json      Atomic state write every 5 bars, plus one line
-  logs/state_history.jsonl appended to the 30-day equity log.
+  state_snapshot.json      Atomic writes every 5 bars: session state, the
+  state_bars.json          OHLC buffers, and one appended line in the
+  logs/state_history.jsonl 30-day equity log.
          │
          ▼
   Web dashboard            SEPARATE process (`--web-dashboard`) that only
-  monitoring/web_dashboard.py READS those two files — the trading loop and
+  monitoring/web_dashboard.py READS those files — the trading loop and
                            the web server can each die without the other.
 ```
 
@@ -144,7 +145,7 @@ regime-trader/
 │   ├── test_strategies.py     — strategy layer (88 tests)
 │   ├── test_risk.py           — risk manager (105 tests)
 │   ├── test_orders.py         — order executor + position tracker (43 tests)
-│   └── test_web_dashboard.py  — web dashboard API, auth, history (49 tests)
+│   └── test_web_dashboard.py  — web dashboard API, auth, bars, history (58 tests)
 └── main.py                    — CLI entry point
 ```
 
@@ -276,11 +277,13 @@ Four ways to watch the bot. They are independent — run any combination.
 |---|---|---|
 | Inline dashboard | `python main.py` | in-process, printed by the trading loop every 5 bars |
 | Terminal dashboard | `python main.py --dashboard` | polls `state_snapshot.json` every 3 s |
-| Web dashboard | `python main.py --web-dashboard` | reads `state_snapshot.json` + `logs/state_history.jsonl` |
+| Web dashboard | `python main.py --web-dashboard` | reads `state_snapshot.json`, `state_bars.json`, `logs/state_history.jsonl` |
 | Telegram | automatic when `TELEGRAM_*` is set | in-process callbacks (`/status`, `/dashboard`, …) |
 
-The trading loop writes `state_snapshot.json` atomically every 5 processed
-bars and appends one `{timestamp, nav, regime, cb_level}` line to
+Every 5 processed bars the trading loop writes three files atomically:
+`state_snapshot.json` (session state, kept small — it is also the recovery
+file), `state_bars.json` (last 240 OHLC bars per symbol, for the candle
+chart), and one appended `{timestamp, nav, regime, cb_level}` line in
 `logs/state_history.jsonl` (rotated to the last 30 days). Both dashboards are
 **read-only consumers** of those files, so neither can disturb trading.
 
@@ -300,11 +303,17 @@ with the daily / weekly / from-peak drawdown bars against their 3 % / 7 % /
 10 % limits, recent orders and regime changes, and a prominent
 DRY-RUN / PAPER / LIVE badge.
 
+It also plots **OHLC candles** per symbol — click a symbol tab to switch. The
+candles come from the same rolling bar buffers the HMM consumes, with a volume
+histogram underneath and dashed overlays for the entry price and stop of any
+open position on that symbol.
+
 | Endpoint | Purpose |
 |---|---|
 | `GET /` | the dashboard page (one static HTML file, no build step, no CDN) |
 | `GET /api/state` | enriched snapshot as JSON |
 | `GET /api/history` | NAV / regime / circuit-breaker series for the equity curve |
+| `GET /api/bars?symbol=SPY&limit=300` | OHLC candles for one symbol + the symbol list |
 | `GET /healthz` | `200` when the snapshot is fresh **or** the market is closed; `503` when the market is open and the snapshot is older than 15 minutes |
 
 ```bash
@@ -493,8 +502,8 @@ python -m pytest tests/test_orders.py::TestPaperTrading -v
 | `test_strategies.py` | 73 | All strategy classes, orchestrator, uncertainty mode |
 | `test_risk.py` | 105 | Circuit breaker, position sizing, correlation, orders |
 | `test_orders.py` | 43 + 6 skipped | Order executor, position tracker, paper trading |
-| `test_web_dashboard.py` | 49 | Snapshot parsing, auth, /healthz, history rotation |
-| **Total** | **336 + 6 skipped** | |
+| `test_web_dashboard.py` | 58 | Snapshot parsing, auth, /healthz, OHLC export, history rotation |
+| **Total** | **345 + 6 skipped** | |
 
 ---
 

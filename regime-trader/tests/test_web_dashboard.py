@@ -44,6 +44,12 @@ Snapshot round-trip (LiveTrader → file → dashboards)
   WD-25  The written snapshot renders identically in the web payload and in
          the Rich dashboard (--dashboard), and appends one history point
   WD-26  Snapshot writing survives a broken position tracker
+
+OHLC bars (state_bars.json → /api/bars)
+  WD-27  Missing / corrupt / malformed bar export is reported, not raised
+  WD-28  Symbol selection: explicit, primary fallback, unknown symbol
+  WD-29  /api/bars honours the token and returns candles + symbol list
+  WD-30  _save_bars_now() exports the tail of every non-empty bar buffer
 """
 
 from __future__ import annotations
@@ -759,21 +765,30 @@ class TestSnapshotRoundTrip:
         snap_path = tmp_path / "state_snapshot.json"
         hist_path = tmp_path / "state_history.jsonl"
 
+        bars_path = tmp_path / "state_bars.json"
+
         real_save = main_mod._save_snapshot
         monkeypatch.setattr(
             main_mod, "_save_snapshot",
             lambda state, path=None: real_save(state, snap_path),
+        )
+        real_save_bars = main_mod._save_bars
+        monkeypatch.setattr(
+            main_mod, "_save_bars",
+            lambda payload, path=None: real_save_bars(payload, bars_path),
         )
         real_append = wd.append_history
         monkeypatch.setattr(
             wd, "append_history",
             lambda record, **_kw: real_append(record, path=hist_path),
         )
-        return trader, snap_path, hist_path
+        return types.SimpleNamespace(
+            bot=trader, snap=snap_path, hist=hist_path, bars=bars_path,
+        )
 
     def test_snapshot_keeps_legacy_keys_and_adds_new_ones(self, trader):
         """WD-24: recovery and --dashboard must keep working unchanged."""
-        bot, snap_path, _ = trader
+        bot, snap_path = trader.bot, trader.snap
         bot._save_snapshot_now()
         snap = json.loads(snap_path.read_text(encoding="utf-8"))
 
@@ -803,7 +818,7 @@ class TestSnapshotRoundTrip:
 
     def test_web_payload_and_rich_dashboard_agree(self, trader):
         """WD-25: both consumers read the same snapshot into the same numbers."""
-        bot, snap_path, hist_path = trader
+        bot, snap_path, hist_path = trader.bot, trader.snap, trader.hist
         bot._save_snapshot_now()
 
         snap, err = wd.load_snapshot(snap_path)
@@ -845,7 +860,7 @@ class TestSnapshotRoundTrip:
 
     def test_snapshot_survives_a_broken_position_tracker(self, trader):
         """WD-26: monitoring must never be the thing that stops the bot."""
-        bot, snap_path, _ = trader
+        bot, snap_path = trader.bot, trader.snap
 
         def _boom(*_a, **_kw):
             raise RuntimeError("broker connection lost")
@@ -861,3 +876,178 @@ class TestSnapshotRoundTrip:
         # Falls back to the locally tracked equity baselines
         assert snap["drawdowns"]["daily_pct"] == pytest.approx(-1.0)
         assert wd.build_state_payload(snap, None)["available"] is True
+
+    def test_bar_export_round_trip(self, trader):
+        """WD-30: the buffers reach /api/bars through state_bars.json."""
+        bot = trader.bot
+        for i in range(300):
+            bot._bar_buffers["SPY"].append({
+                "symbol": "SPY", "timestamp": f"2026-01-01 00:00:00+00:00/{i}",
+                "open": 100.0 + i, "high": 101.0 + i, "low": 99.0 + i,
+                "close": 100.5 + i, "volume": 1_000 + i,
+            })
+        bot._bar_buffers["QQQ"].append({
+            "symbol": "QQQ", "timestamp": "2026-01-02 00:00:00+00:00",
+            "open": 400.0, "high": 402.0, "low": 399.0, "close": 401.0, "volume": 5_000,
+        })
+        bot._save_snapshot_now()
+
+        data, err = wd.load_bars(trader.bars)
+        assert err is None
+        assert data["timeframe"] == "1Day"
+        assert data["primary"] == "SPY"
+        assert set(data["symbols"]) == {"SPY", "QQQ"}
+
+        import main as main_mod
+        assert len(data["symbols"]["SPY"]) == main_mod._BARS_KEEP   # tail only
+        assert data["symbols"]["SPY"][-1]["close"] == 100.5 + 299
+
+        payload = wd.build_bars_payload(data, err)
+        assert payload["symbol"] == "SPY"                            # primary wins
+        assert payload["count"] == main_mod._BARS_KEEP
+        assert payload["bars"][-1]["high"] == 101.0 + 299
+
+        qqq = wd.build_bars_payload(data, err, symbol="QQQ")
+        assert qqq["symbol"] == "QQQ" and qqq["count"] == 1
+
+    def test_bar_export_skipped_when_buffers_are_empty(self, trader):
+        """No bars yet → no file, and the API says so instead of showing zeros."""
+        trader.bot._save_snapshot_now()
+        assert not trader.bars.exists()
+
+        data, err = wd.load_bars(trader.bars)
+        assert data is None and err == "missing"
+        payload = wd.build_bars_payload(data, err)
+        assert payload["available"] is False
+        assert payload["symbols"] == [] and payload["bars"] == []
+
+
+# ---------------------------------------------------------------------------
+# WD-27 … WD-29  OHLC bar export
+# ---------------------------------------------------------------------------
+
+def _bars_file(path: Path, **symbols) -> Path:
+    path.write_text(json.dumps({
+        "saved_at":  wd.utcnow().isoformat(),
+        "timeframe": "1Day",
+        "primary":   "SPY",
+        "symbols":   symbols,
+    }), encoding="utf-8")
+    return path
+
+
+def _ohlc(n: int, base: float = 100.0) -> list:
+    return [
+        {"timestamp": f"2026-01-{(i % 28) + 1:02d} 00:00:00+00:00",
+         "open": base + i, "high": base + i + 1, "low": base + i - 1,
+         "close": base + i + 0.5, "volume": 1_000 + i}
+        for i in range(n)
+    ]
+
+
+class TestBarExport:
+
+    def test_missing_and_corrupt_exports(self, tmp_path):
+        """WD-27."""
+        data, err = wd.load_bars(tmp_path / "absent.json")
+        assert data is None and err == "missing"
+
+        corrupt = tmp_path / "state_bars.json"
+        corrupt.write_text('{"symbols": {"SPY": [', encoding="utf-8")
+        data, err = wd.load_bars(corrupt)
+        assert data is None and err == "corrupt"
+
+        malformed = tmp_path / "malformed.json"
+        malformed.write_text('{"symbols": "not-a-dict"}', encoding="utf-8")
+        data, err = wd.load_bars(malformed)
+        assert data is None and err == "corrupt"
+
+        payload = wd.build_bars_payload(None, "missing")
+        assert payload["available"] is False
+        assert "No bar export yet" in payload["message"]
+
+    def test_symbol_selection(self, tmp_path):
+        """WD-28: explicit symbol, primary fallback, unknown symbol."""
+        path = _bars_file(tmp_path / "state_bars.json",
+                          SPY=_ohlc(5), QQQ=_ohlc(3, base=400.0))
+        data, err = wd.load_bars(path)
+
+        assert wd.build_bars_payload(data, err)["symbol"] == "SPY"          # primary
+        assert wd.build_bars_payload(data, err, symbol="QQQ")["symbol"] == "QQQ"
+        assert wd.build_bars_payload(data, err, symbol="ZZZZ")["symbol"] == "SPY"
+        assert wd.build_bars_payload(data, err)["symbols"] == ["QQQ", "SPY"]
+
+    def test_primary_absent_falls_back_to_first_symbol(self, tmp_path):
+        path = tmp_path / "state_bars.json"
+        path.write_text(json.dumps({
+            "timeframe": "5Min", "primary": "SPY", "symbols": {"AMD": _ohlc(2)},
+        }), encoding="utf-8")
+        data, err = wd.load_bars(path)
+        assert wd.build_bars_payload(data, err)["symbol"] == "AMD"
+
+    def test_limit_keeps_the_newest_candles(self, tmp_path):
+        path = _bars_file(tmp_path / "state_bars.json", SPY=_ohlc(50))
+        data, err = wd.load_bars(path)
+        payload = wd.build_bars_payload(data, err, limit=10)
+        assert payload["count"] == 10
+        assert payload["bars"][-1]["close"] == 100.0 + 49 + 0.5
+
+    def test_junk_values_are_coerced_not_raised(self, tmp_path):
+        """A malformed row must not blank the whole chart."""
+        path = _bars_file(tmp_path / "state_bars.json", SPY=[
+            {"timestamp": "2026-01-01 00:00:00+00:00", "open": "n/a", "high": None,
+             "low": float("nan"), "close": "101.5", "volume": ""},
+            "not-a-dict",
+        ])
+        data, err = wd.load_bars(path)
+        payload = wd.build_bars_payload(data, err)
+        assert payload["count"] == 1
+        row = payload["bars"][0]
+        assert row["open"] == 0.0 and row["high"] == 0.0 and row["low"] == 0.0
+        assert row["close"] == 101.5
+
+    def test_bars_endpoint(self, tmp_path):
+        """WD-29: served under the same auth rules as the other API routes."""
+        pytest.importorskip("fastapi", reason="FastAPI not installed")
+        from fastapi.testclient import TestClient
+
+        bars_path = _bars_file(tmp_path / "state_bars.json",
+                               SPY=_ohlc(30), QQQ=_ohlc(30, base=400.0))
+        snap_path = _write(tmp_path / "state_snapshot.json", _snapshot(wd.utcnow()))
+
+        def _client(token=""):
+            app = wd.create_app(
+                web_config    = wd.WebDashboardConfig(host="127.0.0.1", auth_token=token),
+                snapshot_path = snap_path,
+                history_path  = tmp_path / "state_history.jsonl",
+                bars_path     = bars_path,
+            )
+            return TestClient(app)
+
+        body = _client().get("/api/bars?limit=5").json()
+        assert body["available"] is True
+        assert body["symbol"] == "SPY" and body["symbols"] == ["QQQ", "SPY"]
+        assert body["count"] == 5
+        assert set(body["bars"][0]) == {
+            "timestamp", "open", "high", "low", "close", "volume",
+        }
+
+        assert _client().get("/api/bars?symbol=QQQ").json()["symbol"] == "QQQ"
+
+        secured = _client(token="s3cr3t")
+        assert secured.get("/api/bars").status_code == 401
+        assert secured.get("/api/bars?token=s3cr3t").status_code == 200
+
+    def test_bars_endpoint_without_export(self, tmp_path):
+        """The panel degrades to a message when the bot has written no bars."""
+        pytest.importorskip("fastapi", reason="FastAPI not installed")
+        from fastapi.testclient import TestClient
+
+        app = wd.create_app(
+            web_config    = wd.WebDashboardConfig(host="127.0.0.1"),
+            snapshot_path = tmp_path / "absent.json",
+            history_path  = tmp_path / "absent.jsonl",
+            bars_path     = tmp_path / "absent_bars.json",
+        )
+        body = TestClient(app).get("/api/bars").json()
+        assert body["available"] is False and body["error"] == "missing"
