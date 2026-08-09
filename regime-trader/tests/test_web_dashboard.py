@@ -50,6 +50,11 @@ OHLC bars (state_bars.json → /api/bars)
   WD-28  Symbol selection: explicit, primary fallback, unknown symbol
   WD-29  /api/bars honours the token and returns candles + symbol list
   WD-30  _save_bars_now() exports the tail of every non-empty bar buffer
+
+Feed staleness (LiveTrader._check_feed_health shares the market-hours gate)
+  WD-31  A stale gap during market hours warns once and clears the flag
+  WD-32  The same gap out of hours is ignored — no bar is expected
+  WD-33  The flag recovers once bars flow again inside market hours
 """
 
 from __future__ import annotations
@@ -1051,3 +1056,80 @@ class TestBarExport:
         )
         body = TestClient(app).get("/api/bars").json()
         assert body["available"] is False and body["error"] == "missing"
+
+
+# ---------------------------------------------------------------------------
+# WD-31 … WD-33  Feed staleness
+# ---------------------------------------------------------------------------
+
+class TestFeedHealth:
+    """
+    ``LiveTrader._check_feed_health`` and ``/healthz`` must agree on when a
+    silent feed is a problem.  Out of hours the REST poller keeps re-reading
+    the same unchanged daily bar and drops it as a duplicate, so no bar
+    reaches the pipeline and the wall-clock gap grows all night on a feed
+    that is perfectly healthy.
+    """
+
+    @pytest.fixture
+    def bot(self):
+        import main as main_mod
+        return main_mod.LiveTrader(
+            {"broker": {"paper_trading": True, "symbols": ["SPY"],
+                        "timeframe": "1Day"}},
+            dry_run=True,
+        )
+
+    @staticmethod
+    def _age(bot, seconds):
+        import pandas as pd
+        bot._last_bar_received_at = pd.Timestamp.now(tz="UTC") - pd.Timedelta(
+            seconds=seconds
+        )
+
+    def test_stale_during_market_hours_warns(self, bot, monkeypatch, caplog):
+        """WD-31: past the 15-minute daily threshold with the market open."""
+        import main as main_mod
+        monkeypatch.setattr(main_mod, "_is_market_hours", lambda: True)
+        self._age(bot, 1000)
+
+        with caplog.at_level("WARNING"):
+            bot._check_feed_health()
+        assert bot._feed_healthy is False
+        assert "Bar feed stale" in caplog.text
+
+        # Latched: the warning is not repeated every second.
+        caplog.clear()
+        bot._check_feed_health()
+        assert "Bar feed stale" not in caplog.text
+
+    def test_market_closed_is_never_stale(self, bot, monkeypatch, caplog):
+        """WD-32: the same gap out of hours must stay silent."""
+        import main as main_mod
+        monkeypatch.setattr(main_mod, "_is_market_hours", lambda: False)
+        self._age(bot, 86_400)
+
+        with caplog.at_level("WARNING"):
+            bot._check_feed_health()
+        assert bot._feed_healthy is True
+        assert "Bar feed stale" not in caplog.text
+
+    def test_feed_recovers(self, bot, monkeypatch, caplog):
+        """WD-33: a fresh bar inside market hours clears the flag."""
+        import main as main_mod
+        monkeypatch.setattr(main_mod, "_is_market_hours", lambda: True)
+        bot._feed_healthy = False
+        self._age(bot, 60)
+
+        with caplog.at_level("INFO"):
+            bot._check_feed_health()
+        assert bot._feed_healthy is True
+        assert "Bar feed resumed" in caplog.text
+
+    def test_helper_matches_the_dashboard(self, monkeypatch):
+        """The trading loop delegates to the dashboard's market-hours check."""
+        import main as main_mod
+        monkeypatch.setattr(wd, "is_market_hours", lambda *_a, **_kw: False)
+        assert main_mod._is_market_hours() is False
+        monkeypatch.setattr(wd, "is_market_hours", lambda *_a, **_kw: True)
+        assert main_mod._is_market_hours() is True

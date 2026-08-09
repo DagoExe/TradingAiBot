@@ -331,6 +331,23 @@ def _daily_bar_key(ts) -> pd.Timestamp:
     return pd.Timestamp(pd.Timestamp(ts).date())
 
 
+def _is_market_hours() -> bool:
+    """
+    True during the regular US-equities session (Mon–Fri 09:30–16:00 ET).
+
+    Delegates to the web dashboard's helper so the trading loop and
+    ``/healthz`` agree on when bars are expected.  Holidays are not modelled
+    there: a holiday just suppresses the stale-feed warning, never adds one.
+    Any import failure degrades to True — enforcing staleness is the safer
+    side of the trade.
+    """
+    try:
+        from monitoring.web_dashboard import is_market_hours
+    except Exception:                                   # pragma: no cover
+        return True
+    return is_market_hours()
+
+
 def _bars_for_symbol(bars: pd.DataFrame, symbol: str) -> pd.DataFrame:
     """Extract single-symbol DataFrame from multi-index or plain index."""
     if isinstance(bars.index, pd.MultiIndex):
@@ -1637,10 +1654,19 @@ class LiveTrader:
         look like ~12 h even while the 5-minute REST poller is delivering
         updates normally.
 
+        Staleness is only enforced during regular US-equities hours: out of
+        hours no bar is expected at all (the REST poller keeps seeing the same
+        unchanged daily bar and drops it as a duplicate), so the gap would grow
+        overnight and latch the flag on a feed that is perfectly healthy.  This
+        matches the web dashboard's ``/healthz``, which uses the same
+        market-hours gate.
+
         The flag is informational: stop-losses live broker-side, and signal
         generation resumes automatically with the next processed bar.
         """
         if self._last_bar_received_at is None:
+            return
+        if not _is_market_hours():
             return
         # 1Day bars arrive from the 5-minute REST poller → tolerate 3 missed
         # polls before declaring the feed stale; intraday keeps 5 minutes.
