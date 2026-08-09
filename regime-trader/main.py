@@ -451,6 +451,13 @@ class LiveTrader:
         # Signal-generation pause flag (toggled by /pause and /resume commands)
         self._signals_paused = False
 
+        # Dry-run position ledger — the broker never fills in dry-run, so the
+        # simulated book lives here purely to drive the same position alerts
+        # (opened / increased / reduced / closed with realised P&L) that real
+        # fills produce.  symbol → {qty, avg, opened_at, regime}
+        self._dry_book: Dict[str, dict] = {}
+        self._dry_realised_today: float = 0.0
+
         # Telegram notifier (optional — no-op if credentials absent)
         from monitoring.telegram_notifier import TelegramNotifier
         self.telegram = TelegramNotifier.from_env()
@@ -516,7 +523,7 @@ class LiveTrader:
         # ── Telegram: wire callbacks, start, send online message ─────────────
         self.telegram.set_state_callback(self._get_bot_state)
         self.telegram.set_pause_callbacks(self._pause_signals, self._resume_signals)
-        self.telegram.set_web_dashboard_config(self.config)
+        self.telegram.set_config(self.config)
         self.telegram.start()
         self._telegram_notify_system_online()
         self.telegram.schedule_daily_summary(self._get_bot_state)
@@ -624,6 +631,9 @@ class LiveTrader:
 
         self.market_data      = MarketData(self.alpaca_client, self.config)
         self.position_tracker = PositionTracker(self.alpaca_client, self.config)
+        # Position lifecycle → Telegram alerts + event ring buffer.  Registered
+        # here (not in _start_feeds) so REST-reconciled fills are covered too.
+        self.position_tracker.set_trade_event_callback(self._on_trade_event)
         # order_executor wired after risk_manager is ready (step 4)
 
     def _check_market_hours(self) -> None:
@@ -1415,7 +1425,14 @@ class LiveTrader:
                             price      = float(
                                 current_prices.get(rec.symbol, 0.0) or 0.0
                             ),
+                            dry_run    = self.dry_run,
                         )
+                        # Dry-run has no broker fills — mirror the position
+                        # lifecycle from the simulated book so the alerts match
+                        if self.dry_run:
+                            self._emit_dry_run_trade_event(
+                                rec, float(current_prices.get(rec.symbol, 0.0) or 0.0)
+                            )
                         # Tag position with regime at entry
                         self.position_tracker.set_regime_at_entry(
                             rec.symbol, self._last_regime_name
@@ -1525,6 +1542,7 @@ class LiveTrader:
         )
         self._current_session_date = bar_date
         self._daily_trades = 0
+        self._dry_realised_today = 0.0
         try:
             self.position_tracker.reset_daily_pnl()
             self.risk_manager.reset_daily_counters(bar_ts)
@@ -1730,6 +1748,111 @@ class LiveTrader:
             pass   # dashboard not yet implemented — silent
         except Exception as exc:
             logger.debug("Dashboard refresh error: %s", exc)
+
+    def _emit_dry_run_trade_event(self, rec, price: float) -> None:
+        """
+        Build the position lifecycle event for a SIMULATED fill.
+
+        Dry-run orders never reach the broker, so PositionTracker never sees a
+        fill and would emit nothing.  This keeps a minimal book (qty, average
+        entry, open time, entry regime) so ``--dry-run`` produces the same
+        opened / increased / reduced / closed alerts — with realised P&L — as a
+        paper session.  The book is local to alerting and never feeds risk.
+        """
+        from broker.position_tracker import (
+            TRADE_ADD, TRADE_CLOSE, TRADE_OPEN, TRADE_REDUCE, TradeEvent,
+        )
+
+        symbol = str(getattr(rec, "symbol", "") or "")
+        qty    = float(getattr(rec, "quantity", 0.0) or 0.0)
+        fill   = float(getattr(rec, "filled_avg_price", 0.0) or price or 0.0)
+        side   = str(getattr(rec, "side", "") or "").lower()
+        if not symbol or qty <= 0 or fill <= 0:
+            return
+
+        now      = utcnow()
+        realised = realised_pct = 0.0
+
+        if side == "buy":
+            pos = self._dry_book.get(symbol)
+            if pos:
+                total = pos["qty"] + qty
+                pos["avg"] = (pos["qty"] * pos["avg"] + qty * fill) / total
+                pos["qty"] = total
+                kind = TRADE_ADD
+            else:
+                pos = {
+                    "qty": qty, "avg": fill,
+                    "opened_at": now, "regime": self._last_regime_name,
+                }
+                self._dry_book[symbol] = pos
+                kind = TRADE_OPEN
+            remaining = pos["qty"]
+        else:
+            pos = self._dry_book.get(symbol)
+            if not pos:
+                return                      # nothing simulated to sell
+            qty          = min(qty, pos["qty"])
+            basis        = qty * pos["avg"]
+            realised     = (fill - pos["avg"]) * qty
+            realised_pct = realised / basis if basis > 0 else 0.0
+            self._dry_realised_today += realised
+            remaining = pos["qty"] - qty
+            if remaining <= 1e-6:
+                remaining = 0.0
+                kind = TRADE_CLOSE
+                self._dry_book.pop(symbol, None)
+            else:
+                kind = TRADE_REDUCE
+                pos["qty"] = remaining
+
+        opened_at = pos.get("opened_at") if isinstance(pos, dict) else None
+        self._on_trade_event(TradeEvent(
+            kind              = kind,
+            symbol            = symbol,
+            side              = side,
+            qty               = qty,
+            price             = fill,
+            notional          = qty * fill,
+            position_qty      = remaining,
+            avg_entry_price   = float(pos.get("avg", fill)),
+            realised_pl       = realised,
+            realised_pl_pct   = realised_pct,
+            realised_pl_today = self._dry_realised_today,
+            stop_price        = getattr(rec, "stop_price", None),
+            regime_at_entry   = pos.get("regime") if isinstance(pos, dict) else None,
+            holding_seconds   = (
+                (now - opened_at).total_seconds() if opened_at else 0.0
+            ),
+            timestamp         = now,
+        ))
+
+    def _on_trade_event(self, event) -> None:
+        """
+        PositionTracker lifecycle callback — one call per position-changing fill.
+
+        Pushes the Telegram alert (opened / increased / reduced / closed with
+        realised P&L) and records the same line in the operator event buffer,
+        so a stop that fires broker-side while the loop is idle still shows up
+        on both surfaces.  Never raises: this runs on the trade-update thread.
+        """
+        try:
+            kind   = str(getattr(event, "kind", "?"))
+            symbol = str(getattr(event, "symbol", "?"))
+            qty    = float(getattr(event, "qty",   0.0) or 0.0)
+            price  = float(getattr(event, "price", 0.0) or 0.0)
+            pnl    = float(getattr(event, "realised_pl", 0.0) or 0.0)
+
+            detail = f"{kind} {symbol} qty={qty:.4f} @ {price:,.2f}"
+            if kind in ("CLOSE", "REDUCE"):
+                pct = float(getattr(event, "realised_pl_pct", 0.0) or 0.0)
+                detail += f"  P&L {pnl:+,.2f} ({pct:+.2%})"
+            self._record_event("position", detail)
+            logger.info("POSITION %s", detail)
+
+            self.telegram.notify_trade_event(event, dry_run=self.dry_run)
+        except Exception as exc:
+            logger.error("Trade-event handling failed: %s", exc)
 
     def _record_event(self, kind: str, text: str) -> None:
         """Append an operator-visible event to the ring buffer (never raises)."""

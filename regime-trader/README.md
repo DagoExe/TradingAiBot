@@ -131,7 +131,8 @@ regime-trader/
 │   ├── web_dashboard.py       — browser dashboard + JSON API (FastAPI,
 │   │                            separate process, reads the snapshot only)
 │   ├── web_static/index.html  — the dashboard page (no build step, no CDN)
-│   ├── telegram_notifier.py   — Telegram notifications + commands
+│   ├── telegram_notifier.py   — Telegram alerts + commands + dashboard panel
+│   ├── telegram_charts.py     — equity / candle PNGs (matplotlib, optional)
 │   └── alerts.py              — multi-channel alert dispatcher
 ├── backtest/
 │   ├── backtester.py          — walk-forward engine, fill simulation;
@@ -278,7 +279,7 @@ Four ways to watch the bot. They are independent — run any combination.
 | Inline dashboard | `python main.py` | in-process, printed by the trading loop every 5 bars |
 | Terminal dashboard | `python main.py --dashboard` | polls `state_snapshot.json` every 3 s |
 | Web dashboard | `python main.py --web-dashboard` | reads `state_snapshot.json`, `state_bars.json`, `logs/state_history.jsonl` |
-| Telegram | automatic when `TELEGRAM_*` is set | in-process callbacks (`/status`, `/dashboard`, …) |
+| Telegram | automatic when `TELEGRAM_*` is set | in-process callbacks + the same state files as the web dashboard |
 
 Every 5 processed bars the trading loop writes three files atomically:
 `state_snapshot.json` (session state, kept small — it is also the recovery
@@ -383,20 +384,65 @@ URL so the Telegram `/dashboard` command reports the address you actually use.
 
 ### Telegram
 
-With `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` set in `.env`:
+With `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` set in `.env` the bot is both
+an alert channel and a pocket-sized copy of the web dashboard.
+
+**Commands**
 
 | Command | Reply |
 |---|---|
+| `/dashboard` | dashboard panel — buttons switch the view in place |
 | `/status` | NAV, P&L, regime, circuit-breaker level, mode |
-| `/positions` | open positions with per-symbol P&L |
-| `/regime` | current HMM regime + last 5 transitions |
-| `/dashboard` | web dashboard URL + the `/status` summary |
+| `/positions` | open positions: qty, entry, price, P&L, stop, weight |
+| `/regime` | HMM regime, confidence, stability, last transitions |
+| `/risk` | daily / weekly / peak drawdown vs the halt limits |
+| `/chart` | session equity curve + NAV / P&L / regime / CB tiles |
+| `/candles SYM` | OHLC candles for one symbol (buttons switch symbol) |
+| `/events` | the trading loop's recent-event buffer |
 | `/pause` `/resume` | suspend / re-enable signal generation |
+| `/ping` `/help` | liveness check, command list |
 
-`/dashboard` reports whether the web dashboard is actually answering. If it is
-disabled in settings.yaml or not running, it replies *"web dashboard non
-attiva"* — the notifier never imports FastAPI, so Telegram works with the web
-stack uninstalled (and vice versa).
+Only `TELEGRAM_CHAT_ID` may drive the bot — commands from any other chat are
+refused and logged, so `/pause` is not reachable by anyone who finds the bot's
+@username.
+
+**Push alerts**
+
+| Event | Message |
+|---|---|
+| Bot start | mode, NAV, regime, HMM states, symbols, open positions |
+| Signal | symbol, direction, size % of NAV, leverage, regime, reason |
+| Order submitted | side, qty, type, price, notional, trade id |
+| **Position opened** | qty, entry price, notional, stop (and its % risk), regime |
+| **Position increased** | added qty, new quantity, new average entry |
+| **Position reduced** | partial exit: realised P&L in $ and %, shares left |
+| **Position closed** | 🟢 PROFIT / 🔴 LOSS, realised P&L $ and %, entry vs exit, holding time, realised total for the day |
+| Regime change | transition, probability, confirmed / pending |
+| Circuit breaker | level, reason, NAV, what is being done |
+| Daily summary | 16:05 ET recap + the dashboard image |
+| Crash | exception type, message, traceback head |
+
+Position alerts are driven by *fills*, not by orders, so a stop that fires
+broker-side overnight is reported with its realised P&L just like a
+loop-initiated exit. In `--dry-run` the same alerts come from the simulated
+book, so the whole flow can be rehearsed without sending an order.
+
+**Panel and charts**
+
+`/dashboard` reads `state_snapshot.json`, `state_bars.json` and
+`logs/state_history.jsonl` — the same files as the browser page — so the panel
+works whether or not the web dashboard process is running, and shows the
+snapshot age (with a stale warning) instead of pretending to be live. It also
+reports whether the web dashboard is answering; when it is disabled in
+settings.yaml or down, it says *"web dashboard non attiva"* — the notifier
+never imports FastAPI, so Telegram works with the web stack uninstalled (and
+vice versa).
+
+Charts are PNG when `matplotlib` is installed and unicode sparklines otherwise;
+nothing else changes. Alert families, chart size and the daily-summary time are
+configured under `monitoring.telegram` in
+[`config/settings.yaml`](config/settings.yaml), and `enabled: false` there
+mutes the bot without editing `.env`.
 
 ---
 

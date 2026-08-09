@@ -185,3 +185,32 @@ monitoring:
     # Optional externally reachable URL (tunnel / reverse proxy) reported by
     # the Telegram /dashboard command.  Empty → http://<host>:<port>.
     public_url: ""
+
+  # Telegram bot — notifications + the /dashboard panel.  Credentials live in
+  # .env (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID); with either one missing the
+  # notifier stays silent and the trading loop is unaffected.
+  telegram:
+    # Master switch.  false mutes the bot without touching .env.
+    enabled: true
+
+    # Send PNG charts (equity curve, candles).  Requires matplotlib; without it
+    # the same views are sent as unicode sparklines.
+    charts: true
+
+    # Bars drawn in the candle chart / read per /candles request
+    chart_bars: 90
+
+    # Time of the automatic daily summary, in US Eastern (market) time
+    daily_summary_hour_et: 16
+    daily_summary_minute_et: 5
+
+    # Per-family push alert switches — every one defaults to true
+    alerts:
+      system:          true   # bot online
+      signals:         true   # a signal passed risk validation
+      orders:          true   # an order was submitted to the broker
+      positions:       true   # position opened / increased / reduced / closed
+      regime:          true   # HMM regime transitions
+      circuit_breaker: true   # drawdown halts
+      daily_summary:   true   # end-of-day recap
+      errors:          true   # crashes in the trading loop

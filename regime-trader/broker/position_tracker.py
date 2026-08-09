@@ -24,7 +24,10 @@ On every "fill" or "partial_fill" event from TradingStream:
 1. Update Position quantity, cost basis, and unrealised P&L.
 2. Call CircuitBreaker.update() with the new equity.
 3. Call the optional on_fill_callback(fill_data) supplied by the caller.
-4. Log the fill details at INFO level.
+4. Emit a :class:`TradeEvent` (OPEN / ADD / REDUCE / CLOSE) to the trade-event
+   callbacks — this is what drives the Telegram position alerts, and it is the
+   only place that knows the pre-fill cost basis needed for realised P&L.
+5. Log the fill details at INFO level.
 """
 
 from __future__ import annotations
@@ -118,6 +121,90 @@ class Position:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Trade events
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Position lifecycle kinds carried by TradeEvent.kind
+TRADE_OPEN   = "OPEN"      # flat → long
+TRADE_ADD    = "ADD"       # averaged into an existing long
+TRADE_REDUCE = "REDUCE"    # partial sell — some shares remain
+TRADE_CLOSE  = "CLOSE"     # last shares sold — position gone
+
+
+@dataclass
+class TradeEvent:
+    """
+    What a fill did to a position — the notification-level view of a trade.
+
+    Emitted by :meth:`PositionTracker.on_fill` *after* the position book has
+    been updated, but computed from the state captured *before* it: only the
+    tracker knows the pre-fill average entry price, so realised P&L cannot be
+    reconstructed by any downstream consumer.
+
+    Attributes
+    ----------
+    kind              : OPEN | ADD | REDUCE | CLOSE.
+    symbol            : Trading symbol.
+    side              : "buy" | "sell" — the side of the fill itself.
+    qty               : Shares in THIS fill (incremental, never cumulative).
+    price             : Fill price for this increment.
+    notional          : qty × price.
+    position_qty      : Shares held after the fill (0.0 after a CLOSE).
+    avg_entry_price   : Cost basis after a buy; the closed basis after a sell.
+    realised_pl       : Realised P&L of this fill (sells only; 0.0 on buys).
+    realised_pl_pct   : realised_pl / cost basis of the shares sold.
+    realised_pl_today : Session realised P&L after this fill.
+    stop_price        : Tracked stop at the time of the event, when known.
+    regime_at_entry   : HMM regime label recorded when the position was opened.
+    holding_bars      : Bars held at the time of the event.
+    holding_seconds   : Wall-clock seconds since entry_time (None if unknown).
+    timestamp         : UTC time the event was built.
+    """
+
+    kind:              str
+    symbol:            str
+    side:              str
+    qty:               float
+    price:             float
+    notional:          float
+    position_qty:      float = 0.0
+    avg_entry_price:   float = 0.0
+    realised_pl:       float = 0.0
+    realised_pl_pct:   float = 0.0
+    realised_pl_today: float = 0.0
+    stop_price:        Optional[float] = None
+    regime_at_entry:   Optional[str]   = None
+    holding_bars:      int             = 0
+    holding_seconds:   Optional[float] = None
+    timestamp:         datetime.datetime = field(default_factory=utcnow)
+
+    @property
+    def is_profit(self) -> bool:
+        """True when this fill realised money (meaningless on buys)."""
+        return self.realised_pl >= 0
+
+
+def _elapsed_seconds(
+    started: Optional[datetime.datetime],
+    now:     datetime.datetime,
+) -> Optional[float]:
+    """
+    Seconds between *started* and *now*, or None when *started* is unknown.
+
+    Tolerates a tz-aware ``entry_time`` (positions recovered from a snapshot
+    may carry one) against the naive-UTC clock used everywhere else.
+    """
+    if started is None:
+        return None
+    try:
+        if started.tzinfo is not None:
+            started = started.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+        return max(0.0, (now - started).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Portfolio metrics
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -171,6 +258,10 @@ class PositionTracker:
 
         # Fill event callbacks
         self._on_fill_callbacks: List[Callable[[dict], None]] = []
+
+        # Trade-event callbacks — called OUTSIDE the lock, one TradeEvent per
+        # fill that actually changed a position (see set_trade_event_callback).
+        self._trade_event_callbacks: List[Callable[[TradeEvent], None]] = []
 
         # Per-order fill progress: order_id → (cumulative_qty, cumulative_avg_price).
         # Alpaca's trade-update events report filled_qty/filled_avg_price as
@@ -535,6 +626,24 @@ class PositionTracker:
         self.client.subscribe_trade_updates(_handler)
         logger.info("PositionTracker: subscribed to fill events via TradingStream")
 
+    def set_trade_event_callback(
+        self,
+        callback: Callable[["TradeEvent"], None],
+    ) -> None:
+        """
+        Register a callable invoked with one :class:`TradeEvent` per fill that
+        changed a position (OPEN / ADD / REDUCE / CLOSE).
+
+        Unlike ``on_fill_callback``, this fires *outside* the tracker lock and
+        carries realised P&L, so a consumer (the Telegram notifier) can render
+        "position closed, +$412 (+2.1%)" without reaching back into the book —
+        by then the closed position no longer exists.
+
+        Callbacks are never allowed to break fill processing: exceptions are
+        logged and swallowed.
+        """
+        self._trade_event_callbacks.append(callback)
+
     def on_fill(self, fill_data: dict) -> None:
         """
         Update position state after a confirmed fill.
@@ -586,12 +695,25 @@ class PositionTracker:
                     for k in list(self._order_fill_progress)[:256]:
                         del self._order_fill_progress[k]
 
-            self._record_fill(sym, delta_qty, delta_price, side)
+            trade_event = self._record_fill(sym, delta_qty, delta_price, side)
 
         logger.info(
             "on_fill: %s  %s  qty=%.4f @ %.4f  (cum=%.4f)  event=%s",
             sym, side, delta_qty, delta_price, filled_qty, event,
         )
+
+        # Dispatched outside the lock: a consumer is free to call back into the
+        # tracker (e.g. get_metrics for a notification) without deadlocking.
+        if trade_event is not None:
+            self._emit_trade_event(trade_event)
+
+    def _emit_trade_event(self, event: "TradeEvent") -> None:
+        """Fan a TradeEvent out to the registered callbacks — never raises."""
+        for cb in self._trade_event_callbacks:
+            try:
+                cb(event)
+            except Exception as exc:
+                logger.error("Trade-event callback error: %s", exc)
 
     def set_stop_price(self, symbol: str, stop_price: float) -> None:
         """
@@ -674,7 +796,7 @@ class PositionTracker:
         qty_filled: float,
         fill_price: float,
         side:       str,
-    ) -> None:
+    ) -> Optional["TradeEvent"]:
         """
         Update position state and realised P&L after a confirmed fill.
 
@@ -686,8 +808,16 @@ class PositionTracker:
         qty_filled : float   Absolute filled quantity.
         fill_price : float
         side       : str     "buy" | "sell"
+
+        Returns
+        -------
+        TradeEvent | None
+            The lifecycle event this fill produced, for the caller to dispatch
+            *after* releasing the lock.  ``None`` when the fill changed nothing
+            (e.g. a sell for a symbol we do not hold).
         """
-        now = utcnow()
+        now   = utcnow()
+        event: Optional[TradeEvent] = None
 
         if side == "buy":
             existing = self._positions.get(symbol)
@@ -705,6 +835,21 @@ class PositionTracker:
                     existing.unrealised_pl / total_cost if total_cost > 0 else 0.0
                 )
                 existing.last_updated   = now
+                event = TradeEvent(
+                    kind            = TRADE_ADD,
+                    symbol          = symbol,
+                    side            = side,
+                    qty             = qty_filled,
+                    price           = fill_price,
+                    notional        = qty_filled * fill_price,
+                    position_qty    = existing.qty,
+                    avg_entry_price = existing.avg_entry_price,
+                    stop_price      = existing.stop_price,
+                    regime_at_entry = existing.regime_at_entry,
+                    holding_bars    = existing.holding_bars,
+                    holding_seconds = _elapsed_seconds(existing.entry_time, now),
+                    timestamp       = now,
+                )
             else:
                 # New position
                 market_val = qty_filled * fill_price
@@ -725,6 +870,18 @@ class PositionTracker:
                     current_regime    = None,
                     holding_bars      = 0,
                 )
+                event = TradeEvent(
+                    kind            = TRADE_OPEN,
+                    symbol          = symbol,
+                    side            = side,
+                    qty             = qty_filled,
+                    price           = fill_price,
+                    notional        = market_val,
+                    position_qty    = qty_filled,
+                    avg_entry_price = fill_price,
+                    holding_seconds = 0.0,
+                    timestamp       = now,
+                )
 
         elif side == "sell":
             existing = self._positions.get(symbol)
@@ -735,6 +892,15 @@ class PositionTracker:
                 realised = (fill_price - existing.avg_entry_price) * sold_qty
                 self._realised_pl_today += realised
 
+                sold_basis   = sold_qty * existing.avg_entry_price
+                realised_pct = realised / sold_basis if sold_basis > 0 else 0.0
+                # Snapshot the metadata now — a full close deletes the position
+                entry_price  = existing.avg_entry_price
+                entry_stop   = existing.stop_price
+                entry_regime = existing.regime_at_entry
+                held_bars    = existing.holding_bars
+                held_seconds = _elapsed_seconds(existing.entry_time, now)
+
                 remaining_qty = existing.qty - sold_qty
                 if remaining_qty <= 1e-6:
                     # Position fully closed
@@ -743,6 +909,7 @@ class PositionTracker:
                         "_record_fill: %s fully closed  realised_today=%.2f",
                         symbol, self._realised_pl_today,
                     )
+                    remaining_qty = 0.0
                 else:
                     existing.qty          = remaining_qty
                     existing.market_value = remaining_qty * fill_price
@@ -754,6 +921,27 @@ class PositionTracker:
                     )
                     existing.last_updated = now
 
+                event = TradeEvent(
+                    kind              = TRADE_CLOSE if remaining_qty <= 0 else TRADE_REDUCE,
+                    symbol            = symbol,
+                    side              = side,
+                    qty               = sold_qty,
+                    price             = fill_price,
+                    notional          = sold_qty * fill_price,
+                    position_qty      = remaining_qty,
+                    avg_entry_price   = entry_price,
+                    realised_pl       = realised,
+                    realised_pl_pct   = realised_pct,
+                    realised_pl_today = self._realised_pl_today,
+                    stop_price        = entry_stop,
+                    regime_at_entry   = entry_regime,
+                    holding_bars      = held_bars,
+                    holding_seconds   = held_seconds,
+                    timestamp         = now,
+                )
+
         # Recalculate running equity estimate
         long_mv      = sum(p.market_value for p in self._positions.values())
         self._equity = self._cash + long_mv
+
+        return event
