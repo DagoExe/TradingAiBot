@@ -201,27 +201,61 @@ class AlpacaClient:
         Returns
         -------
         list[dict]
-            Each dict has keys: symbol, qty, side, avg_entry_price,
-            current_price, market_value, unrealized_pl, unrealized_plpc.
+            Each dict has keys: symbol, qty, qty_available, side,
+            avg_entry_price, current_price, market_value, unrealized_pl,
+            unrealized_plpc.
         """
         self._ensure_connected()
         positions = self._with_retry(self._rest_client.get_all_positions)
         return [self._position_to_dict(p) for p in positions]
 
+    def get_position(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """
+        Return one open position as a plain dict, or None when flat.
+
+        The authoritative share count for a sell: ``qty_available`` excludes
+        shares Alpaca is holding against open orders, and selling more than
+        that is rejected outright.
+
+        Parameters
+        ----------
+        symbol : str
+
+        Returns
+        -------
+        dict | None   None when there is no open position for the symbol.
+        """
+        self._ensure_connected()
+        try:
+            pos = self._with_retry(self._rest_client.get_open_position, symbol)
+        except Exception as exc:
+            # alpaca-py raises (404) rather than returning None when flat
+            logger.debug("get_position: no open position for %s (%s)", symbol, exc)
+            return None
+        return self._position_to_dict(pos) if pos is not None else None
+
+    _ORDER_STATUS = {
+        "all":    QueryOrderStatus.ALL,
+        "open":   QueryOrderStatus.OPEN,
+        "closed": QueryOrderStatus.CLOSED,
+    }
+
     def get_order_history(
         self,
-        status: str = "all",
-        limit:  int = 100,
-        after:  Optional[str] = None,
+        status:  str = "all",
+        limit:   int = 100,
+        after:   Optional[str] = None,
+        symbols: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Return recent order history.
 
         Parameters
         ----------
-        status : str   "all" | "open" | "closed"
-        limit  : int
-        after  : str | None   ISO-8601 datetime lower bound.
+        status  : str   "all" | "open" | "closed"
+        limit   : int
+        after   : str | None   ISO-8601 datetime lower bound.
+        symbols : list[str] | None   Restrict to these symbols.
 
         Returns
         -------
@@ -229,9 +263,12 @@ class AlpacaClient:
         """
         self._ensure_connected()
         request = GetOrdersRequest(
-            status = QueryOrderStatus.ALL,
-            limit  = limit,
-            after  = pd.Timestamp(after) if after else None,
+            # `status` used to be ignored here (always QueryOrderStatus.ALL),
+            # so a caller asking for "open" silently got everything instead.
+            status  = self._ORDER_STATUS.get(status, QueryOrderStatus.ALL),
+            limit   = limit,
+            after   = pd.Timestamp(after) if after else None,
+            symbols = list(symbols) if symbols else None,
         )
         orders = self._with_retry(self._rest_client.get_orders, request)
         return [self._order_to_dict(o) for o in orders]
@@ -831,6 +868,9 @@ class AlpacaClient:
         return {
             "symbol":          str(pos.symbol),
             "qty":             float(pos.qty),
+            # Shares NOT held against an open order — the most a sell can ask
+            # for.  Older API responses omit it; fall back to the full qty.
+            "qty_available":   float(getattr(pos, "qty_available", None) or pos.qty),
             "side":            str(pos.side.value),
             "avg_entry_price": float(pos.avg_entry_price),
             "current_price":   float(pos.current_price  or 0),

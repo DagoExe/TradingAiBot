@@ -408,28 +408,54 @@ class TestOrderExecutorCancellation:
     def test_cancel_all_open_orders(
         self, order_executor, mock_alpaca_client
     ):
-        """cancel_all_open_orders() cancels every non-terminal order."""
+        """cancel_all_open_orders() cancels every open entry (buy) order,
+        asking the broker directly rather than the local cache."""
         oids = [str(uuid.uuid4()) for _ in range(3)]
-        for oid in oids:
-            order_executor._open_orders[oid] = OrderRecord(
-                order_id        = oid,
-                client_order_id = str(uuid.uuid4()),
-                symbol          = "SPY",
-                side            = "buy",
-                quantity        = 5.0,
-                order_type      = "limit",
-                limit_price     = 100.0,
-                time_in_force   = "day",
-                status          = OrderStatus.NEW,
-                submitted_at    = utcnow(),
-                trade_id        = str(uuid.uuid4()),
-            )
+        mock_alpaca_client.get_order_history.return_value = [
+            {"id": oid, "side": "buy"} for oid in oids
+        ]
         mock_alpaca_client.cancel_order.return_value = True
 
         cancelled = order_executor.cancel_all_open_orders()
 
-        assert len(cancelled) == 3
+        mock_alpaca_client.get_order_history.assert_called_once_with(
+            status="open", limit=500
+        )
+        assert sorted(cancelled) == sorted(oids)
         assert mock_alpaca_client.cancel_order.call_count == 3
+
+    def test_cancel_all_open_orders_spares_protective_sell_legs(
+        self, order_executor, mock_alpaca_client
+    ):
+        """A live 'sell' order is always a protective stop/take-profit leg for
+        this long-only bot — cancel_all_open_orders() must never touch it,
+        even if the local _open_orders cache is stale (measured 2026-09-09:
+        a stalled fill stream left long-filled entries looking 'open' locally,
+        and a cancel-by-local-cache approach reached the stops protecting
+        real positions)."""
+        entry_id, stop_id = str(uuid.uuid4()), str(uuid.uuid4())
+        mock_alpaca_client.get_order_history.return_value = [
+            {"id": entry_id, "side": "buy"},
+            {"id": stop_id, "side": "sell"},
+        ]
+        mock_alpaca_client.cancel_order.return_value = True
+
+        cancelled = order_executor.cancel_all_open_orders()
+
+        assert cancelled == [entry_id]
+        mock_alpaca_client.cancel_order.assert_called_once_with(entry_id)
+
+    def test_cancel_all_open_orders_broker_error_cancels_nothing(
+        self, order_executor, mock_alpaca_client
+    ):
+        """If the broker can't even be asked what's open, cancel nothing —
+        guessing from stale local state is the failure mode being fixed."""
+        mock_alpaca_client.get_order_history.side_effect = RuntimeError("timeout")
+
+        cancelled = order_executor.cancel_all_open_orders()
+
+        assert cancelled == []
+        mock_alpaca_client.cancel_order.assert_not_called()
 
     def test_cancel_already_filled_is_noop(
         self, order_executor, mock_alpaca_client
@@ -1322,6 +1348,198 @@ class TestMultiStopLegTracking:
         # Only the sell limit was submitted — no protective stop for qty 0
         assert mock_alpaca_client.submit_order.call_count == 1
         assert order_executor._stop_order_ids.get("SPY") in (None, [])
+
+    def test_reduction_sell_cancels_untracked_broker_stop_legs(
+        self, order_executor, mock_alpaca_client
+    ):
+        """Stops this process never tracked still hold the shares.
+
+        ``_stop_order_ids`` is in-memory only: a restart forgets every stop
+        the bot placed while the legs stay live at Alpaca, holding the shares
+        against any sell (measured 2026-09-10 — 537 'no tracked stop order'
+        warnings, nine positions the bot thought were unprotected).  The sell
+        path has to ask the broker what is open, not just its own memory.
+        """
+        assert not order_executor._stop_order_ids          # nothing tracked
+        mock_alpaca_client.get_order_history.return_value = [
+            {"id": "broker-stop", "side": "sell"},
+            {"id": "broker-entry", "side": "buy"},
+        ]
+        mock_alpaca_client.get_position.return_value = {
+            "qty": 100.0, "qty_available": 100.0,
+        }
+        mock_alpaca_client.cancel_order.return_value = True
+        mock_alpaca_client.submit_order.side_effect = [
+            _make_order_dict(order_id="sell-oid", side="sell"),
+            _make_order_dict(order_id="new-stop-oid", side="sell"),
+        ]
+
+        sig = _make_signal(position_size_pct=0.20, entry_price=100.0, stop_loss=95.0)
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor._SHARE_RELEASE_TIMEOUT", 0.0), \
+             patch("broker.order_executor.LimitOrderRequest", MagicMock()), \
+             patch("broker.order_executor.StopOrderRequest", MagicMock()), \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            records = order_executor.execute_signal(
+                signal            = sig,
+                current_prices    = {"SPY": 100.0},
+                current_positions = {"SPY": 10_000.0},
+                portfolio_nav     = 10_000.0,
+            )
+
+        assert records, "Sell order was not submitted"
+        cancelled = [c.args[0] for c in mock_alpaca_client.cancel_order.call_args_list]
+        assert "broker-stop" in cancelled
+        # The entry leg is not a protective stop and is none of this path's
+        # business — only the shares held against sells matter here.
+        assert "broker-entry" not in cancelled
+
+    def test_sell_qty_clamped_to_available_shares(
+        self, order_executor, mock_alpaca_client
+    ):
+        """Ask for more shares than are free and Alpaca rejects the lot."""
+        mock_alpaca_client.get_order_history.return_value = []
+        mock_alpaca_client.get_position.return_value = {
+            "qty": 100.0, "qty_available": 30.0,     # 70 still held by a stop
+        }
+        mock_alpaca_client.submit_order.side_effect = [
+            _make_order_dict(order_id="sell-oid", side="sell"),
+            _make_order_dict(order_id="new-stop-oid", side="sell"),
+        ]
+
+        limit_request = MagicMock()
+        sig = _make_signal(position_size_pct=0.20, entry_price=100.0, stop_loss=95.0)
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor._SHARE_RELEASE_TIMEOUT", 0.0), \
+             patch("broker.order_executor.LimitOrderRequest", limit_request), \
+             patch("broker.order_executor.StopOrderRequest", MagicMock()), \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            records = order_executor.execute_signal(
+                signal            = sig,
+                current_prices    = {"SPY": 100.0},
+                current_positions = {"SPY": 10_000.0},
+                portfolio_nav     = 10_000.0,
+            )
+
+        assert records, "Sell order was not submitted"
+        assert limit_request.call_args.kwargs["qty"] == 30.0   # 80 wanted, 30 free
+
+    def test_sell_skipped_when_no_shares_are_free(
+        self, order_executor, mock_alpaca_client
+    ):
+        """Zero available → submitting anything is a guaranteed rejection."""
+        mock_alpaca_client.get_order_history.return_value = []
+        mock_alpaca_client.get_position.return_value = {
+            "qty": 100.0, "qty_available": 0.0,
+        }
+
+        sig = _make_signal(position_size_pct=0.20, entry_price=100.0, stop_loss=95.0)
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor._SHARE_RELEASE_TIMEOUT", 0.0), \
+             patch("broker.order_executor.LimitOrderRequest", MagicMock()), \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            records = order_executor.execute_signal(
+                signal            = sig,
+                current_prices    = {"SPY": 100.0},
+                current_positions = {"SPY": 10_000.0},
+                portfolio_nav     = 10_000.0,
+            )
+
+        assert records == []
+        mock_alpaca_client.submit_order.assert_not_called()
+
+    def test_dust_remainder_is_folded_into_the_sell(
+        self, order_executor, mock_alpaca_client
+    ):
+        """A remainder too small to trade would never be sellable again."""
+        mock_alpaca_client.get_order_history.return_value = []
+        mock_alpaca_client.get_position.return_value = {
+            "qty": 100.0, "qty_available": 100.0,
+        }
+        mock_alpaca_client.submit_order.return_value = _make_order_dict(side="sell")
+
+        # 100 shares at $100; target 0.5% of $10,000 NAV = $50 → sell 99,
+        # leaving 1 share worth $100 — under the floor patched to $150 here.
+        limit_request = MagicMock()
+        sig = _make_signal(position_size_pct=0.005, entry_price=100.0, stop_loss=95.0)
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor._MIN_ORDER_USD", 150.0), \
+             patch("broker.order_executor._SHARE_RELEASE_TIMEOUT", 0.0), \
+             patch("broker.order_executor.LimitOrderRequest", limit_request), \
+             patch("broker.order_executor.StopOrderRequest", MagicMock()), \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            order_executor.execute_signal(
+                signal            = sig,
+                current_prices    = {"SPY": 100.0},
+                current_positions = {"SPY": 10_000.0},
+                portfolio_nav     = 10_000.0,
+            )
+
+        assert limit_request.call_args.kwargs["qty"] == 100.0     # whole position
+        assert mock_alpaca_client.submit_order.call_count == 1    # no re-protect
+
+    def test_sync_stop_orders_readopts_broker_legs(
+        self, order_executor, mock_alpaca_client
+    ):
+        """A restart forgets the legs; the broker still has them.
+
+        Until they are adopted back, modify_stop() has nothing to tighten and
+        every stop-state reader — the dashboard included — calls a protected
+        position unprotected.
+        """
+        mock_alpaca_client.get_order_history.return_value = [
+            {"id": "spy-stop", "symbol": "SPY", "side": "sell", "stop_price": 380.0},
+            {"id": "spy-tp",   "symbol": "SPY", "side": "sell", "stop_price": None},
+            {"id": "qqq-stop", "symbol": "QQQ", "side": "sell", "stop_price": 700.0},
+            {"id": "buy-1",    "symbol": "SPY", "side": "buy",  "stop_price": None},
+        ]
+
+        prices = order_executor.sync_stop_orders()
+
+        assert prices == {"SPY": 380.0, "QQQ": 700.0}
+        assert order_executor._stop_order_ids["SPY"] == ["spy-stop"]
+        assert order_executor._stop_order_ids["QQQ"] == ["qqq-stop"]
+
+    def test_sync_stop_orders_drops_legs_the_broker_no_longer_has(
+        self, order_executor, mock_alpaca_client
+    ):
+        """A filled or cancelled stop must not stay tracked as live."""
+        order_executor._stop_order_ids["SPY"] = ["dead-leg"]
+        mock_alpaca_client.get_order_history.return_value = []
+
+        prices = order_executor.sync_stop_orders()
+
+        assert prices == {}
+        assert "SPY" not in order_executor._stop_order_ids
+
+    def test_sync_stop_orders_keeps_state_on_broker_error(
+        self, order_executor, mock_alpaca_client
+    ):
+        """Unreachable broker → say nothing, forget nothing."""
+        order_executor._stop_order_ids["SPY"] = ["leg-1"]
+        mock_alpaca_client.get_order_history.side_effect = RuntimeError("timeout")
+
+        assert order_executor.sync_stop_orders() == {}
+        assert order_executor._stop_order_ids["SPY"] == ["leg-1"]
+
+    def test_free_shares_waits_for_the_cancel_to_settle(
+        self, order_executor, mock_alpaca_client
+    ):
+        """Cancelling a stop returns before Alpaca frees the shares."""
+        mock_alpaca_client.get_position.side_effect = [
+            {"qty": 100.0, "qty_available": 0.0},     # cancel still pending
+            {"qty": 100.0, "qty_available": 80.0},    # released
+        ]
+
+        with patch("broker.order_executor._SHARE_RELEASE_POLL", 0.0):
+            available = order_executor._free_shares("SPY", 80.0, wait=True)
+
+        assert available == 80.0
+        assert mock_alpaca_client.get_position.call_count == 2
 
 
 # ---------------------------------------------------------------------------

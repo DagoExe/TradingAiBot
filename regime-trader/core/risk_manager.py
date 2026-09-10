@@ -17,17 +17,33 @@ Architecture
 RiskManager.validate_signal(signal, portfolio_state) → RiskDecision
 
 Validation pipeline (in strict order):
-  1. Circuit-breaker level  →  HALT = unconditional rejection
-  2. Daily trade count      →  hard cap from settings.yaml
+  1. Circuit-breaker update →  always runs; may fire forced liquidation
+  2. FLAT direction         →  a close: approved, no further checks
   3. Stop-loss presence     →  every position MUST have one
   4. Position sizing        →  (NAV × 1%) / |entry - stop|
   5. Gap-risk cap           →  3× stop gap ≤ 2% portfolio overnight
   6. Leverage rules         →  1.25× only in low-vol, not under stress
-  7. Portfolio limits       →  exposure, single-position, sector, concurrent
-  8. Correlation check      →  60-day rolling vs existing positions
-  9. Order validation       →  buying power, bid-ask spread, duplicate guard
-  10. REDUCE scaling        →  ×0.50 when circuit breaker is in REDUCE mode
-  11. Minimum-size guard    →  $100 floor
+  7. Reduction test         →  target < value held  →  skip steps 8-13
+  8. Daily trade count      →  hard cap from settings.yaml
+  9. Halt lock file / circuit-breaker level  →  HALT = rejection
+  10. Portfolio limits      →  exposure, single-position, sector, concurrent
+  11. Correlation check     →  60-day rolling vs existing positions
+  12. Order validation      →  buying power, bid-ask spread, duplicate guard
+  13. REDUCE scaling        →  ×0.50 when circuit breaker is in REDUCE mode
+  14. Minimum-size guard    →  $100 floor (entries only)
+
+SELLS ARE NEVER GATED ON THE LIMITS THEY REPAIR
+-----------------------------------------------
+Steps 8-12 and 14 all exist to stop the bot TAKING risk, so they apply only
+to orders that add it.  An order whose target sits below the position already
+held is a sell, and a sell is how an over-limit portfolio gets back under the
+limits — gating it on being under them first is a deadlock.  That deadlock
+was real: measured 2026-09-10, the exposure check counted a reduction's
+target on top of the position it was shrinking and rejected it 1611 times,
+leaving nine positions at 3.4× gross with no way down.  When the portfolio is
+above max_exposure each held symbol's target is additionally trimmed to its
+pro-rata share of the cap, so the excess is actually sold off instead of
+settling just above the ceiling.
 
 Portfolio-level limits (from settings.yaml)
 --------------------------------------------
@@ -698,10 +714,15 @@ class RiskManager:
         """
         Gate function — the only path from a strategy Signal to a live order.
 
-        All ten validation steps are applied in strict priority order.
-        The first failure short-circuits and returns a rejected RiskDecision.
-        Modifications (size reductions, leverage caps) are accumulated and
-        applied to a copy of the signal.
+        The validation steps are applied in strict priority order (see the
+        module docstring).  The first failure short-circuits and returns a
+        rejected RiskDecision.  Modifications (size reductions, leverage caps)
+        are accumulated and applied to a copy of the signal.
+
+        Orders that shed risk — a FLAT close, or a target below the value
+        already held — skip the gates that exist to limit risk-TAKING, so a
+        position stays sellable even when the portfolio is over its limits,
+        out of buying power, or halted.
 
         Parameters
         ----------
@@ -716,26 +737,19 @@ class RiskManager:
 
         modifications: List[str] = []
 
-        # ── Step 0: Manual halt lock file ─────────────────────────────────────
-        if self._circuit_breaker.is_lock_file_present():
-            return self._reject(
-                signal,
-                RejectionReason.HALT_LOCK_FILE,
-                f"trading_halted.lock file present — delete manually to resume trading",
-            )
-
-        # ── Step 1: Circuit-breaker level ─────────────────────────────────────
+        # ── Step 1: Circuit-breaker update ────────────────────────────────────
+        # Ahead of every gate below, the manual lock file included (which used
+        # to short-circuit before it): this call is what feeds current equity
+        # to the breaker and fires the forced-liquidation callback, and both
+        # must keep happening while trading is otherwise blocked.
         cb_event = self._circuit_breaker.update(portfolio_state)
         cb_level = self._circuit_breaker.level
 
-        if self._circuit_breaker.is_halted:
-            return self._reject(
-                signal,
-                RejectionReason.CIRCUIT_BREAKER,
-                f"Circuit breaker ACTIVE ({cb_level.value}) — no new orders",
-            )
-
-        # ── Step 2: FLAT signals are always passed through after CB check ──────
+        # ── Step 2: FLAT closes a position — always allowed ───────────────────
+        # Deliberately ahead of the halt / lock-file gates: those exist to stop
+        # the bot TAKING risk.  Refusing an exit while halted is how a position
+        # becomes impossible to get out of exactly when getting out is the
+        # whole point of the halt.
         if signal.direction == Direction.FLAT:
             return RiskDecision(
                 approved         = True,
@@ -744,14 +758,6 @@ class RiskManager:
                 rejection_code   = None,
                 modifications    = ["FLAT direction — position close, no sizing checks"],
                 risk_metrics     = {"circuit_breaker_level": cb_level.value},
-            )
-
-        # ── Step 3: Daily trade count ─────────────────────────────────────────
-        if portfolio_state.daily_trades_count >= self._max_daily_trades:
-            return self._reject(
-                signal,
-                RejectionReason.DAILY_TRADE_LIMIT,
-                f"Daily trade limit reached ({self._max_daily_trades} trades/day)",
             )
 
         # ── Step 4: Stop-loss presence ────────────────────────────────────────
@@ -782,25 +788,70 @@ class RiskManager:
         leverage, lev_mods = self._compute_allowed_leverage(signal, portfolio_state)
         modifications.extend(lev_mods)
 
-        # ── Step 8: Portfolio limits ──────────────────────────────────────────
-        port_rejection = self._check_portfolio_limits(
+        # ── Step 7b: Does this order ADD risk, or shed it? ────────────────────
+        size_pct, is_reduction, reduce_mods = self._classify_reduction(
             signal, portfolio_state, size_pct, leverage
         )
-        if port_rejection:
-            return self._reject(signal, port_rejection[0], port_rejection[1])
+        modifications.extend(reduce_mods)
 
-        # ── Step 9: Correlation check ─────────────────────────────────────────
-        corr_rejection, size_pct, corr_mods = self._check_correlation(
-            signal, portfolio_state, size_pct
-        )
-        if corr_rejection:
-            return self._reject(signal, corr_rejection[0], corr_rejection[1])
-        modifications.extend(corr_mods)
+        if is_reduction:
+            # Every gate from here to step 12 rejects orders for ADDING risk.
+            # A target below what is already held is a SELL: running it through
+            # those gates is what left this bot at 3.4× gross with nine open
+            # positions and no way out — the exposure check counted the sell's
+            # target ON TOP of the position it was shrinking, rejected it as
+            # MAX_EXPOSURE_EXCEEDED (1611 times), and the position could never
+            # come down.  Sells are how exposure gets back under the limits, so
+            # they are not gated on being under them.
+            modifications.append(
+                "Risk-reducing order — entry gates skipped (this order sells)"
+            )
+        else:
+            # ── Step 3: Daily trade count ─────────────────────────────────────
+            if portfolio_state.daily_trades_count >= self._max_daily_trades:
+                return self._reject(
+                    signal,
+                    RejectionReason.DAILY_TRADE_LIMIT,
+                    f"Daily trade limit reached ({self._max_daily_trades} trades/day)",
+                )
 
-        # ── Step 10: Order validation (buying power, spread, duplicate) ───────
-        order_rejection = self._validate_order(signal, portfolio_state, size_pct, leverage)
-        if order_rejection:
-            return self._reject(signal, order_rejection[0], order_rejection[1])
+            # ── Step 3b: Manual halt lock file ────────────────────────────────
+            if self._circuit_breaker.is_lock_file_present():
+                return self._reject(
+                    signal,
+                    RejectionReason.HALT_LOCK_FILE,
+                    f"trading_halted.lock file present — delete manually to resume trading",
+                )
+
+            # ── Step 3c: Circuit-breaker level ────────────────────────────────
+            if self._circuit_breaker.is_halted:
+                return self._reject(
+                    signal,
+                    RejectionReason.CIRCUIT_BREAKER,
+                    f"Circuit breaker ACTIVE ({cb_level.value}) — no new orders",
+                )
+
+            # ── Step 8: Portfolio limits ──────────────────────────────────────
+            port_rejection = self._check_portfolio_limits(
+                signal, portfolio_state, size_pct, leverage
+            )
+            if port_rejection:
+                return self._reject(signal, port_rejection[0], port_rejection[1])
+
+            # ── Step 9: Correlation check ─────────────────────────────────────
+            corr_rejection, size_pct, corr_mods = self._check_correlation(
+                signal, portfolio_state, size_pct
+            )
+            if corr_rejection:
+                return self._reject(signal, corr_rejection[0], corr_rejection[1])
+            modifications.extend(corr_mods)
+
+            # ── Step 10: Order validation (buying power, spread, duplicate) ───
+            order_rejection = self._validate_order(
+                signal, portfolio_state, size_pct, leverage
+            )
+            if order_rejection:
+                return self._reject(signal, order_rejection[0], order_rejection[1])
 
         # ── Step 11: REDUCE scaling ───────────────────────────────────────────
         if self._circuit_breaker.is_reducing:
@@ -811,8 +862,11 @@ class RiskManager:
             )
 
         # ── Step 12: Minimum-size guard ───────────────────────────────────────
+        # Entries only.  On a reduction a target under the minimum is not a
+        # position too small to open — it is a position to close out entirely,
+        # and rejecting it here would strand the last tranche forever.
         position_value = size_pct * portfolio_state.equity
-        if position_value < self.MIN_POSITION_DOLLARS:
+        if not is_reduction and position_value < self.MIN_POSITION_DOLLARS:
             return self._reject(
                 signal,
                 RejectionReason.POSITION_TOO_SMALL,
@@ -842,15 +896,17 @@ class RiskManager:
 
         logger.info(
             "RISK APPROVED  symbol=%s  size_pct=%.2f%%  lev=%.2f×  "
-            "mods=%d  cb=%s",
+            "mods=%d  cb=%s%s",
             signal.symbol, size_pct * 100, leverage,
             len(modifications), cb_level.value,
+            "  (REDUCTION)" if is_reduction else "",
             extra={
                 "symbol":          signal.symbol,
                 "size_pct":        size_pct,
                 "leverage":        leverage,
                 "modifications":   modifications,
                 "cb_level":        cb_level.value,
+                "is_reduction":    is_reduction,
             },
         )
 
@@ -867,6 +923,7 @@ class RiskManager:
                 "cb_level":          cb_level.value,
                 "gross_exposure_pct": portfolio_state.gross_exposure_pct,
                 "n_open_positions":  portfolio_state.n_open_positions,
+                "is_reduction":      is_reduction,
             },
         )
 
@@ -1139,6 +1196,66 @@ class RiskManager:
 
     # ── Private — portfolio limits ────────────────────────────────────────────
 
+    def _classify_reduction(
+        self,
+        signal:          "Signal",
+        portfolio_state: PortfolioState,
+        size_pct:        float,
+        leverage:        float = 1.0,
+    ) -> Tuple[float, bool, List[str]]:
+        """
+        Decide whether this order sheds risk rather than adding it, and trim
+        its target when the portfolio is above the gross-exposure cap.
+
+        An order is a REDUCTION when the symbol is already held and the target
+        notional (size × leverage × equity) sits below the position's current
+        market value: the executor turns that delta into a sell.  Reductions
+        skip the entry gates in :meth:`validate_signal` — see the comment
+        there for why.
+
+        The over-cap trim exists because per-symbol targets alone never bring
+        a bloated portfolio back under the limit: nine positions each sized at
+        the 15 % single-position cap is 135 % gross, comfortably above the
+        80 % ceiling, and every one of those targets is individually legal.
+        Trimming each held symbol to its pro-rata share of the cap makes the
+        portfolio converge to the ceiling instead of parking above it.  It can
+        only ever lower a target, never raise one.
+
+        Returns
+        -------
+        (size_pct, is_reduction, modifications)
+        """
+        mods: List[str] = []
+        equity = portfolio_state.equity
+        if equity <= 0 or leverage <= 0:
+            return size_pct, False, mods
+
+        held       = portfolio_state.positions.get(signal.symbol)
+        held_value = (
+            float(held.current_value)
+            if held is not None and held.shares > 0
+            else 0.0
+        )
+        if held_value <= 0:
+            return size_pct, False, mods      # opening from flat — never a sell
+
+        target_value = size_pct * equity * leverage
+
+        cap_value = self._max_exposure * equity
+        if portfolio_state.gross_exposure > cap_value:
+            n_open     = max(portfolio_state.n_open_positions, 1)
+            fair_share = cap_value / n_open
+            if target_value > fair_share:
+                target_value = fair_share
+                size_pct     = fair_share / (equity * leverage)
+                mods.append(
+                    f"Portfolio at {portfolio_state.gross_exposure / equity:.0%} gross "
+                    f"(cap {self._max_exposure:.0%}) — target trimmed to the "
+                    f"${fair_share:,.0f} pro-rata share so the excess is sold down"
+                )
+
+        return size_pct, target_value < held_value, mods
+
     def _check_portfolio_limits(
         self,
         signal:          "Signal",
@@ -1187,8 +1304,16 @@ class RiskManager:
                 f"{self._max_single_position:.2%}",
             )
 
-        # Max gross exposure (current + new)
-        new_gross_pct = (portfolio_state.gross_exposure + new_value) / equity
+        # Max gross exposure (current − what this symbol already holds + new).
+        # The subtraction is what makes this a DELTA: `new_value` is a target,
+        # not an increment, so adding it on top of a position already open in
+        # the same symbol double-counts that position and reports an exposure
+        # the order would never actually produce.
+        held_value = (
+            existing_pos[signal.symbol].current_value
+            if signal.symbol in existing_pos else 0.0
+        )
+        new_gross_pct = (portfolio_state.gross_exposure - held_value + new_value) / equity
         if new_gross_pct > self._max_exposure:
             return (
                 RejectionReason.MAX_EXPOSURE_EXCEEDED,

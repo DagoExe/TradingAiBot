@@ -80,6 +80,9 @@ _FEATURE_MIN_BARS = 252         # bars needed before HMM inference
 _RETRAIN_DOW      = 0           # Monday = 0 (weekly retrain day)
 _SHUTDOWN_TIMEOUT = 15          # seconds to wait for clean shutdown
 _DASHBOARD_POLL   = 3.0         # seconds between dashboard file-watch refreshes
+_POSITION_SYNC_INTERVAL = 60    # seconds between forced broker reconciliations
+                                 # (backstop for a stalled fill WebSocket — see
+                                 # PositionTracker's module docstring)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -452,6 +455,18 @@ class LiveTrader:
         # reset of circuit breaker, trade counters and open-equity baselines.
         self._current_session_date: Optional[datetime.date] = None
 
+        # Excess-position close-out, worst unrealised P&L first.  Every live
+        # strategy emits LONG only, so the per-bar loop can shrink a position
+        # but never close one: a position over the concurrency cap otherwise
+        # sits there indefinitely, blocking new entries.
+        self._max_concurrent      = int(self._risk_cfg.get("max_concurrent", 5))
+        self._close_excess_by_pnl = bool(
+            self._risk_cfg.get("close_excess_by_pnl", True)
+        )
+        # Symbols whose close order is already in flight: the position stays
+        # visible until the fill lands, and re-sending would double-sell it.
+        self._closing: set = set()
+
         # Feed health
         self._feed_healthy = True
         self._last_bar_ts: Optional[pd.Timestamp] = None
@@ -459,6 +474,17 @@ class LiveTrader:
         # measured on this, not on the bar's own timestamp (a daily bar is
         # stamped at the start of its trading day).
         self._last_bar_received_at: Optional[pd.Timestamp] = None
+
+        # Last time PositionTracker.sync() ran. Fills normally arrive via the
+        # TradingStream WebSocket (subscribe_fills), updating state instantly —
+        # but that stream can subscribe without error and then deliver nothing
+        # (measured 2026-09-09: zero fill events for hours despite a clean
+        # subscription), leaving _positions silently stuck at whatever it was
+        # at startup. run() re-syncs from the broker on a fixed interval
+        # regardless of the WebSocket's health, so that gap can't go unnoticed
+        # again — this doesn't replace the WebSocket, it's the backstop for
+        # when it goes quiet without saying so.
+        self._last_position_sync: float = 0.0
 
         # Dashboard refresh counter + cached Dashboard instance (recreating
         # it every refresh resets the session uptime to 00:00:00)
@@ -554,6 +580,8 @@ class LiveTrader:
         )
 
         while not self._shutdown.is_set():
+            self._maybe_sync_positions()
+
             try:
                 bar = self._bar_queue.get(timeout=1.0)
             except queue.Empty:
@@ -570,6 +598,121 @@ class LiveTrader:
                 time.sleep(0.1)
 
         logger.info("Main loop exited cleanly.")
+
+    def _maybe_sync_positions(self) -> None:
+        """Reconcile positions with the broker every _POSITION_SYNC_INTERVAL s.
+
+        Independent of the fill WebSocket's health by design: that stream is
+        the fast path when it works, this is what notices when it silently
+        doesn't (see _POSITION_SYNC_INTERVAL's comment).
+        """
+        if self.position_tracker is None:
+            return
+        now = time.monotonic()
+        if now - self._last_position_sync < _POSITION_SYNC_INTERVAL:
+            return
+        self._last_position_sync = now
+        try:
+            self.position_tracker.sync()
+        except Exception:
+            logger.exception("Periodic position sync failed")
+
+        self._sync_stop_prices()
+        self._close_excess_positions()
+
+    def _sync_stop_prices(self) -> None:
+        """Re-adopt the broker's live stop legs and mirror their prices.
+
+        ``OrderExecutor._stop_order_ids`` is in-memory: a restart forgets
+        every stop the bot placed while the legs stay live at Alpaca.  Until
+        they are re-adopted ``modify_stop()`` has nothing to tighten and the
+        dashboard prints "stop —" for positions that are in fact protected,
+        which is the most misleading thing that panel can say.
+        """
+        if self.order_executor is None or self.position_tracker is None:
+            return
+        if self.dry_run:
+            return
+        try:
+            stops = self.order_executor.sync_stop_orders()
+        except Exception:
+            logger.exception("Stop-order sync failed")
+            return
+        for sym, stop_price in stops.items():
+            self.position_tracker.set_stop_price(sym, stop_price)
+
+    def _close_excess_positions(self) -> None:
+        """Close positions above ``max_concurrent``, worst P&L first.
+
+        Every live strategy emits LONG only, so nothing in the per-bar loop
+        ever closes a position — it can shrink one toward a target, and that
+        is all.  A position over the cap (a fill the WebSocket missed, a
+        manual trade, a re-entry storm) therefore stays open indefinitely and
+        blocks every new entry with MAX_CONCURRENT_POSITIONS.
+
+        Unrealised P&L picks the order: the deepest loser goes first.  Losers
+        are the positions the concurrency cap exists to limit, and closing a
+        winner to make room for an untested entry is the wrong trade.
+        """
+        if self.dry_run or not self._close_excess_by_pnl:
+            return
+        if self.order_executor is None or self.position_tracker is None:
+            return
+        if not _is_market_hours():
+            return      # a market close outside RTH just gets rejected
+
+        positions = {
+            sym: pos
+            for sym, pos in self.position_tracker.positions.items()
+            if pos.qty > 0
+        }
+        # Anything that has actually gone is no longer "in flight"
+        self._closing &= set(positions)
+
+        # Closes already in flight count toward the excess — their positions
+        # stay visible until the fill lands.
+        needed = len(positions) - self._max_concurrent - len(self._closing)
+        if needed <= 0:
+            return
+
+        ranked  = sorted(positions.values(), key=lambda p: p.unrealised_pl_pct)
+        targets = [p for p in ranked if p.symbol not in self._closing][:needed]
+
+        for pos in targets:
+            rec = self.order_executor.close_position(pos.symbol)
+            if rec is None:
+                # Retry this same symbol next cycle.  Falling through to the
+                # next-worst position instead would close something that was
+                # never selected — quite possibly a winner — because an
+                # unrelated symbol's close request failed.
+                logger.error(
+                    "Excess-position close FAILED for %s — still %d over the "
+                    "limit of %d, retrying next sync",
+                    pos.symbol, needed, self._max_concurrent,
+                )
+                continue
+
+            self._closing.add(pos.symbol)
+            logger.warning(
+                "Excess position closed: %s  qty=%.4f  P&L=%.2f%%  "
+                "(%d open > max_concurrent %d)",
+                pos.symbol, pos.qty, pos.unrealised_pl_pct * 100,
+                len(positions), self._max_concurrent,
+            )
+            self._record_event(
+                "order",
+                f"close {pos.symbol} qty={pos.qty:.4f} "
+                f"P&L={pos.unrealised_pl_pct * 100:+.2f}% (over position limit)",
+            )
+            self.telegram.notify_order_executed(
+                symbol     = pos.symbol,
+                side       = "sell",
+                quantity   = float(pos.qty),
+                order_type = "market",
+                trade_id   = str(rec.trade_id),
+                price      = float(pos.current_price or 0.0),
+                dry_run    = self.dry_run,
+            )
 
     # ── Shutdown ──────────────────────────────────────────────────────────────
 

@@ -446,14 +446,163 @@ class TestFlatSignals:
         assert dec.modified_signal is not None
         assert dec.modified_signal.direction == Direction.FLAT
 
-    def test_flat_rejected_if_cb_halted(self, rm):
-        """FLAT signals still blocked if circuit breaker is halted."""
+    def test_flat_approved_while_cb_halted(self, rm):
+        """A halt must not trap a position.
+
+        This assertion used to read the other way — FLAT rejected while
+        halted — which made the one order that reduces risk the one order the
+        breaker refused.  The halt exists to stop the bot opening trades, and
+        HALT_DAILY's own documented action is 'close ALL positions'; refusing
+        the close is the opposite of that.
+        """
         state = _make_portfolio_state(daily_pnl=-0.04)
         rm.circuit_breaker.update(state)
+        assert rm.circuit_breaker.is_halted
 
         sig = _make_signal(direction=Direction.FLAT)
         dec = rm.validate_signal(sig, state)
+        assert dec.approved
+
+    def test_long_still_rejected_if_cb_halted(self, rm):
+        """The halt keeps blocking orders that ADD risk."""
+        state = _make_portfolio_state(daily_pnl=-0.04)
+        rm.circuit_breaker.update(state)
+
+        dec = rm.validate_signal(_make_signal(direction=Direction.LONG), state)
         assert not dec.approved
+        assert dec.rejection_code == RejectionReason.CIRCUIT_BREAKER
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Risk-reducing orders — a sell is never gated on the limits it repairs
+# ─────────────────────────────────────────────────────────────────────────────
+
+_OVER_EXPOSED_SYMBOLS = [
+    "SPY", "QQQ", "AAPL", "MSFT", "AMZN", "GOOGL", "NVDA", "META", "AMD",
+]
+
+
+def _over_exposed_state(**kwargs) -> PortfolioState:
+    """The 2026-09-10 live shape: nine positions, ~3.4× gross, cash exhausted.
+
+    Every LONG signal in that state was rejected MAX_EXPOSURE_EXCEEDED, which
+    is correct for an entry and fatal for the sells that were the only way
+    back under the cap.
+    """
+    positions = {
+        sym: _make_position(sym, shares=95.0, current_price=400.0)   # $38k each
+        for sym in _OVER_EXPOSED_SYMBOLS
+    }
+    kwargs.setdefault("positions", positions)
+    kwargs.setdefault("cash", -234_000.0)
+    kwargs.setdefault("buying_power", 0.0)
+    return _make_portfolio_state(**kwargs)
+
+
+class TestRiskReducingOrders:
+    def test_reduction_approved_while_over_exposure_cap(self, rm):
+        """A target below the position held is a sell — approve it at 3.4× gross."""
+        state = _over_exposed_state()
+        assert state.gross_exposure_pct > 3.0
+
+        dec = rm.validate_signal(_make_signal(symbol="SPY"), state)
+
+        assert dec.approved, dec.rejection_reason
+        assert dec.risk_metrics["is_reduction"] is True
+        target = (
+            dec.modified_signal.position_size_pct
+            * state.equity
+            * dec.modified_signal.leverage
+        )
+        assert target < state.positions["SPY"].current_value
+
+    def test_entry_still_rejected_while_over_exposure_cap(self, rm):
+        """The same state must still refuse to OPEN anything new."""
+        state = _over_exposed_state()
+
+        dec = rm.validate_signal(_make_signal(symbol="TSLA"), state)
+
+        assert not dec.approved
+        assert dec.rejection_code in (
+            RejectionReason.MAX_EXPOSURE_EXCEEDED,
+            RejectionReason.MAX_CONCURRENT_POSITIONS,
+        )
+
+    def test_reduction_approved_with_no_buying_power(self, rm):
+        """Selling consumes no buying power — running out can't block an exit."""
+        state = _over_exposed_state(buying_power=0.0)
+
+        dec = rm.validate_signal(_make_signal(symbol="SPY"), state)
+
+        assert dec.approved, dec.rejection_reason
+
+    def test_reduction_approved_past_daily_trade_limit(self, rm):
+        state = _over_exposed_state(daily_trades_count=20)
+
+        dec = rm.validate_signal(_make_signal(symbol="SPY"), state)
+
+        assert dec.approved, dec.rejection_reason
+
+    def test_reduction_approved_while_cb_halted(self, rm):
+        state = _over_exposed_state(daily_pnl=-0.04)
+        rm.circuit_breaker.update(state)
+        assert rm.circuit_breaker.is_halted
+
+        dec = rm.validate_signal(_make_signal(symbol="SPY"), state)
+
+        assert dec.approved, dec.rejection_reason
+
+    def test_over_cap_target_trimmed_to_pro_rata_share(self, rm):
+        """Per-symbol caps alone leave the portfolio parked above the ceiling.
+
+        Nine positions each sized at the 15 % single-position cap is 135 %
+        gross — every target individually legal, the portfolio still over the
+        80 % limit.  Over the cap each target is trimmed to its pro-rata share
+        so the excess actually gets sold.
+        """
+        state      = _over_exposed_state()
+        fair_share = 0.80 * state.equity / len(_OVER_EXPOSED_SYMBOLS)
+
+        dec = rm.validate_signal(_make_signal(symbol="SPY"), state)
+
+        assert dec.approved, dec.rejection_reason
+        target = (
+            dec.modified_signal.position_size_pct
+            * state.equity
+            * dec.modified_signal.leverage
+        )
+        assert target == pytest.approx(fair_share, rel=1e-3)
+
+    def test_reduction_below_minimum_size_still_approved(self, rm):
+        """A target under the $100 floor is a close-out, not a too-small entry."""
+        state = _make_portfolio_state(
+            equity    = 100_000.0,
+            positions = {"SPY": _make_position("SPY", shares=1.0, current_price=400.0)},
+        )
+        # A 0.05 % target = $50, below MIN_POSITION_DOLLARS
+        sig = _make_signal(symbol="SPY", position_size_pct=0.0005)
+
+        dec = rm.validate_signal(sig, state)
+
+        assert dec.approved, dec.rejection_reason
+        assert dec.risk_metrics["is_reduction"] is True
+
+    def test_exposure_check_measures_delta_not_target(self, rm):
+        """_check_portfolio_limits must not count a held position twice.
+
+        SPY held at 70 % of NAV, target 15 %: the order SELLS 55 %, but the
+        old arithmetic reported it as 85 % gross and rejected it.
+        """
+        state = _make_portfolio_state(
+            equity    = 100_000.0,
+            positions = {"SPY": _make_position("SPY", shares=175.0, current_price=400.0)},
+        )
+
+        rejection = rm._check_portfolio_limits(
+            _make_signal(symbol="SPY"), state, size_pct=0.15, leverage=1.0
+        )
+
+        assert rejection is None
 
 
 # ─────────────────────────────────────────────────────────────────────────────

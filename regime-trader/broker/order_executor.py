@@ -20,6 +20,16 @@ Order types
 * Market           — used for forced retries and close operations.
 * Bracket (OCO)    — entry limit + stop-loss + take-profit legs.
 
+Selling a position
+------------------
+A sell has to get past Alpaca's own bookkeeping, which holds shares against
+every open sell order — the protective stops this bot places itself. So each
+reduction cancels the stops first (tracked AND untracked: ``_stop_order_ids``
+does not survive a restart, the legs at the broker do), waits for the shares
+to come free, sizes itself against ``qty_available`` rather than a price
+estimate, and re-protects whatever remains. Anything else gets rejected for
+insufficient quantity, which leaves the position stuck open.
+
 All submissions go through :class:`~broker.alpaca_client.AlpacaClient`.
 """
 
@@ -30,6 +40,7 @@ from timeutils import utcnow
 import json
 import logging
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -84,6 +95,13 @@ except ImportError:  # pragma: no cover
 _LIMIT_OFFSET       = 0.001   # ±0.1% from current price for limit orders
 _LIMIT_TIMEOUT_SECS = 30.0   # cancel limit after this many seconds if unfilled
 _MIN_ORDER_USD      = 100.0  # floor: skip orders below this notional value
+
+# Alpaca releases the shares a cancelled stop was holding asynchronously:
+# cancel_order() returns while the order is still `pending_cancel`, and a sell
+# submitted in that window is rejected for insufficient quantity.  Poll the
+# position this long before giving up and selling whatever is free.
+_SHARE_RELEASE_TIMEOUT = 3.0   # seconds
+_SHARE_RELEASE_POLL    = 0.25  # seconds between qty_available re-checks
 
 _DRY_RUN_TRADES_PATH = Path("logs") / "dry_run_trades.jsonl"
 
@@ -324,14 +342,51 @@ class OrderExecutor:
             )
         elif side == "sell":
             # Alpaca holds shares against open stop legs and rejects sells
-            # of held quantity — cancel every tracked stop first, then sell,
-            # then re-protect the remainder with a fresh stop.
+            # of held quantity — cancel every stop first, then sell, then
+            # re-protect the remainder with a fresh stop.
             cancelled = self._cancel_stop_orders(sym)
             if cancelled:
                 logger.info(
                     "execute_signal: cancelled %d stop leg(s) for %s before reduction sell",
                     len(cancelled), sym,
                 )
+
+            # Size the sell against the shares the broker says are actually
+            # there and actually free.  `abs_qty` was derived from a notional
+            # and a price, and either can be stale — asking for more shares
+            # than the position holds is rejected outright, leaving the
+            # position untouched and unsellable.
+            free = self._free_shares(sym, abs_qty, wait=bool(cancelled))
+            if free is not None:
+                if free <= 0:
+                    logger.error(
+                        "execute_signal: %s has no sellable shares (still held "
+                        "against open orders?) — sell skipped", sym,
+                    )
+                    return []
+                if free < abs_qty:
+                    logger.info(
+                        "execute_signal: %s sell trimmed %.4f → %.4f shares "
+                        "(broker availability)", sym, abs_qty, free,
+                    )
+                    abs_qty = free
+
+            remaining = self._remaining_shares(current_notional, price, abs_qty)
+            # A remainder too small to trade is a remainder that can never be
+            # sold later: fold it into this order and close the position out.
+            if 0 < remaining and remaining * price < _MIN_ORDER_USD:
+                folded = abs_qty + remaining
+                if free is not None:
+                    folded = min(folded, free)
+                if folded > abs_qty:
+                    logger.info(
+                        "execute_signal: %s remainder %.4f shares (< $%.0f) folded "
+                        "into the sell — closing the position out",
+                        sym, folded - abs_qty, _MIN_ORDER_USD,
+                    )
+                    abs_qty   = folded
+                    remaining = 0.0
+
             rec = self.submit_order(
                 signal          = signal,
                 current_price   = price,
@@ -341,7 +396,6 @@ class OrderExecutor:
                 trade_id        = trade_id,
             )
             if rec is not None:
-                remaining = self._remaining_shares(current_notional, price, abs_qty)
                 if remaining > 0 and signal.stop_loss and signal.stop_loss < price:
                     self._submit_stop_order(
                         symbol     = sym,
@@ -657,21 +711,46 @@ class OrderExecutor:
 
     def cancel_all_open_orders(self) -> List[str]:
         """
-        Cancel every open order tracked by this executor.
+        Cancel every open ENTRY order — never a protective stop-loss or
+        take-profit leg.
+
+        Queries the broker directly instead of ``self.open_orders``: that
+        local cache is only ever updated by fill events, and if that
+        pipeline stalls (measured 2026-09-09 — the fill WebSocket subscribed
+        successfully but never delivered a single event for hours) it keeps
+        reporting long-filled entries as still "open" indefinitely. Cancelling
+        those against a stale local view reached this bot's own protective
+        stops, which must never happen — better to trust what Alpaca itself
+        reports right now.
+
+        This bot only ever buys to enter a long and sells to exit one, so
+        filtering by side is enough to spare every protective leg: a live
+        ``sell`` order is always a stop-loss or take-profit, never an entry.
 
         Returns
         -------
         list[str]   Order IDs successfully cancelled.
         """
-        with self._lock:
-            open_ids = list(self.open_orders.keys())
+        try:
+            broker_open = self.client.get_order_history(status="open", limit=500)
+        except Exception as exc:
+            logger.error("cancel_all_open_orders: could not list open orders: %s", exc)
+            return []
+
+        entry_ids = [o["id"] for o in broker_open if o.get("side") == "buy"]
+        spared = len(broker_open) - len(entry_ids)
+        if spared:
+            logger.info(
+                "cancel_all_open_orders: leaving %d protective sell order(s) in place", spared
+            )
 
         cancelled: List[str] = []
-        for oid in open_ids:
+        for oid in entry_ids:
             if self.cancel_order(oid):
                 cancelled.append(oid)
 
-        logger.info("cancel_all_open_orders: %d/%d cancelled", len(cancelled), len(open_ids))
+        logger.info("cancel_all_open_orders: %d/%d entry orders cancelled",
+                    len(cancelled), len(entry_ids))
         return cancelled
 
     def close_position(self, symbol: str) -> Optional[OrderRecord]:
@@ -981,12 +1060,24 @@ class OrderExecutor:
         """
         Cancel and untrack every stop leg protecting ``symbol``.
 
+        Covers legs this process never tracked.  ``_stop_order_ids`` lives in
+        memory only, so a restart forgets every stop it ever placed while the
+        legs themselves stay live at Alpaca, holding the shares (measured
+        2026-09-10: 537 "no tracked stop order" warnings against nine
+        positions the bot believed had no stops at all).  Cancelling only the
+        tracked ids leaves those shares held and the follow-up sell rejected,
+        so the broker's own open sell orders for the symbol are cancelled too.
+
         Returns
         -------
         list[str]   Order-ids for which the cancel request succeeded.
         """
         with self._lock:
             stop_ids = list(self._stop_order_ids.pop(symbol, None) or [])
+
+        for oid in self._broker_sell_order_ids(symbol):
+            if oid not in stop_ids:
+                stop_ids.append(oid)
 
         cancelled: List[str] = []
         for oid in stop_ids:
@@ -999,6 +1090,143 @@ class OrderExecutor:
                     symbol, oid, exc,
                 )
         return cancelled
+
+    def sync_stop_orders(
+        self,
+        symbols: Optional[List[str]] = None,
+    ) -> Dict[str, float]:
+        """
+        Re-adopt the protective stop legs the broker is holding right now.
+
+        ``_stop_order_ids`` lives in memory only, so a restart forgets every
+        leg this bot placed while the legs themselves stay live at Alpaca.
+        Until they are adopted back, :meth:`modify_stop` has nothing to
+        tighten ("no tracked stop order", 537 times on 2026-09-10) and every
+        caller reading stop state — the dashboard included — reports the
+        positions as unprotected when they are not.
+
+        Parameters
+        ----------
+        symbols : list[str] | None   Restrict to these symbols; None scans all.
+
+        Returns
+        -------
+        dict[str, float]   symbol → tightest (highest) live stop price.
+        """
+        try:
+            open_orders = self.client.get_order_history(
+                status  = "open",
+                limit   = 500,
+                symbols = list(symbols) if symbols else None,
+            )
+        except Exception as exc:
+            logger.warning("sync_stop_orders: could not list open orders: %s", exc)
+            return {}
+        if not isinstance(open_orders, list):
+            return {}
+
+        legs:   Dict[str, List[str]] = {}
+        prices: Dict[str, float]     = {}
+        for order in open_orders:
+            if not isinstance(order, dict) or order.get("side") != "sell":
+                continue
+            stop = order.get("stop_price")
+            sym  = order.get("symbol")
+            oid  = order.get("id")
+            if not sym or not oid or stop in (None, ""):
+                continue     # a take-profit leg protects nothing on the downside
+            legs.setdefault(str(sym), []).append(str(oid))
+            prices[str(sym)] = max(prices.get(str(sym), 0.0), float(stop))
+
+        with self._lock:
+            # Only symbols actually scanned may be cleared — a filtered call
+            # says nothing about the ones it didn't ask about.
+            scope = set(symbols) if symbols else set(self._stop_order_ids) | set(legs)
+            for sym in scope:
+                if sym in legs:
+                    self._stop_order_ids[sym] = legs[sym]
+                else:
+                    self._stop_order_ids.pop(sym, None)
+
+        return prices
+
+    def _broker_sell_order_ids(self, symbol: str) -> List[str]:
+        """
+        Open SELL order-ids the broker currently holds for ``symbol``.
+
+        This bot only ever buys to enter and sells to exit, so every live sell
+        on a held symbol is a protective leg — the same reasoning
+        :meth:`cancel_all_open_orders` relies on.
+
+        A broker that cannot be reached returns an empty list: the caller then
+        cancels what it tracked locally and submits the sell anyway, which is
+        the pre-existing behaviour, not a worse one.
+        """
+        try:
+            open_orders = self.client.get_order_history(
+                status  = "open",
+                limit   = 500,
+                symbols = [symbol],
+            )
+            return [
+                str(o["id"])
+                for o in open_orders
+                if isinstance(o, dict) and o.get("side") == "sell" and o.get("id")
+            ]
+        except Exception as exc:
+            logger.warning(
+                "_broker_sell_order_ids: could not list open orders for %s: %s",
+                symbol, exc,
+            )
+            return []
+
+    def _free_shares(
+        self,
+        symbol: str,
+        wanted: float,
+        wait:   bool = False,
+    ) -> Optional[float]:
+        """
+        Shares of ``symbol`` the broker will actually let a sell take.
+
+        With ``wait`` set, polls ``qty_available`` until it covers ``wanted``
+        or ``_SHARE_RELEASE_TIMEOUT`` expires — cancelling a stop returns
+        before Alpaca has released the shares it was holding, and a sell fired
+        into that window is rejected for insufficient quantity.  Callers that
+        cancelled nothing have nothing to wait for and read the position once.
+
+        Returns
+        -------
+        float | None
+            Free shares — NOT capped at ``wanted``, so the caller can also use
+            it as the ceiling when folding a dust remainder into the order.
+            None when the broker can't be asked: the caller then keeps its own
+            price-derived quantity rather than blocking the sell on a failed
+            lookup.
+        """
+        deadline = time.monotonic() + (_SHARE_RELEASE_TIMEOUT if wait else 0.0)
+        best: Optional[float] = None
+
+        while True:
+            try:
+                pos = self.client.get_position(symbol)
+            except Exception as exc:
+                logger.warning(
+                    "_sellable_shares: position lookup failed for %s: %s", symbol, exc
+                )
+                return best
+            if pos is None:
+                return 0.0                      # flat — nothing left to sell
+            if not isinstance(pos, dict):
+                return best                     # unknown → caller's own sizing
+
+            held      = float(pos.get("qty") or 0.0)
+            available = float(pos.get("qty_available", held) or 0.0)
+            best      = min(available, held)
+
+            if best >= wanted or time.monotonic() >= deadline:
+                return best
+            time.sleep(_SHARE_RELEASE_POLL)
 
     def _remaining_shares(
         self,

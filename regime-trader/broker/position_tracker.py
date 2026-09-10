@@ -10,7 +10,11 @@ Responsibilities
 * Subscribe to fill events via :class:`~broker.alpaca_client.AlpacaClient`
   TradingStream WebSocket and update position state on every fill.
 * Reconcile local state with Alpaca's authoritative position list on startup
-  and on demand via :meth:`sync`.
+  and on demand via :meth:`sync` — also called periodically from
+  ``TradingBot.run()`` (main.py) as a safety net: measured on 2026-09-09, the
+  fill WebSocket subscribed without error but delivered zero fill events for
+  hours, so ``sync`` was never invoked again after startup and the bot kept
+  re-buying positions it didn't know it already held.
 * Update :class:`~core.risk_manager.CircuitBreaker` with current equity on
   every fill and price update.
 * Expose :meth:`build_portfolio_state` to assemble a
@@ -325,6 +329,18 @@ class PositionTracker:
                     parsed.regime_at_entry = existing.regime_at_entry
                     parsed.current_regime  = existing.current_regime
                     parsed.holding_bars    = existing.holding_bars
+                else:
+                    # Alpaca has a position this tracker didn't know about —
+                    # e.g. the fill that opened it was never observed (see the
+                    # fill-WebSocket gap in the module docstring). Silently
+                    # adopting it is how that kind of gap stays invisible; a
+                    # WARNING here is what should have caught it on 2026-09-09
+                    # instead of hours of blind re-entries.
+                    logger.warning(
+                        "sync: %s is open in Alpaca but wasn't tracked locally — "
+                        "a fill was missed; adopting the broker's view (qty=%s)",
+                        sym, raw.get("qty"),
+                    )
 
                 new_positions[sym] = parsed
 

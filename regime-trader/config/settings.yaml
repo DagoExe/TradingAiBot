@@ -112,6 +112,14 @@ risk:
   # Maximum number of open positions at any time
   max_concurrent: 5
 
+  # When more positions are open than max_concurrent, market-close the excess
+  # worst-unrealised-P&L-first until the count is back at the limit.
+  # No strategy ever emits a FLAT signal, so without this an extra position
+  # (a missed fill, a manual trade) stays open forever and blocks every new
+  # entry with MAX_CONCURRENT_POSITIONS.  false → excess positions are only
+  # ever reduced toward their target, never closed.
+  close_excess_by_pnl: true
+
   # Maximum number of new orders allowed in a single calendar day
   max_daily_trades: 20
 
@@ -183,7 +191,11 @@ monitoring:
     auth_token: ""
 
     # Optional externally reachable URL (tunnel / reverse proxy) reported by
-    # the Telegram /dashboard command.  Empty → http://<host>:<port>.
+    # the Telegram /dashboard command, and the address the Mini App opens.
+    # Empty → http://<host>:<port>.
+    # A tailnet hostname or tunnel domain identifies your machine, so keep it
+    # out of this committed file: set DASHBOARD_PUBLIC_URL in .env instead,
+    # which takes precedence over this value.
     public_url: ""
 
   # Telegram bot — notifications + the /dashboard panel.  Credentials live in
