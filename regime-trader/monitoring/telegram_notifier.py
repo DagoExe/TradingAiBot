@@ -1012,6 +1012,7 @@ class TelegramNotifier:
         app.add_handler(CommandHandler("chart",     self._cmd_chart))
         app.add_handler(CommandHandler("candles",   self._cmd_candles))
         app.add_handler(CommandHandler("dashboard", self._cmd_dashboard))
+        app.add_handler(CommandHandler("app",       self._cmd_app))
         app.add_handler(CommandHandler("pause",     self._cmd_pause))
         app.add_handler(CommandHandler("resume",    self._cmd_resume))
         app.add_handler(CommandHandler("ping",      self._cmd_ping))
@@ -1020,6 +1021,7 @@ class TelegramNotifier:
         await app.initialize()
         await app.start()
         await self._publish_command_menu(app)
+        await self._set_menu_button(app)
         await app.updater.start_polling(drop_pending_updates=True)
 
         self._stop_event = asyncio.Event()
@@ -1036,6 +1038,7 @@ class TelegramNotifier:
             from telegram import BotCommand
             await app.bot.set_my_commands([
                 BotCommand("dashboard", "Live dashboard panel"),
+                BotCommand("app",       "Open the Mini App"),
                 BotCommand("status",    "NAV, P&L, regime, circuit breaker"),
                 BotCommand("positions", "Open positions with P&L"),
                 BotCommand("regime",    "HMM regime + transitions"),
@@ -1050,6 +1053,29 @@ class TelegramNotifier:
             ])
         except Exception as exc:
             logger.debug("Could not publish Telegram command menu: %s", exc)
+
+    async def _set_menu_button(self, app) -> None:
+        """
+        Persistent 'open app' button next to the text field (like a native app
+        icon). Only set once a real HTTPS dashboard URL is configured — with
+        none, the default (commands list) stays, and this is never fatal.
+        """
+        if not self._chat_id:
+            return
+        url = self._dashboard_url()
+        if not url.startswith("https://"):
+            return
+        try:
+            from telegram import MenuButtonWebApp, WebAppInfo
+            await app.bot.set_chat_menu_button(
+                chat_id=int(self._chat_id),
+                menu_button=MenuButtonWebApp(
+                    text="Dashboard",
+                    web_app=WebAppInfo(url=self._webapp_url(url)),
+                ),
+            )
+        except Exception as exc:
+            logger.debug("Could not set Telegram menu button: %s", exc)
 
     # ── Authorization ─────────────────────────────────────────────────────────
 
@@ -1094,6 +1120,7 @@ class TelegramNotifier:
         await update.message.reply_text(
             "🤖 <b>regime-trader commands</b>\n\n"
             "/dashboard    — live dashboard panel (buttons)\n"
+            "/app          — open the Mini App directly\n"
             "/status       — NAV, P&amp;L, regime, circuit breaker\n"
             "/positions    — open positions with P&amp;L per symbol\n"
             "/regime       — HMM regime + last 5 transitions\n"
@@ -1225,7 +1252,7 @@ class TelegramNotifier:
             return
 
         url       = self._dashboard_url()
-        reachable = self._probe_dashboard(url)
+        reachable = self._probe_dashboard(self._probe_url())
         icon      = "🟢" if reachable else "🔴"
         note      = (
             "" if reachable else
@@ -1250,6 +1277,29 @@ class TelegramNotifier:
             parse_mode="HTML",
             disable_web_page_preview=True,
             reply_markup=self._panel_keyboard(VIEW_OVERVIEW),
+        )
+
+    async def _cmd_app(self, update, context) -> None:
+        """Standalone Mini App launcher — the fast path, no status text."""
+        if not await self._authorized(update):
+            return
+        url = self._dashboard_url()
+        if not url.startswith("https://"):
+            await update.message.reply_text(
+                "📱 <b>Mini App</b>\n\n"
+                "No HTTPS URL configured — Telegram only opens Mini Apps over "
+                "https://. Set <code>monitoring.web_dashboard.public_url</code> "
+                "in settings.yaml (e.g. a <code>tailscale serve</code> address).",
+                parse_mode="HTML",
+            )
+            return
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
+        await update.message.reply_text(
+            "📱 <b>regime-trader</b>\n\nTap below to open the live dashboard inside Telegram.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("🚀 Apri Mini App", web_app=WebAppInfo(url=self._webapp_url(url)))
+            ]]),
         )
 
     async def _cmd_pause(self, update, context) -> None:
@@ -1379,10 +1429,29 @@ class TelegramNotifier:
 
         url = self._dashboard_url()
         if url.startswith("https://"):
-            # Telegram rejects http:// and loopback URLs in inline buttons, so
-            # the web link only appears for a real tunnel / reverse proxy.
-            rows.append([InlineKeyboardButton("🌐 Open web dashboard", url=url)])
+            # Telegram only opens web_app buttons over https:// and only in a
+            # private chat — both true here (single fixed chat_id, tailscale
+            # serve HTTPS) — so this embeds the dashboard as a real Mini App
+            # instead of just linking out to the system browser.
+            from telegram import WebAppInfo
+            rows.append([
+                InlineKeyboardButton("📱 Apri Mini App", web_app=WebAppInfo(url=self._webapp_url(url)))
+            ])
         return InlineKeyboardMarkup(rows)
+
+    def _dashboard_token_value(self) -> str:
+        return (
+            os.environ.get("DASHBOARD_AUTH_TOKEN", "").strip()
+            or str(self._web_cfg.get("auth_token", "") or "").strip()
+        )
+
+    def _webapp_url(self, url: str) -> str:
+        """*url* with the dashboard token appended, so the Mini App opens pre-authenticated."""
+        token = self._dashboard_token_value()
+        if not token:
+            return url
+        sep = "&" if "?" in url else "?"
+        return f"{url}{sep}token={token}"
 
     def _panel_payload(self) -> Dict[str, Any]:
         """
@@ -1515,8 +1584,17 @@ class TelegramNotifier:
     # ── Private — helpers ─────────────────────────────────────────────────────
 
     def _dashboard_url(self) -> str:
-        """Browsable dashboard URL from config (public_url wins when set)."""
-        public = str(self._web_cfg.get("public_url", "") or "").strip()
+        """Browsable dashboard URL — env first, then config, then host:port.
+
+        ``DASHBOARD_PUBLIC_URL`` wins over ``public_url`` so a private address
+        (a tailnet hostname, a tunnel domain) can live in .env instead of a
+        settings file that gets committed — the same split the dashboard token
+        already uses.
+        """
+        public = (
+            os.environ.get("DASHBOARD_PUBLIC_URL", "").strip()
+            or str(self._web_cfg.get("public_url", "") or "").strip()
+        )
         if public:
             return public.rstrip("/")
         host = str(self._web_cfg.get("host", "127.0.0.1") or "127.0.0.1").strip()
@@ -1532,10 +1610,22 @@ class TelegramNotifier:
         return f"http://{host}:{port}"
 
     def _dashboard_token_required(self) -> bool:
-        return bool(
-            os.environ.get("DASHBOARD_AUTH_TOKEN", "").strip()
-            or str(self._web_cfg.get("auth_token", "") or "").strip()
-        )
+        return bool(self._dashboard_token_value())
+
+    def _probe_url(self) -> str:
+        """
+        Address to actually *check* liveness at.
+
+        When running in a container the process has no route to the public
+        tailscale/tunnel hostname in ``_dashboard_url()`` — only the host
+        (and, over the compose network, the dashboard container by its
+        service name) can reach that. ``DASHBOARD_INTERNAL_URL`` (set in
+        docker-compose.yml) points at the sibling container directly; without
+        it (bare-metal / non-container runs) this falls back to the public
+        URL, unchanged from before.
+        """
+        internal = os.environ.get("DASHBOARD_INTERNAL_URL", "").strip()
+        return internal or self._dashboard_url()
 
     @staticmethod
     def _probe_dashboard(url: str, timeout: float = 2.0) -> bool:

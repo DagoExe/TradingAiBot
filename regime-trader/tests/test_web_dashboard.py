@@ -62,6 +62,7 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -381,12 +382,30 @@ class TestHttpEndpoints:
         """WD-14: external monitors must reach /healthz without the secret."""
         assert client_factory(token="s3cr3t").get("/healthz").status_code in (200, 503)
 
+    #: The one external URL the page is allowed to reference.  Telegram
+    #: Mini Apps only work when the SDK is served from telegram.org — a
+    #: vendored copy is not supported by Telegram and breaks the webview's
+    #: initData handshake — so this single host is the price of the Mini App
+    #: and everything else stays inlined.
+    _ALLOWED_EXTERNAL_URLS = ("https://telegram.org/js/telegram-web-app.js",)
+
     def test_index_page_is_self_contained(self, client_factory):
-        """No external script/style hosts — a strict-offline page."""
+        """No external script/style hosts beyond the Telegram Mini App SDK."""
         html = client_factory().get("/").text
         assert "<title>regime-trader</title>" in html
-        assert "src=\"http" not in html and "href=\"http" not in html
-        assert "cdn" not in html.lower()
+
+        stripped = html
+        for url in self._ALLOWED_EXTERNAL_URLS:
+            stripped = stripped.replace(url, "")
+
+        assert "src=\"http" not in stripped and "href=\"http" not in stripped
+        assert "cdn" not in stripped.lower()
+
+    def test_index_page_references_no_unexpected_external_host(self, client_factory):
+        """Pin the allowlist: a second external host has to be a deliberate act."""
+        html  = client_factory().get("/").text
+        hosts = set(re.findall(r"(?:src|href)=\"https?://([^/\"]+)", html))
+        assert hosts <= {"telegram.org"}
 
     def test_missing_snapshot_returns_waiting_payload(self, tmp_path):
         """The dashboard starts with no trading bot running."""

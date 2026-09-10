@@ -432,6 +432,36 @@ class TestAuthorization:
 
 
 # ---------------------------------------------------------------------------
+# Dashboard URL resolution
+# ---------------------------------------------------------------------------
+
+class TestDashboardUrl:
+    """A tailnet hostname identifies the machine it runs on, so it belongs in
+    .env — not in the settings file that gets committed."""
+
+    def test_env_wins_over_settings(self, monkeypatch):
+        notifier = TelegramNotifier()
+        notifier._web_cfg = {"public_url": "https://from-settings.example"}
+        monkeypatch.setenv("DASHBOARD_PUBLIC_URL", "https://from-env.example")
+
+        assert notifier._dashboard_url() == "https://from-env.example"
+
+    def test_settings_used_when_env_is_unset(self, monkeypatch):
+        notifier = TelegramNotifier()
+        notifier._web_cfg = {"public_url": "https://from-settings.example"}
+        monkeypatch.delenv("DASHBOARD_PUBLIC_URL", raising=False)
+
+        assert notifier._dashboard_url() == "https://from-settings.example"
+
+    def test_falls_back_to_host_and_port(self, monkeypatch):
+        notifier = TelegramNotifier()
+        notifier._web_cfg = {"public_url": "", "host": "127.0.0.1", "port": 8899}
+        monkeypatch.setenv("DASHBOARD_PUBLIC_URL", "   ")
+
+        assert notifier._dashboard_url() == "http://127.0.0.1:8899"
+
+
+# ---------------------------------------------------------------------------
 # TG-18 … TG-24  Panel renderers
 # ---------------------------------------------------------------------------
 

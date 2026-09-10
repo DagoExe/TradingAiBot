@@ -88,14 +88,19 @@
   .pips i.on { background: var(--violet); border-color: var(--violet); }
 
   /* ── Table ──────────────────────────────────────────────────────────── */
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  /* 8 columns don't fit a phone width; scroll inside the card instead of
+     squeezing cells or breaking out of it (min-width keeps every column
+     readable, #positionsWrap — already the table's container — is what
+     actually scrolls). */
+  #positionsWrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  table { width: 100%; min-width: 560px; border-collapse: collapse; font-size: 13px; }
   th {
     text-align: right; font-weight: 600; color: var(--muted); font-size: 11px;
     letter-spacing: .1em; text-transform: uppercase; padding: 0 8px 8px;
-    border-bottom: 1px solid var(--line);
+    border-bottom: 1px solid var(--line); white-space: nowrap;
   }
   th:first-child, td:first-child { text-align: left; }
-  td { text-align: right; padding: 7px 8px; border-bottom: 1px solid rgba(34,48,64,.5); }
+  td { text-align: right; padding: 7px 8px; border-bottom: 1px solid rgba(34,48,64,.5); white-space: nowrap; }
   tbody tr:last-child td { border-bottom: none; }
   .sym { font-weight: 700; }
 
@@ -135,6 +140,7 @@
   footer { padding: 6px 20px 24px; color: var(--muted); font-size: 11px; }
   svg { display: block; width: 100%; height: 190px; }
 </style>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
 </head>
 <body>
 
@@ -223,11 +229,28 @@
 (function () {
   "use strict";
 
+  // Present only when opened as a Telegram Mini App (web_app button); a plain
+  // browser tab over the tailscale-serve URL just skips all of this.
+  var TG = window.Telegram && window.Telegram.WebApp;
+  if (TG) {
+    TG.ready();
+    TG.expand();
+    try { TG.setHeaderColor("#0b0f14"); TG.setBackgroundColor("#0b0f14"); } catch (e) {}
+    if (TG.disableVerticalSwipes) { try { TG.disableVerticalSwipes(); } catch (e) {} }
+  }
+
   var TOKEN = new URLSearchParams(location.search).get("token") || "";
   var REFRESH_MS = 5000;
 
+  // Directory this page was actually loaded from — "/" when served at the
+  // domain root, "/trading/" when mounted under a tailscale-serve --set-path
+  // prefix. Computed from the real address bar, so it is correct either way
+  // without needing to know the mount prefix in advance.
+  var BASE = location.pathname.replace(/\/?$/, "/");
+
   function api(path) {
-    var url = path + (TOKEN ? (path.indexOf("?") < 0 ? "?" : "&") + "token=" + encodeURIComponent(TOKEN) : "");
+    var rel = path.replace(/^\//, "");   // caller passes "/api/state" etc.
+    var url = BASE + rel + (TOKEN ? (rel.indexOf("?") < 0 ? "?" : "&") + "token=" + encodeURIComponent(TOKEN) : "");
     return fetch(url, { headers: TOKEN ? { Authorization: "Bearer " + TOKEN } : {}, cache: "no-store" })
       .then(function (r) {
         if (r.status === 401) throw new Error("401 — dashboard token required (append ?token=… to the URL)");

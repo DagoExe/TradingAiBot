@@ -5,10 +5,17 @@ services:
     container_name: regime-trader
     restart: unless-stopped
     env_file: .env
+    environment:
+      # The /dashboard command's reachability check needs an address this
+      # container can actually route to — the public tailscale hostname
+      # isn't reachable from inside Docker's network namespace.
+      - DASHBOARD_INTERNAL_URL=http://dashboard:8899
+    # Whole directory, not per-file binds: main.py writes state_snapshot.json
+    # via os.replace() (tmp -> target), and rename() cannot replace a path
+    # that is itself a bind-mount point (EBUSY). Mounting the parent
+    # directory keeps the rename inside one filesystem, where it works.
     volumes:
-      - ./models:/app/models
-      - ./logs:/app/logs
-      - ./state_snapshot.json:/app/state_snapshot.json
+      - .:/app
     # Default: paper trading dry-run (safe).
     # For paper trading without --dry-run: remove the --dry-run flag.
     # For live trading: set paper_trading: false in config/settings.yaml
@@ -19,3 +26,29 @@ services:
       options:
         max-size: "50m"
         max-file: "5"
+
+  dashboard:
+    build: .
+    image: regime-trader:latest
+    container_name: regime-trader-dashboard
+    restart: unless-stopped
+    env_file: .env
+    depends_on:
+      - regime-trader
+    volumes:
+      - .:/app
+    # Bound to 127.0.0.1 only: Docker writes iptables rules directly and can
+    # bypass ufw if a port is published without an explicit host IP here.
+    ports:
+      - "127.0.0.1:8899:8899"
+    # --host 0.0.0.0 is required for Docker's port publish to reach the
+    # process at all; DASHBOARD_AUTH_TOKEN (mandatory for non-loopback binds,
+    # enforced by the app itself) plus the 127.0.0.1-only publish above are
+    # what actually keep this off the LAN — tailscale serve then re-exposes
+    # it in HTTPS to the tailnet only.
+    command: python main.py --web-dashboard --host 0.0.0.0 --port 8899
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "3"
