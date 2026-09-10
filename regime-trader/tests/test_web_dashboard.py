@@ -389,6 +389,21 @@ class TestHttpEndpoints:
     #: and everything else stays inlined.
     _ALLOWED_EXTERNAL_URLS = ("https://telegram.org/js/telegram-web-app.js",)
 
+    def test_access_log_flag_reads_the_environment(self, monkeypatch):
+        """Off by default; the diagnostic switch has to be asked for."""
+        from monitoring.web_dashboard import _env_flag
+
+        monkeypatch.delenv("DASHBOARD_ACCESS_LOG", raising=False)
+        assert _env_flag("DASHBOARD_ACCESS_LOG") is False
+
+        for value in ("1", "true", "TRUE", "yes", "on"):
+            monkeypatch.setenv("DASHBOARD_ACCESS_LOG", value)
+            assert _env_flag("DASHBOARD_ACCESS_LOG") is True
+
+        for value in ("0", "false", "no", ""):
+            monkeypatch.setenv("DASHBOARD_ACCESS_LOG", value)
+            assert _env_flag("DASHBOARD_ACCESS_LOG") is False
+
     def test_index_page_is_self_contained(self, client_factory):
         """No external script/style hosts beyond the Telegram Mini App SDK."""
         html = client_factory().get("/").text

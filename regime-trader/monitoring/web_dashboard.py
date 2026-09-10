@@ -107,6 +107,11 @@ class WebDashboardConfig:
         return f"http://{host}:{self.port}"
 
 
+def _env_flag(name: str) -> bool:
+    """True when environment variable *name* holds an affirmative value."""
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def resolve_auth_token(section: Optional[dict] = None) -> str:
     """
     Return the dashboard auth token.
@@ -810,4 +815,16 @@ def run_web_dashboard(
             "Prefer a Tailscale/cloudflared tunnel over opening a port.", cfg.host,
         )
 
-    uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="warning", access_log=False)
+    # Access logging is off by default — a dashboard polled every 5 seconds
+    # fills a log with nothing anyone wants to read.  DASHBOARD_ACCESS_LOG
+    # turns it on, which is the only way to tell "the page never reached the
+    # server" apart from "the page arrived and the client failed to render
+    # it": without it, a blank Telegram Mini App leaves no evidence at all.
+    access_log = _env_flag("DASHBOARD_ACCESS_LOG")
+    uvicorn.run(
+        app,
+        host       = cfg.host,
+        port       = cfg.port,
+        log_level  = "info" if access_log else "warning",
+        access_log = access_log,
+    )
