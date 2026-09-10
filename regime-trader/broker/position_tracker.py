@@ -250,6 +250,10 @@ class PositionTracker:
         self._positions:       Dict[str, Position]    = {}   # symbol → Position
         self._realised_pl_today: float                = 0.0
         self._last_sync:       Optional[datetime.datetime] = None
+        # False until the first reconciliation completes.  Before it, an
+        # untracked position is simply one this process has not seen yet —
+        # only afterwards does it mean a fill went missing.
+        self._synced_once:     bool                   = False
         self._cash:            float                  = 0.0
         self._equity:          float                  = 0.0
         self._buying_power:    float                  = 0.0
@@ -329,13 +333,19 @@ class PositionTracker:
                     parsed.regime_at_entry = existing.regime_at_entry
                     parsed.current_regime  = existing.current_regime
                     parsed.holding_bars    = existing.holding_bars
-                else:
+                elif self._synced_once:
                     # Alpaca has a position this tracker didn't know about —
                     # e.g. the fill that opened it was never observed (see the
                     # fill-WebSocket gap in the module docstring). Silently
                     # adopting it is how that kind of gap stays invisible; a
                     # WARNING here is what should have caught it on 2026-09-09
                     # instead of hours of blind re-entries.
+                    #
+                    # Only from the SECOND sync onward: on the first one the
+                    # register is empty by definition, so warning there fired
+                    # once per open position on every single restart and buried
+                    # the real signal — a position appearing mid-session — in
+                    # routine startup noise.
                     logger.warning(
                         "sync: %s is open in Alpaca but wasn't tracked locally — "
                         "a fill was missed; adopting the broker's view (qty=%s)",
@@ -352,8 +362,16 @@ class PositionTracker:
                         sym,
                     )
 
+            first_sync       = not self._synced_once
             self._positions  = new_positions
             self._last_sync  = utcnow()
+            self._synced_once = True
+
+        if first_sync and self._positions:
+            logger.info(
+                "PositionTracker.sync: adopted %d existing position(s) at startup: %s",
+                len(self._positions), ", ".join(sorted(self._positions)),
+            )
 
         logger.info(
             "PositionTracker.sync: %d positions  equity=%.2f  cash=%.2f",

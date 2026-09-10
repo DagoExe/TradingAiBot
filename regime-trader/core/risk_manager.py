@@ -760,7 +760,7 @@ class RiskManager:
                 risk_metrics     = {"circuit_breaker_level": cb_level.value},
             )
 
-        # ── Step 4: Stop-loss presence ────────────────────────────────────────
+        # ── Step 3: Stop-loss presence ────────────────────────────────────────
         if signal.stop_loss is None or signal.stop_loss <= 0:
             return self._reject(
                 signal,
@@ -774,28 +774,28 @@ class RiskManager:
                 f"Invalid stop_loss {signal.stop_loss:.4f} ≥ entry {signal.entry_price:.4f}",
             )
 
-        # ── Step 5: Position sizing ───────────────────────────────────────────
+        # ── Step 4: Position sizing ───────────────────────────────────────────
         size_pct, size_mods = self._compute_position_size(signal, portfolio_state)
         modifications.extend(size_mods)
 
-        # ── Step 6: Gap-risk overnight cap ────────────────────────────────────
+        # ── Step 5: Gap-risk overnight cap ────────────────────────────────────
         gap_size_pct, gap_mods = self._apply_gap_risk_cap(signal, portfolio_state, size_pct)
         if gap_mods:
             modifications.extend(gap_mods)
             size_pct = gap_size_pct
 
-        # ── Step 7: Leverage rules ────────────────────────────────────────────
+        # ── Step 6: Leverage rules ────────────────────────────────────────────
         leverage, lev_mods = self._compute_allowed_leverage(signal, portfolio_state)
         modifications.extend(lev_mods)
 
-        # ── Step 7b: Does this order ADD risk, or shed it? ────────────────────
+        # ── Step 7: Does this order ADD risk, or shed it? ────────────────────
         size_pct, is_reduction, reduce_mods = self._classify_reduction(
             signal, portfolio_state, size_pct, leverage
         )
         modifications.extend(reduce_mods)
 
         if is_reduction:
-            # Every gate from here to step 12 rejects orders for ADDING risk.
+            # Every gate from here to step 14 rejects orders for ADDING risk.
             # A target below what is already held is a SELL: running it through
             # those gates is what left this bot at 3.4× gross with nine open
             # positions and no way out — the exposure check counted the sell's
@@ -807,7 +807,7 @@ class RiskManager:
                 "Risk-reducing order — entry gates skipped (this order sells)"
             )
         else:
-            # ── Step 3: Daily trade count ─────────────────────────────────────
+            # ── Step 8: Daily trade count ─────────────────────────────────────
             if portfolio_state.daily_trades_count >= self._max_daily_trades:
                 return self._reject(
                     signal,
@@ -815,7 +815,7 @@ class RiskManager:
                     f"Daily trade limit reached ({self._max_daily_trades} trades/day)",
                 )
 
-            # ── Step 3b: Manual halt lock file ────────────────────────────────
+            # ── Step 9a: Manual halt lock file ────────────────────────────────
             if self._circuit_breaker.is_lock_file_present():
                 return self._reject(
                     signal,
@@ -823,7 +823,7 @@ class RiskManager:
                     f"trading_halted.lock file present — delete manually to resume trading",
                 )
 
-            # ── Step 3c: Circuit-breaker level ────────────────────────────────
+            # ── Step 9b: Circuit-breaker level ────────────────────────────────
             if self._circuit_breaker.is_halted:
                 return self._reject(
                     signal,
@@ -831,14 +831,14 @@ class RiskManager:
                     f"Circuit breaker ACTIVE ({cb_level.value}) — no new orders",
                 )
 
-            # ── Step 8: Portfolio limits ──────────────────────────────────────
+            # ── Step 10: Portfolio limits ──────────────────────────────────────
             port_rejection = self._check_portfolio_limits(
                 signal, portfolio_state, size_pct, leverage
             )
             if port_rejection:
                 return self._reject(signal, port_rejection[0], port_rejection[1])
 
-            # ── Step 9: Correlation check ─────────────────────────────────────
+            # ── Step 11: Correlation check ─────────────────────────────────────
             corr_rejection, size_pct, corr_mods = self._check_correlation(
                 signal, portfolio_state, size_pct
             )
@@ -846,14 +846,14 @@ class RiskManager:
                 return self._reject(signal, corr_rejection[0], corr_rejection[1])
             modifications.extend(corr_mods)
 
-            # ── Step 10: Order validation (buying power, spread, duplicate) ───
+            # ── Step 12: Order validation (buying power, spread, duplicate) ───
             order_rejection = self._validate_order(
                 signal, portfolio_state, size_pct, leverage
             )
             if order_rejection:
                 return self._reject(signal, order_rejection[0], order_rejection[1])
 
-        # ── Step 11: REDUCE scaling ───────────────────────────────────────────
+        # ── Step 13: REDUCE scaling ───────────────────────────────────────────
         if self._circuit_breaker.is_reducing:
             size_pct *= 0.50
             leverage  = 1.0
@@ -861,7 +861,7 @@ class RiskManager:
                 f"Size halved + leverage forced 1.0× (circuit breaker {cb_level.value})"
             )
 
-        # ── Step 12: Minimum-size guard ───────────────────────────────────────
+        # ── Step 14: Minimum-size guard ───────────────────────────────────────
         # Entries only.  On a reduction a target under the minimum is not a
         # position too small to open — it is a position to close out entirely,
         # and rejecting it here would strand the last tranche forever.

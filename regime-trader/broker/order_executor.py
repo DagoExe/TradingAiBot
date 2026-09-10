@@ -39,6 +39,7 @@ from timeutils import utcnow
 
 import json
 import logging
+import math
 import threading
 import time
 import uuid
@@ -347,8 +348,8 @@ class OrderExecutor:
             cancelled = self._cancel_stop_orders(sym)
             if cancelled:
                 logger.info(
-                    "execute_signal: cancelled %d stop leg(s) for %s before reduction sell",
-                    len(cancelled), sym,
+                    "execute_signal: cancelled %d open sell order(s) for %s "
+                    "before reduction sell", len(cancelled), sym,
                 )
 
             # Size the sell against the shares the broker says are actually
@@ -1212,7 +1213,7 @@ class OrderExecutor:
                 pos = self.client.get_position(symbol)
             except Exception as exc:
                 logger.warning(
-                    "_sellable_shares: position lookup failed for %s: %s", symbol, exc
+                    "_free_shares: position lookup failed for %s: %s", symbol, exc
                 )
                 return best
             if pos is None:
@@ -1222,11 +1223,28 @@ class OrderExecutor:
 
             held      = float(pos.get("qty") or 0.0)
             available = float(pos.get("qty_available", held) or 0.0)
-            best      = min(available, held)
+            # Rounded DOWN to a tradeable quantity: what the broker reports is
+            # a raw balance, and asking for a hair more than exists is the
+            # rejection this whole method exists to avoid.
+            best      = self._floor_shares(min(available, held))
 
             if best >= wanted or time.monotonic() >= deadline:
                 return best
             time.sleep(_SHARE_RELEASE_POLL)
+
+    def _floor_shares(self, qty: float) -> float:
+        """
+        Largest tradeable quantity not exceeding ``qty``.
+
+        Same precision rule as :meth:`_notional_to_shares` — whole shares, or
+        3 decimals with fractional trading enabled — but always rounding DOWN,
+        because this is used on quantities that must not be overshot.
+        """
+        if qty <= 0:
+            return 0.0
+        if self._fractional:
+            return math.floor(qty * 1000.0) / 1000.0
+        return float(int(qty))
 
     def _remaining_shares(
         self,

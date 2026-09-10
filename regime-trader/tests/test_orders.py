@@ -604,6 +604,48 @@ class TestPositionTrackerSync:
         assert p.market_value    == pytest.approx(1000.0)
         assert p.unrealised_pl   == pytest.approx(50.0)
 
+    def test_first_sync_adopts_positions_without_crying_missed_fill(
+        self, position_tracker, mock_alpaca_client, caplog
+    ):
+        """At startup the register is empty by definition.
+
+        Warning "a fill was missed" for every open position on every restart
+        buries the case the warning exists for — a position appearing
+        mid-session — in routine noise.
+        """
+        mock_alpaca_client.get_positions.return_value = [
+            _make_alpaca_position("SPY"), _make_alpaca_position("QQQ"),
+        ]
+        mock_alpaca_client.get_account.return_value = {
+            "cash": "10000", "equity": "11000", "buying_power": "9000"
+        }
+
+        with caplog.at_level("WARNING"):
+            position_tracker.sync()
+
+        assert "a fill was missed" not in caplog.text
+        assert set(position_tracker.positions) == {"SPY", "QQQ"}
+
+    def test_position_appearing_after_the_first_sync_is_flagged(
+        self, position_tracker, mock_alpaca_client, caplog
+    ):
+        """Untracked AFTER a completed sync does mean a fill went missing."""
+        mock_alpaca_client.get_account.return_value = {
+            "cash": "10000", "equity": "11000", "buying_power": "9000"
+        }
+        mock_alpaca_client.get_positions.return_value = [_make_alpaca_position("SPY")]
+        position_tracker.sync()                       # first sync: SPY only
+
+        mock_alpaca_client.get_positions.return_value = [
+            _make_alpaca_position("SPY"), _make_alpaca_position("QQQ"),
+        ]
+        with caplog.at_level("WARNING"):
+            position_tracker.sync()
+
+        assert "a fill was missed" in caplog.text
+        assert "QQQ" in caplog.text
+        assert "SPY" not in caplog.text.split("a fill was missed")[0][-80:]
+
     def test_sync_clears_closed_positions(
         self, position_tracker, mock_alpaca_client
     ):
@@ -1525,6 +1567,19 @@ class TestMultiStopLegTracking:
 
         assert order_executor.sync_stop_orders() == {}
         assert order_executor._stop_order_ids["SPY"] == ["leg-1"]
+
+    def test_free_shares_rounds_down_to_a_tradeable_quantity(
+        self, order_executor, mock_alpaca_client
+    ):
+        """A raw broker balance is not necessarily a sellable quantity."""
+        mock_alpaca_client.get_position.return_value = {
+            "qty": 30.7, "qty_available": 30.7,
+        }
+
+        assert order_executor._free_shares("SPY", 80.0) == 30.0
+
+        order_executor._fractional = True
+        assert order_executor._free_shares("SPY", 80.0) == pytest.approx(30.7)
 
     def test_free_shares_waits_for_the_cancel_to_settle(
         self, order_executor, mock_alpaca_client
