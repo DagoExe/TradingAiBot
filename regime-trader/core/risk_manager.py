@@ -1259,10 +1259,20 @@ class RiskManager:
         aggregate ceiling, deliberately set below the daily halt so a
         complete stop-out cannot trigger a forced liquidation on top.
 
-        This scales the order down rather than refusing it: the first
-        positions get their full 1%, later ones get whatever budget is left,
-        and an order with no room shrinks until the minimum-size guard
-        rejects it.  Trims are unaffected — they only ever release budget.
+        Each symbol gets a fixed SHARE of the budget — ``budget / slots``,
+        where slots counts the open positions plus this one if it is not yet
+        among them — rather than whatever the others have left unused.  The
+        residual reading oscillates: measured 2026-09-11, five positions were
+        trimmed on one bar, the freed budget made every symbol look
+        under-risked on the next, and AAPL bought back 16 of the 14 shares it
+        had just sold, five minutes apart.  A fixed share has no such
+        feedback: trimming a position does not license re-adding to it.
+
+        The share only bites once the book is crowded — at 2.5% over 1% per
+        trade, from the third position on — so small books still size purely
+        on the per-trade rule.  Orders are scaled down, not refused: one with
+        no room left shrinks until the minimum-size guard turns it away.
+        Trims are unaffected; they only ever release risk.
 
         Returns
         -------
@@ -1278,30 +1288,22 @@ class RiskManager:
 
         stop_fraction = (entry - stop) / entry          # loss per $ of notional
         budget        = self._max_portfolio_risk * equity
-        used          = self.portfolio_heat(portfolio_state, exclude=signal.symbol)
         candidate     = size_pct * leverage * equity * stop_fraction
 
-        if used + candidate <= budget:
+        held    = portfolio_state.positions.get(signal.symbol)
+        slots   = portfolio_state.n_open_positions
+        if held is None or held.shares <= 0:
+            slots += 1                     # this order would open a new one
+        allowed = budget / max(slots, 1)
+
+        if candidate <= allowed:
             return size_pct, []
-
-        allowed = max(budget - used, 0.0)
-
-        # A position already open gets a floor: its pro-rata share of the
-        # budget.  Without it an over-budget book drives every target to zero
-        # and the bot liquidates everything the moment a risk metric is
-        # breached — de-risking is the job here, wholesale liquidation is the
-        # circuit breaker's, and the two should not be confused.  A symbol not
-        # yet held has no floor: with no budget left, it does not get opened.
-        held = portfolio_state.positions.get(signal.symbol)
-        if held is not None and held.shares > 0:
-            n_open  = max(portfolio_state.n_open_positions, 1)
-            allowed = max(allowed, budget / n_open)
 
         capped = allowed / (leverage * equity * stop_fraction)
         return capped, [
             f"Portfolio-risk cap: size {size_pct:.2%} → {capped:.2%} "
-            f"(book already risks ${used:,.0f} of the "
-            f"${budget:,.0f} budget = {self._max_portfolio_risk:.1%} of NAV)"
+            f"(${allowed:,.0f} is this position's share of the ${budget:,.0f} "
+            f"risk budget across {slots} slots)"
         ]
 
     def _classify_reduction(

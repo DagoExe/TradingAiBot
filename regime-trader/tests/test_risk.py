@@ -539,16 +539,20 @@ class TestPortfolioHeatCap:
         state.positions["SYM0"].stop_loss = 120.0       # ratcheted above price
         assert rm.portfolio_heat(state) == 0.0
 
-    def test_first_positions_keep_their_full_size(self, rm):
-        state = self._state(0)
+    def test_a_small_book_sizes_purely_on_the_per_trade_rule(self, rm):
+        """At 2.5% over 1% per trade the share only bites from the third on."""
+        state = self._state(1)
         dec   = rm.validate_signal(_make_signal(symbol="SPY"), state)
 
         assert dec.approved
         assert not any("Portfolio-risk cap" in m for m in dec.modifications)
 
-    def test_a_full_book_scales_the_next_order_down(self, rm):
-        """Budget 2.5%, book already at 2% → the next order gets the last 0.5%."""
-        state = self._state(2)                       # 2% used
+    def test_a_crowded_book_gives_each_position_its_share(self, risk_cfg):
+        """Nine slots against a 2.5% budget → 0.28% of NAV each."""
+        rm    = RiskManager({"risk": {**risk_cfg, "max_concurrent": 10}})
+        # Small positions: this rule is about the risk budget, and a book fat
+        # enough to trip the exposure cap would be testing that instead.
+        state = self._state(8, risk_each_pct=0.0025)
         sig   = _make_signal(symbol="SPY", entry_price=400.0, stop_loss=380.0)
 
         dec = rm.validate_signal(sig, state)
@@ -561,14 +565,30 @@ class TestPortfolioHeatCap:
             * state.equity
             * (sig.entry_price - sig.stop_loss) / sig.entry_price
         )
-        assert risk == pytest.approx(500.0, rel=1e-3)   # 2.5% − 2% of 100k
+        assert risk == pytest.approx(0.025 * state.equity / 9, rel=1e-3)
 
-    def test_an_exhausted_budget_leaves_nothing_to_open(self, rm):
-        state = self._state(3)                       # 3% used, over the 2.5% cap
-        dec   = rm.validate_signal(_make_signal(symbol="SPY"), state)
+    def test_trimming_does_not_license_re_adding(self, rm):
+        """The failure a residual budget produced, pinned down.
 
-        assert not dec.approved
-        assert dec.rejection_code == RejectionReason.POSITION_TOO_SMALL
+        Measured 2026-09-11: five positions were trimmed on one bar, the
+        freed budget made every symbol look under-risked on the next, and
+        AAPL bought back 16 of the 14 shares it had just sold. A symbol's
+        share must not grow because its neighbours shrank.
+        """
+        crowded = self._state(9)
+        sig     = _make_signal(symbol="SYM0", entry_price=100.0, stop_loss=90.0)
+        before  = rm.validate_signal(sig, crowded).modified_signal.position_size_pct
+
+        # Everyone else halves their risk; SYM0's share must not move.
+        for sym, pos in crowded.positions.items():
+            if sym != "SYM0":
+                pos.shares /= 2
+
+        after = rm.validate_signal(sig, crowded).modified_signal.position_size_pct
+
+        assert after == pytest.approx(before), (
+            "a trim elsewhere must not raise this position's allowance"
+        )
 
     def test_the_cap_never_blocks_a_trim(self, rm):
         """Selling only ever releases budget, so it must pass either way."""
