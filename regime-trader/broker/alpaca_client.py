@@ -765,6 +765,7 @@ class AlpacaClient:
 
         Retries on:
         * HTTP 429 (rate limit)
+        * HTTP 5xx (the broker's own side failing)
         * Transient network errors (ConnectionError, TimeoutError, OSError)
 
         All other exceptions are re-raised immediately.
@@ -780,8 +781,9 @@ class AlpacaClient:
                 exc_str  = str(exc).lower()
                 is_rate   = "429" in str(exc) or "rate limit" in exc_str or "too many" in exc_str
                 is_net    = isinstance(exc, (ConnectionError, TimeoutError, OSError))
+                is_server = _is_server_error(exc)
 
-                if (is_rate or is_net) and attempt < _MAX_RETRIES:
+                if (is_rate or is_net or is_server) and attempt < _MAX_RETRIES:
                     logger.warning(
                         "Alpaca API error (attempt %d/%d, retry in %.1fs): %s",
                         attempt + 1, _MAX_RETRIES, delay, exc,
@@ -1028,6 +1030,36 @@ class AlpacaClient:
 # ─────────────────────────────────────────────────────────────────────────────
 # Module-level helpers
 # ─────────────────────────────────────────────────────────────────────────────
+
+def _is_server_error(exc: Exception) -> bool:
+    """True when *exc* is the broker's own side failing (HTTP 5xx).
+
+    Worth retrying and, until 2026-09-11, wasn't: Alpaca answered
+    ``GET /v2/clock`` with a 500 for several minutes and the bot treated it
+    as fatal, crash-looping while positions were open.
+
+    alpaca-py's APIError exposes ``status_code``, but only when it kept the
+    underlying HTTP error — its own message carries no code at all
+    (``{"message":"Internal Server Error"}``) — so the wrapped exception and
+    the text are both checked.
+    """
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int) and 500 <= status < 600:
+        return True
+
+    cause = getattr(exc, "__cause__", None) or getattr(exc, "_http_error", None)
+    cause_status = getattr(getattr(cause, "response", None), "status_code", None)
+    if isinstance(cause_status, int) and 500 <= cause_status < 600:
+        return True
+
+    text = f"{exc} {cause or ''}".lower()
+    return any(
+        marker in text
+        for marker in ("500 server error", "502 server error", "503 server error",
+                       "504 server error", "internal server error", "bad gateway",
+                       "service unavailable", "gateway timeout")
+    )
+
 
 def _require_alpaca_py() -> None:
     """Raise a clear RuntimeError if alpaca-py is not installed."""

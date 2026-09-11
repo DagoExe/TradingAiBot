@@ -1,0 +1,137 @@
+"""
+tests/test_broker_resilience.py
+===============================
+How the bot behaves when Alpaca itself is the thing that is broken.
+
+Measured 2026-09-11: ``GET /v2/clock`` answered HTTP 500 for several minutes.
+``_with_retry`` only ever retried rate limits and network errors, so the
+server error propagated; ``_check_market_hours`` — a startup courtesy that
+decides whether to wait for the open — let it escape; and the process died on
+every start, crash-looping under ``restart: unless-stopped`` with five
+positions open. A broker having a bad minute must not take the bot down.
+"""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+import main
+from broker.alpaca_client import AlpacaClient, _is_server_error
+
+
+class _Response:
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
+
+
+class _HttpError(Exception):
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"{status_code} Server Error")
+        self.response = _Response(status_code)
+
+
+class _ApiError(Exception):
+    """Shaped like alpaca-py's APIError: no code in the message itself."""
+
+    def __init__(self, status_code: int | None, message: str = "Internal Server Error"):
+        super().__init__('{"message":"%s"}' % message)
+        self._status_code = status_code
+
+    @property
+    def status_code(self):
+        return self._status_code
+
+
+# ---------------------------------------------------------------------------
+# Recognising a server-side failure
+# ---------------------------------------------------------------------------
+
+class TestIsServerError:
+
+    def test_status_code_attribute(self):
+        assert _is_server_error(_ApiError(500)) is True
+        assert _is_server_error(_ApiError(503)) is True
+
+    def test_wrapped_http_error(self):
+        """alpaca-py keeps the HTTP error but its own message has no code."""
+        exc = _ApiError(None)
+        exc.__cause__ = _HttpError(502)
+        assert _is_server_error(exc) is True
+
+    def test_message_text_alone_is_enough(self):
+        assert _is_server_error(Exception("Internal Server Error")) is True
+        assert _is_server_error(Exception("503 Server Error: Service Unavailable")) is True
+
+    def test_client_errors_are_not_retried(self):
+        """A 4xx is our fault and repeating it just repeats the mistake."""
+        assert _is_server_error(_ApiError(422, "insufficient qty")) is False
+        assert _is_server_error(_ApiError(403, "forbidden")) is False
+        assert _is_server_error(Exception("client_order_id must be unique")) is False
+
+
+# ---------------------------------------------------------------------------
+# Retrying through an outage
+# ---------------------------------------------------------------------------
+
+class TestWithRetry:
+
+    @pytest.fixture
+    def client(self) -> AlpacaClient:
+        return object.__new__(AlpacaClient)
+
+    def test_server_error_is_retried_until_it_succeeds(self, client):
+        call = MagicMock(side_effect=[_ApiError(500), _ApiError(500), "clock"])
+
+        with patch("broker.alpaca_client.time.sleep"):
+            assert client._with_retry(call) == "clock"
+
+        assert call.call_count == 3
+
+    def test_server_error_eventually_gives_up(self, client):
+        call = MagicMock(side_effect=_ApiError(500))
+
+        with patch("broker.alpaca_client.time.sleep"), pytest.raises(Exception):
+            client._with_retry(call)
+
+        assert call.call_count > 1, "a 5xx must be retried before giving up"
+
+    def test_client_error_is_raised_immediately(self, client):
+        call = MagicMock(side_effect=_ApiError(422, "insufficient qty"))
+
+        with patch("broker.alpaca_client.time.sleep"), pytest.raises(Exception):
+            client._with_retry(call)
+
+        assert call.call_count == 1
+
+
+# ---------------------------------------------------------------------------
+# The startup check that must never be fatal
+# ---------------------------------------------------------------------------
+
+class TestMarketHoursCheckSurvivesAnOutage:
+
+    def _trader(self, clock_side_effect):
+        trader = object.__new__(main.LiveTrader)
+        trader.alpaca_client = MagicMock()
+        trader.alpaca_client.get_clock.side_effect = clock_side_effect
+        trader._shutdown = MagicMock()
+        return trader
+
+    def test_unreachable_clock_does_not_stop_startup(self):
+        """The bot has to come up: its positions are open either way."""
+        trader = self._trader(_ApiError(500))
+
+        trader._check_market_hours()      # must not raise
+
+    def test_a_working_clock_is_still_used(self):
+        trader = self._trader(None)
+        trader.alpaca_client.get_clock.side_effect = None
+        trader.alpaca_client.get_clock.return_value = {
+            "is_open": True, "next_open": None, "next_close": None,
+        }
+
+        trader._check_market_hours()
+
+        trader.alpaca_client.get_clock.assert_called_once()

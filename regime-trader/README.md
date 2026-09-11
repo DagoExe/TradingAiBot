@@ -492,7 +492,7 @@ risk:
   max_exposure:         0.80   # 80 % gross long exposure
   max_leverage:         1.25
   max_single_position:  0.15   # 15 % per symbol
-  max_concurrent:       5      # simultaneous open positions
+  max_concurrent:       10     # simultaneous open positions (= whole universe)
   max_daily_trades:     20
   daily_dd_reduce:      0.02   # -2 % → 50 % size reduction
   daily_dd_halt:        0.03   # -3 % → trading halt

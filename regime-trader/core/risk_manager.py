@@ -50,7 +50,7 @@ Portfolio-level limits (from settings.yaml)
 max_exposure         0.80     Total gross market exposure / NAV
 max_single_position  0.15     Any single symbol / NAV
 max_correlated       0.30     Sector bucket / NAV
-max_concurrent       5        Open positions at any time
+max_concurrent       10       Open positions at any time
 max_daily_trades     20       New orders per calendar day
 max_leverage         1.25     Gross notional / NAV
 

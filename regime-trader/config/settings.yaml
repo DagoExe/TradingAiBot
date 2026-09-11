@@ -114,8 +114,13 @@ risk:
   # Maximum allocation to any single symbol as a fraction of NAV
   max_single_position: 0.15
 
-  # Maximum number of open positions at any time
-  max_concurrent: 5
+  # Maximum number of open positions at any time.  10 = the whole universe
+  # above may be held at once.  Note what that does to aggregate risk: each
+  # position risks up to max_risk_per_trade down to its stop, so ten of them
+  # gapping through their stops together costs roughly twice what five would
+  # — enough to cross daily_dd_halt and liquidate the book.  max_exposure
+  # still caps the total at 80% of NAV whatever this number says.
+  max_concurrent: 10
 
   # When more positions are open than max_concurrent, market-close the excess
   # worst-unrealised-P&L-first until the count is back at the limit.

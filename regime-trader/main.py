@@ -827,8 +827,21 @@ class LiveTrader:
         # order_executor wired after risk_manager is ready (step 4)
 
     def _check_market_hours(self) -> None:
-        clock = self.alpaca_client.get_clock()
-        now   = pd.Timestamp.now(tz="UTC")
+        try:
+            clock = self.alpaca_client.get_clock()
+        except Exception as exc:
+            # A courtesy check at startup — it decides whether to wait for the
+            # open and what to log, nothing more.  On 2026-09-11 Alpaca served
+            # 500s on /v2/clock for minutes and this killed the process on
+            # every start, crash-looping with positions open: the one moment
+            # the bot most needs to be running.  _is_market_hours() covers the
+            # rest of the session from the local clock anyway.
+            logger.warning(
+                "Market clock unavailable (%s) — continuing without it; "
+                "market hours fall back to the local estimate.", exc,
+            )
+            return
+        now = pd.Timestamp.now(tz="UTC")
         logger.info(
             "Clock: is_open=%s  next_open=%s  next_close=%s",
             clock["is_open"],
