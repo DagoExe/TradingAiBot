@@ -88,8 +88,13 @@ strategy:
   # Leverage multiplier applied in the low-volatility trending regime
   low_vol_leverage: 1.25
 
-  # Minimum absolute deviation from target weight before a rebalance trade
-  # is triggered (avoids excessive churning on small drifts)
+  # How far an OPEN position must sit from its target before it is traded,
+  # as a fraction OF THE POSITION'S OWN VALUE (avoids churning on small
+  # drifts).  0.10 → a position more than 10% away from target is corrected.
+  # Measured against the position, not NAV: against NAV, positions smaller
+  # than the threshold could never be traded at all — not even closed out,
+  # since a full exit scored less than the threshold and was skipped as too
+  # small to bother with.  Opening trades from flat are not gated by it.
   rebalance_threshold: 0.10
 
   # Multiplier applied to position sizes when HMM posterior < min_confidence

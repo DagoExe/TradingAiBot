@@ -226,12 +226,94 @@ class TestOrderExecutorSignalExecution:
         }
         executor = OrderExecutor(mock_alpaca_client, risk_manager, config)
         signal   = _make_signal(position_size_pct=0.20)  # 20% target
-        # Existing 15k → delta 5k = 5% of NAV < 50% threshold → skip
+        # Existing 15k → delta 5k = 33% of the position < 50% threshold → skip
 
         records = executor.execute_signal(
             signal            = signal,
             current_prices    = {"SPY": 100.0},
             current_positions = {"SPY": 15_000.0},
+            portfolio_nav     = 100_000.0,
+        )
+
+        assert records == []
+        mock_alpaca_client.submit_order.assert_not_called()
+
+    def test_full_exit_always_clears_the_threshold(
+        self, mock_alpaca_client, risk_manager
+    ):
+        """Selling a position out entirely is never "too small to bother with".
+
+        Measured against NAV it was: five positions at ~9% of NAV each
+        against a 10% threshold meant a complete exit scored 9.1% and got
+        skipped, so no reduction could fire in any market (2026-09-11).
+        Against the position it is 100% by definition.
+        """
+        config = {
+            "broker":   {"use_bracket_orders": False},
+            "strategy": {"rebalance_threshold": 0.10},
+            "risk":     {},
+        }
+        executor = OrderExecutor(mock_alpaca_client, risk_manager, config)
+        mock_alpaca_client.submit_order.return_value = _make_order_dict(side="sell")
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.LimitOrderRequest", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()), \
+             patch("broker.order_executor.OrderSide", MagicMock()):
+            records = executor.execute_signal(
+                signal            = _make_signal(direction=Direction.FLAT),
+                current_prices    = {"SPY": 100.0},
+                current_positions = {"SPY": 9_000.0},     # 9% of NAV
+                portfolio_nav     = 100_000.0,
+            )
+
+        assert len(records) == 1
+        assert records[0].side == "sell"
+
+    def test_drift_is_measured_against_the_position_not_nav(
+        self, mock_alpaca_client, risk_manager
+    ):
+        """A 12%-off position is traded even though it is 6% of NAV."""
+        config = {
+            "broker":   {"use_bracket_orders": False},
+            "strategy": {"rebalance_threshold": 0.10},
+            "risk":     {},
+        }
+        executor = OrderExecutor(mock_alpaca_client, risk_manager, config)
+        mock_alpaca_client.submit_order.return_value = _make_order_dict(side="sell")
+
+        # Held 50k, target 44k → delta 6k: 6% of NAV (old rule: skip),
+        # 12% of the position (new rule: trade).
+        signal = _make_signal(position_size_pct=0.44, stop_loss=95.0)
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.LimitOrderRequest", MagicMock()), \
+             patch("broker.order_executor.StopOrderRequest", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()), \
+             patch("broker.order_executor.OrderSide", MagicMock()):
+            records = executor.execute_signal(
+                signal            = signal,
+                current_prices    = {"SPY": 100.0},
+                current_positions = {"SPY": 50_000.0},
+                portfolio_nav     = 100_000.0,
+            )
+
+        assert records and records[0].side == "sell"
+
+    def test_small_drift_on_a_large_position_still_skipped(
+        self, mock_alpaca_client, risk_manager
+    ):
+        """The anti-churn purpose survives: 4% off target is left alone."""
+        config = {
+            "broker":   {"use_bracket_orders": False},
+            "strategy": {"rebalance_threshold": 0.10},
+            "risk":     {},
+        }
+        executor = OrderExecutor(mock_alpaca_client, risk_manager, config)
+
+        records = executor.execute_signal(
+            signal            = _make_signal(position_size_pct=0.48),
+            current_prices    = {"SPY": 100.0},
+            current_positions = {"SPY": 50_000.0},     # target 48k → 4% drift
             portfolio_nav     = 100_000.0,
         )
 

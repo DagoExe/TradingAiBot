@@ -251,7 +251,7 @@ class OrderExecutor:
         -----
         1. Determine target notional from signal.direction + position_size_pct.
         2. Compute delta = target − current notional.
-        3. Skip if |delta| / nav < rebalance_threshold.
+        3. Skip if |delta| / position value < rebalance_threshold.
         4. Convert delta to shares at current price.
         5. Skip if |notional| < _MIN_ORDER_USD.
         6. Submit bracket order (when stop_loss valid) or simple limit order.
@@ -291,13 +291,25 @@ class OrderExecutor:
         # sizes (gap-risk cap, 1% rule) are routinely below the threshold
         # and would otherwise never be opened at all.  The $100 minimum
         # notional guard below still applies to every order.
+        #
+        # The drift is measured against the POSITION, not NAV: "how far is
+        # this position from where it should be" is the question the
+        # threshold is actually asking, and it is the only reading under
+        # which a full exit always clears it.  Against NAV it asked
+        # something else entirely — measured 2026-09-11, five positions at
+        # ~9% of NAV each against a 10% threshold meant that selling one out
+        # COMPLETELY scored 9.1% and was skipped as too small to bother
+        # with, so no reduction could fire at all, in any market.
         has_position = abs(current_notional) > _MIN_ORDER_USD
-        if has_position and abs(delta_notional) / max(portfolio_nav, 1.0) < self._rebalance_th:
-            logger.debug(
-                "execute_signal: %s delta=%.2f below rebalance_threshold=%.0f%% — skipped",
-                sym, delta_notional, self._rebalance_th * 100,
-            )
-            return []
+        if has_position:
+            drift = abs(delta_notional) / abs(current_notional)
+            if drift < self._rebalance_th:
+                logger.debug(
+                    "execute_signal: %s delta=%.2f is %.1f%% of the position, "
+                    "below rebalance_threshold=%.0f%% — skipped",
+                    sym, delta_notional, drift * 100, self._rebalance_th * 100,
+                )
+                return []
 
         # Convert to shares (signed: positive=buy, negative=sell)
         qty_signed = self._notional_to_shares(sym, delta_notional, price)
