@@ -389,6 +389,49 @@ class TestHttpEndpoints:
     #: and everything else stays inlined.
     _ALLOWED_EXTERNAL_URLS = ("https://telegram.org/js/telegram-web-app.js",)
 
+    def test_positions_carry_their_exit_info(self, tmp_path):
+        """The payload must pass through what each position is waiting for."""
+        now  = wd.utcnow()
+        snap = _snapshot(now, positions_detail=[{
+            "symbol": "SPY", "qty": 100.0, "avg_entry_price": 90.0,
+            "current_price": 100.0, "market_value": 10_000.0,
+            "unrealised_pl": 1_000.0, "unrealised_pl_pct": 0.11,
+            "stop_price": 95.0, "weight_pct": 0.1,
+            "target_value": 9_000.0, "trim_above_price": 100.0,
+            "closing_next": True,
+        }])
+
+        row = wd.build_state_payload(snap, None, now=now)["positions"][0]
+
+        assert row["stop_price"]       == pytest.approx(95.0)
+        assert row["target_value"]     == pytest.approx(9_000.0)
+        assert row["trim_above_price"] == pytest.approx(100.0)
+        assert row["closing_next"] is True
+
+    def test_snapshot_without_exit_info_says_unknown(self, tmp_path):
+        """A snapshot written before these keys must not invent prices."""
+        now  = wd.utcnow()
+        snap = _snapshot(now, positions_detail=[{
+            "symbol": "SPY", "qty": 100.0, "avg_entry_price": 90.0,
+            "current_price": 100.0, "market_value": 10_000.0,
+            "unrealised_pl": 1_000.0, "unrealised_pl_pct": 0.11,
+        }])
+
+        row = wd.build_state_payload(snap, None, now=now)["positions"][0]
+
+        assert row["target_value"] is None
+        assert row["trim_above_price"] is None
+        assert row["closing_next"] is False
+
+    def test_symbols_only_snapshot_still_has_the_exit_keys(self):
+        """The oldest fallback shape must not break the renderer either."""
+        now  = wd.utcnow()
+        row  = wd.build_state_payload(_snapshot(now), None, now=now)["positions"][0]
+
+        assert row["target_value"] is None
+        assert row["trim_above_price"] is None
+        assert row["closing_next"] is False
+
     def test_access_log_flag_reads_the_environment(self, monkeypatch):
         """Off by default; the diagnostic switch has to be asked for."""
         from monitoring.web_dashboard import _env_flag

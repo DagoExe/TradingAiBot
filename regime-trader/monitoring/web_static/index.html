@@ -104,6 +104,19 @@
   tbody tr:last-child td { border-bottom: none; }
   .sym { font-weight: 700; }
 
+  /* Plain-language "when do I sell this one" line under every position. It
+     is the only cell in the table allowed to wrap, and it takes over the row
+     border so the sentence reads as part of the position above it rather
+     than as a row of its own. */
+  tr.figures td { border-bottom: none; }
+  tr.why td {
+    text-align: left; white-space: normal; padding: 0 8px 10px;
+    color: var(--muted); font-size: 12px; line-height: 1.55;
+  }
+  tr.why b     { color: var(--text); font-weight: 600; }
+  tr.why .soon { color: var(--amber); }
+  tr.why .now  { color: var(--red); }
+
   /* ── Events ─────────────────────────────────────────────────────────── */
   .events { list-style: none; margin: 0; padding: 0; max-height: 260px; overflow-y: auto; }
   .events li { display: flex; gap: 10px; padding: 6px 0; border-bottom: 1px solid rgba(34,48,64,.5); font-size: 13px; }
@@ -371,11 +384,51 @@
   }
 
   // ── Positions ──────────────────────────────────────────────────────────
+
+  // "When do I sell this one", in words. Every position has two exits: the
+  // stop that closes it out, and the trim that cuts it back when it grows
+  // past its target. Both are prices the operator can watch for, so both are
+  // stated as prices and as the move needed to get there.
+  function sellStory(p) {
+    var price = Number(p.current_price) || 0;
+    var bits  = [];
+
+    if (p.closing_next) {
+      bits.push('<span class="now"><b>La sto chiudendo adesso</b>: ho più posizioni ' +
+                'aperte del consentito e questa è fra le più in perdita.</span>');
+    }
+
+    if (p.stop_price && price > 0) {
+      var down = Math.max((price - p.stop_price) / price, 0);
+      bits.push('🛑 <b>Vendo tutto</b> se il prezzo scende a <b>' + money(p.stop_price) +
+                "</b>: da qui manca " +
+                '<span class="' + (down <= 0.02 ? "soon" : "") + '">' + pct(down, 1) + "</span>.");
+    } else {
+      bits.push('🛑 <span class="soon">Nessun prezzo di sicurezza impostato</span> — ' +
+                "questa posizione non ha una via d'uscita automatica.");
+    }
+
+    if (p.trim_above_price && price > 0) {
+      if (p.trim_above_price <= price) {
+        bits.push('✂️ <span class="soon"><b>Ne vendo un pezzo</b> appena il mercato riapre</span>: ' +
+                  "è già più grande di quanto dovrebbe essere.");
+      } else {
+        var up = (p.trim_above_price - price) / price;
+        bits.push("✂️ <b>Ne vendo un pezzo</b> se sale a <b>" + money(p.trim_above_price) +
+                  "</b>, cioè +" + pct(up, 1) + " da qui.");
+      }
+    } else {
+      bits.push("✂️ Quanto debba valere non l'ho ancora deciso: lo calcolo alla prossima barra.");
+    }
+
+    return bits.join(" ");
+  }
+
   function renderPositions(rows) {
     var wrap = $("positionsWrap");
     if (!rows.length) { wrap.innerHTML = '<div class="empty">No open positions.</div>'; return; }
     var body = rows.map(function (p) {
-      return "<tr>" +
+      return '<tr class="figures">' +
         '<td class="sym">' + p.symbol + "</td>" +
         "<td>" + (Number(p.qty) || 0).toFixed(3) + "</td>" +
         "<td>" + money(p.avg_entry_price) + "</td>" +
@@ -384,7 +437,8 @@
         '<td class="' + cls(p.unrealised_pl) + '">' + signed(p.unrealised_pl) + "</td>" +
         "<td>" + (p.stop_price ? money(p.stop_price) : "—") + "</td>" +
         "<td>" + pct(p.weight_pct, 1) + "</td>" +
-        "</tr>";
+        "</tr>" +
+        '<tr class="why"><td colspan="8">' + sellStory(p) + "</td></tr>";
     }).join("");
     wrap.innerHTML =
       "<table><thead><tr><th>Symbol</th><th>Qty</th><th>Entry</th><th>Last</th>" +

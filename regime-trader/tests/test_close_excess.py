@@ -55,6 +55,8 @@ def _trader(positions: dict, max_concurrent: int = 5, **overrides):
     trader._close_excess_by_pnl = True
     trader._max_concurrent      = max_concurrent
     trader._closing             = set()
+    trader._last_targets        = {}
+    trader._rebalance_threshold = 0.10
     trader._recent_events       = collections.deque(maxlen=50)
     trader.telegram             = MagicMock()
     trader.order_executor       = MagicMock()
@@ -206,3 +208,75 @@ class TestCloseExcessPositions:
             trader._close_excess_positions()
 
         trader.order_executor.close_position.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# What the dashboard tells the operator about each position's exits
+# ---------------------------------------------------------------------------
+
+class TestSellInfoForTheDashboard:
+    """"When does this sell?" used to be unanswerable from the panel."""
+
+    def _metrics(self, positions, nav=100_000.0):
+        m = MagicMock()
+        m.positions  = positions
+        m.total_nav  = nav
+        return m
+
+    def test_trim_price_is_where_the_position_outgrows_its_target(self):
+        trader = _trader({})
+        trader._rebalance_threshold = 0.10
+        # Target $9,000 over 100 shares: the position is 10% above target
+        # once it is worth $10,000, i.e. at $100/share.
+        assert trader._trim_above_price(9_000.0, 100.0) == pytest.approx(100.0)
+
+    def test_trim_price_is_unknown_without_a_target_or_shares(self):
+        trader = _trader({})
+        trader._rebalance_threshold = 0.10
+        assert trader._trim_above_price(None, 100.0) is None
+        assert trader._trim_above_price(0.0, 100.0) is None
+        assert trader._trim_above_price(9_000.0, 0.0) is None
+
+    def test_rows_carry_both_exits(self):
+        positions = {"SPY": _position("SPY", +0.05, qty=100.0)}
+        positions["SPY"].stop_price = 95.0
+        trader = _trader(positions)
+        trader._rebalance_threshold = 0.10
+        trader._last_targets = {"SPY": 9_000.0}
+
+        row = trader._positions_detail(self._metrics(positions))[0]
+
+        assert row["stop_price"]       == pytest.approx(95.0)
+        assert row["target_value"]     == pytest.approx(9_000.0)
+        assert row["trim_above_price"] == pytest.approx(100.0)
+        assert row["closing_next"] is False
+
+    def test_unevaluated_symbol_says_nothing_rather_than_guessing(self):
+        positions = {"SPY": _position("SPY", +0.05, qty=100.0)}
+        trader = _trader(positions)
+        trader._last_targets = {}
+
+        row = trader._positions_detail(self._metrics(positions))[0]
+
+        assert row["target_value"] is None
+        assert row["trim_above_price"] is None
+
+    def test_closing_next_names_the_position_that_actually_goes(self):
+        """The panel and the closing loop read the same decision.
+
+        Anything else and the dashboard announces one position while the bot
+        closes another.
+        """
+        positions = {
+            "SPY":  _position("SPY",  +0.05),
+            "QQQ":  _position("QQQ",  -0.12),   # worst → this one goes
+            "AMD":  _position("AMD",  -0.02),
+        }
+        trader = _trader(positions, max_concurrent=2)
+
+        rows    = {r["symbol"]: r for r in trader._positions_detail(self._metrics(positions))}
+        with patch("main._is_market_hours", return_value=True):
+            trader._close_excess_positions()
+        closed  = [c.args[0] for c in trader.order_executor.close_position.call_args_list]
+
+        assert [s for s, r in rows.items() if r["closing_next"]] == closed == ["QQQ"]

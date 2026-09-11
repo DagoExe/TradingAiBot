@@ -56,7 +56,7 @@ import threading
 import time
 import traceback
 from pathlib import Path
-from typing import Deque, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional
 
 import pandas as pd
 from dotenv import load_dotenv
@@ -467,6 +467,14 @@ class LiveTrader:
         # visible until the fill lands, and re-sending would double-sell it.
         self._closing: set = set()
 
+        # symbol → the notional the risk manager last approved for it.  Kept
+        # so the dashboard can tell the operator WHEN a position would be
+        # trimmed, instead of leaving "when does this sell?" unanswerable.
+        self._last_targets: Dict[str, float] = {}
+        self._rebalance_threshold = float(
+            self._strategy_cfg.get("rebalance_threshold", 0.10)
+        )
+
         # Feed health
         self._feed_healthy = True
         self._last_bar_ts: Optional[pd.Timestamp] = None
@@ -641,6 +649,32 @@ class LiveTrader:
         for sym, stop_price in stops.items():
             self.position_tracker.set_stop_price(sym, stop_price)
 
+    def _excess_close_candidates(self, positions: Dict[str, Any]) -> List[str]:
+        """Symbols the excess-position rule would close next, worst P&L first.
+
+        The single source of that decision: the closing loop acts on it and
+        the dashboard shows it, so the panel can never name a different
+        position than the one that actually goes.  Closes already in flight
+        count toward the excess — their positions stay visible until the fill
+        lands — and are never returned twice.
+        """
+        if not self._close_excess_by_pnl:
+            return []
+
+        open_positions = {
+            sym: pos for sym, pos in positions.items()
+            if float(getattr(pos, "qty", 0.0) or 0.0) > 0
+        }
+        needed = len(open_positions) - self._max_concurrent - len(self._closing)
+        if needed <= 0:
+            return []
+
+        ranked = sorted(
+            open_positions.values(),
+            key=lambda p: float(getattr(p, "unrealised_pl_pct", 0.0) or 0.0),
+        )
+        return [p.symbol for p in ranked if p.symbol not in self._closing][:needed]
+
     def _close_excess_positions(self) -> None:
         """Close positions above ``max_concurrent``, worst P&L first.
 
@@ -669,14 +703,9 @@ class LiveTrader:
         # Anything that has actually gone is no longer "in flight"
         self._closing &= set(positions)
 
-        # Closes already in flight count toward the excess — their positions
-        # stay visible until the fill lands.
-        needed = len(positions) - self._max_concurrent - len(self._closing)
-        if needed <= 0:
-            return
-
-        ranked  = sorted(positions.values(), key=lambda p: p.unrealised_pl_pct)
-        targets = [p for p in ranked if p.symbol not in self._closing][:needed]
+        targets = [
+            positions[sym] for sym in self._excess_close_candidates(positions)
+        ]
 
         for pos in targets:
             rec = self.order_executor.close_position(pos.symbol)
@@ -686,9 +715,10 @@ class LiveTrader:
                 # never selected — quite possibly a winner — because an
                 # unrelated symbol's close request failed.
                 logger.error(
-                    "Excess-position close FAILED for %s — still %d over the "
-                    "limit of %d, retrying next sync",
-                    pos.symbol, needed, self._max_concurrent,
+                    "Excess-position close FAILED for %s — still %d position(s) "
+                    "over the limit of %d, retrying next sync",
+                    pos.symbol, len(positions) - self._max_concurrent,
+                    self._max_concurrent,
                 )
                 continue
 
@@ -1541,6 +1571,16 @@ class LiveTrader:
 
             final_sig = decision.modified_signal or sig
 
+            # Remember what the risk manager just decided this position
+            # should be worth — the dashboard turns it into the price at
+            # which the position gets trimmed.
+            try:
+                self._last_targets[final_sig.symbol] = (
+                    float(final_sig.position_size_pct) * float(final_sig.leverage) * nav
+                )
+            except (TypeError, ValueError):
+                pass
+
             # In dry-run the executor runs the full sizing pipeline but
             # simulates the fill and logs it to logs/dry_run_trades.jsonl.
             self.telegram.notify_signal(
@@ -2079,20 +2119,31 @@ class LiveTrader:
         }
 
     def _positions_detail(self, metrics) -> List[dict]:
-        """Per-position rows for the web dashboard (prices, stop, weight)."""
+        """Per-position rows for the web dashboard (prices, stop, weight).
+
+        Also carries what each position is waiting for, because "when does
+        this sell?" was a question the panel could not answer: ``stop_price``
+        is the price that closes it out, ``trim_above_price`` the price at
+        which it is trimmed back toward target, and ``closing_next`` says it
+        is already queued for the excess-position close-out.
+        """
         rows: List[dict] = []
         if not metrics or not metrics.positions:
             return rows
         nav = float(getattr(metrics, "total_nav", 0.0) or 0.0)
+        closing_next = set(self._excess_close_candidates(metrics.positions))
         for sym, pos in metrics.positions.items():
             try:
                 market_value = float(getattr(pos, "market_value", 0.0) or 0.0)
                 stop         = getattr(pos, "stop_price", None)
+                price        = float(getattr(pos, "current_price", 0.0) or 0.0)
+                qty          = float(getattr(pos, "qty", 0.0) or 0.0)
+                target       = self._last_targets.get(str(sym))
                 rows.append({
                     "symbol":            str(sym),
-                    "qty":               float(getattr(pos, "qty",               0.0) or 0.0),
+                    "qty":               qty,
                     "avg_entry_price":   float(getattr(pos, "avg_entry_price",   0.0) or 0.0),
-                    "current_price":     float(getattr(pos, "current_price",     0.0) or 0.0),
+                    "current_price":     price,
                     "market_value":      market_value,
                     "unrealised_pl":     float(getattr(pos, "unrealised_pl",     0.0) or 0.0),
                     "unrealised_pl_pct": float(getattr(pos, "unrealised_pl_pct", 0.0) or 0.0),
@@ -2100,10 +2151,39 @@ class LiveTrader:
                     "weight_pct":        market_value / nav if nav > 1 else 0.0,
                     "regime_at_entry":   str(getattr(pos, "regime_at_entry", "?") or "?"),
                     "holding_bars":      int(getattr(pos, "holding_bars", 0) or 0),
+                    "target_value":      target,
+                    "trim_above_price":  self._trim_above_price(target, qty),
+                    "closing_next":      str(sym) in closing_next or str(sym) in self._closing,
                 })
             except Exception:
                 continue
         return rows
+
+    def _trim_above_price(
+        self,
+        target_value: Optional[float],
+        qty:          float,
+    ) -> Optional[float]:
+        """Price above which the position gets trimmed back toward target.
+
+        The executor trims when the position sits further than
+        ``rebalance_threshold`` above what it should be worth::
+
+            (held − target) / held ≥ threshold   ⟺   held ≥ target / (1 − threshold)
+
+        so dividing that notional by the share count gives the price the
+        operator can actually watch for.  A result at or below the current
+        price means the trim is already due at the next bar.
+
+        Returns None when there is nothing to compute it from — no target
+        decided yet (the bot has not evaluated this symbol since it started),
+        or no shares.
+        """
+        if not target_value or target_value <= 0 or qty <= 0:
+            return None
+        if not 0 < self._rebalance_threshold < 1:
+            return None
+        return target_value / ((1.0 - self._rebalance_threshold) * qty)
 
     def _save_snapshot_now(self) -> None:
         metrics = None

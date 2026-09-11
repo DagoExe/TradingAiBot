@@ -378,6 +378,19 @@ def _normalise_positions(snap: dict, nav: float) -> List[dict]:
                 ),
                 "regime_at_entry":   str(pos.get("regime_at_entry") or "?"),
                 "holding_bars":      _i(pos.get("holding_bars")),
+                # What this position is waiting for.  None where a snapshot
+                # predates these keys, or the bot has not evaluated the
+                # symbol yet — the UI says "not known yet" rather than
+                # inventing a price.
+                "target_value":      (
+                    _f(pos.get("target_value"))
+                    if pos.get("target_value") is not None else None
+                ),
+                "trim_above_price":  (
+                    _f(pos.get("trim_above_price"))
+                    if pos.get("trim_above_price") is not None else None
+                ),
+                "closing_next":      bool(pos.get("closing_next")),
             })
         return rows
 
@@ -387,6 +400,7 @@ def _normalise_positions(snap: dict, nav: float) -> List[dict]:
             "current_price": 0.0, "market_value": 0.0, "unrealised_pl": 0.0,
             "unrealised_pl_pct": 0.0, "stop_price": None, "weight_pct": 0.0,
             "regime_at_entry": "?", "holding_bars": 0,
+            "target_value": None, "trim_above_price": None, "closing_next": False,
         }
         for sym in (snap.get("open_positions") or [])
     ]

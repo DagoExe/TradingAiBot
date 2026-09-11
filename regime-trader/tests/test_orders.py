@@ -299,6 +299,46 @@ class TestOrderExecutorSignalExecution:
 
         assert records and records[0].side == "sell"
 
+    def test_dashboard_trim_price_is_the_price_the_executor_acts_on(
+        self, mock_alpaca_client, risk_manager
+    ):
+        """The price the panel promises must be the one that actually trims.
+
+        The dashboard computes it from the threshold formula; the executor
+        applies the threshold. If the two ever drift apart the panel starts
+        announcing trims that never happen.
+        """
+        import main
+
+        trader = object.__new__(main.LiveTrader)
+        trader._rebalance_threshold = 0.10
+        trim_at = trader._trim_above_price(9_000.0, 100.0)   # $100/share
+
+        config = {
+            "broker":   {"use_bracket_orders": False},
+            "strategy": {"rebalance_threshold": 0.10},
+            "risk":     {},
+        }
+        executor = OrderExecutor(mock_alpaca_client, risk_manager, config)
+        mock_alpaca_client.submit_order.return_value = _make_order_dict(side="sell")
+        signal = _make_signal(position_size_pct=0.09)        # target $9,000 of $100k
+
+        def _run(price):
+            with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+                 patch("broker.order_executor.LimitOrderRequest", MagicMock()), \
+                 patch("broker.order_executor.StopOrderRequest", MagicMock()), \
+                 patch("broker.order_executor.AlpacaTIF", MagicMock()), \
+                 patch("broker.order_executor.OrderSide", MagicMock()):
+                return executor.execute_signal(
+                    signal            = signal,
+                    current_prices    = {"SPY": price},
+                    current_positions = {"SPY": 100.0 * price},   # 100 shares
+                    portfolio_nav     = 100_000.0,
+                )
+
+        assert _run(trim_at) != [], "at the announced price the trim must fire"
+        assert _run(trim_at * 0.99) == [], "below it, nothing should happen"
+
     def test_small_drift_on_a_large_position_still_skipped(
         self, mock_alpaca_client, risk_manager
     ):
