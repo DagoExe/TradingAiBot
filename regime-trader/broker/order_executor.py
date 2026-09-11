@@ -498,16 +498,7 @@ class OrderExecutor:
         with self._lock:
             self._open_orders[record.order_id] = record
 
-        # Schedule 30-second cancel timer
-        timer = threading.Timer(
-            _LIMIT_TIMEOUT_SECS,
-            self._cancel_if_unfilled,
-            args = [record.order_id, signal, qty, side, retry_at_market],
-        )
-        timer.daemon = True
-        timer.start()
-        with self._lock:
-            self._timers[record.order_id] = timer
+        self._schedule_cancel(record.order_id, signal, qty, side, retry_at_market)
 
         logger.info(
             "Limit %s submitted: %s  qty=%.4f  limit=%.2f  trade_id=%.8s…",
@@ -607,6 +598,22 @@ class OrderExecutor:
                 # Append — an add-on buy creates a second stop leg covering
                 # its own quantity; both legs must remain tracked.
                 self._stop_order_ids.setdefault(signal.symbol, []).append(stop_leg)
+
+        # Same 30-second timeout every other entry gets.  Without it an
+        # unfilled bracket entry sits at the broker forever while the next
+        # bar, seeing a position still short of target, submits another one:
+        # measured 2026-09-11, two AAPL entries for 10 shares each were open
+        # simultaneously against a 29-share position, and both filling would
+        # have overshot the target by more than half.  No market retry —
+        # entering at market would mean entering without the stop leg that
+        # makes this a bracket in the first place.
+        self._schedule_cancel(
+            order_id        = record.order_id,
+            signal          = signal,
+            qty             = qty,
+            side            = "buy",
+            retry_at_market = False,
+        )
 
         logger.info(
             "Bracket order submitted: %s  qty=%.4f  entry=%.2f  stop=%.2f  "
@@ -1336,22 +1343,27 @@ class OrderExecutor:
 
     def _submit_market_order(
         self,
-        symbol:        str,
-        qty:           float,
-        side:          str,
-        time_in_force: str          = "day",
-        trade_id:      Optional[str] = None,
+        symbol:          str,
+        qty:             float,
+        side:            str,
+        time_in_force:   str           = "day",
+        trade_id:        Optional[str] = None,
+        client_order_id: Optional[str] = None,
     ) -> Optional[OrderRecord]:
         """
         Submit a market order via the Alpaca client.
 
         Parameters
         ----------
-        symbol        : str
-        qty           : float   Absolute share count.
-        side          : str     "buy" | "sell"
-        time_in_force : str     "day" | "gtc"
-        trade_id      : str | None
+        symbol          : str
+        qty             : float   Absolute share count.
+        side            : str     "buy" | "sell"
+        time_in_force   : str     "day" | "gtc"
+        trade_id        : str | None   Logical trade this order belongs to.
+        client_order_id : str | None   Broker-side id; defaults to ``trade_id``.
+            Alpaca requires it to be unique across ALL orders ever submitted,
+            cancelled ones included, so a retry of an order that already used
+            the trade_id must pass a distinct value here.
 
         Returns
         -------
@@ -1366,7 +1378,7 @@ class OrderExecutor:
                 qty             = qty,
                 side            = OrderSide.BUY if side == "buy" else OrderSide.SELL,
                 time_in_force   = AlpacaTIF.DAY if time_in_force == "day" else AlpacaTIF.GTC,
-                client_order_id = trade_id,
+                client_order_id = client_order_id or trade_id,
             )
             order_dict = self.client.submit_order(request)
         except Exception as exc:
@@ -1430,6 +1442,30 @@ class OrderExecutor:
             self._open_orders[record.order_id] = record
         return record
 
+    def _schedule_cancel(
+        self,
+        order_id:        str,
+        signal:          Signal,
+        qty:             float,
+        side:            str,
+        retry_at_market: bool,
+    ) -> None:
+        """Arm the ``_LIMIT_TIMEOUT_SECS`` cancel timer for a resting order.
+
+        Every limit order this bot places gets one — an order left resting at
+        the broker is an order the next bar cannot see, and it will happily
+        submit another one just like it.
+        """
+        timer = threading.Timer(
+            _LIMIT_TIMEOUT_SECS,
+            self._cancel_if_unfilled,
+            args = [order_id, signal, qty, side, retry_at_market],
+        )
+        timer.daemon = True
+        timer.start()
+        with self._lock:
+            self._timers[order_id] = timer
+
     def _cancel_if_unfilled(
         self,
         order_id:        str,
@@ -1484,12 +1520,19 @@ class OrderExecutor:
             rec.status = OrderStatus.CANCELLED
 
         if retry_at_market:
-            # Re-use the same trade_id so signal→fill linking is preserved
+            # Same trade_id so signal→fill linking is preserved, but a
+            # DIFFERENT client_order_id: Alpaca requires that id to be unique
+            # across every order ever submitted, cancelled ones included, so
+            # re-using the cancelled limit's id had this retry rejected
+            # 40010001 "client_order_id must be unique" every single time it
+            # fired (8 times on 2026-09-11 alone).  The market fallback for
+            # sells and closes has never actually reached the broker.
             self._submit_market_order(
-                symbol   = signal.symbol,
-                qty      = qty,
-                side     = side,
-                trade_id = rec.trade_id,
+                symbol          = signal.symbol,
+                qty             = qty,
+                side            = side,
+                trade_id        = rec.trade_id,
+                client_order_id = f"{rec.trade_id}-mkt",
             )
 
 

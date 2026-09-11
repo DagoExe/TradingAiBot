@@ -1421,6 +1421,24 @@ class TestMultiStopLegTracking:
         )
         assert order_executor._stop_order_ids["SPY"] == ["stop-leg-x"]
 
+    def test_bracket_entry_gets_the_same_cancel_timer_as_every_other_entry(
+        self, order_executor, mock_alpaca_client
+    ):
+        """An entry left resting is an entry the next bar cannot see.
+
+        Bracket entries had no timeout, so an unfilled one sat at the broker
+        while the next bar — still seeing a position short of its target —
+        submitted another: measured 2026-09-11, two AAPL entries of 10 shares
+        each were open at once against a 29-share position.
+        """
+        rec = self._submit_bracket(order_executor, mock_alpaca_client, "stop-leg-t")
+
+        try:
+            assert rec.order_id in order_executor._timers
+        finally:
+            for timer in order_executor._timers.values():
+                timer.cancel()
+
     def test_close_position_cancels_all_stop_legs(
         self, order_executor, mock_alpaca_client
     ):
@@ -1779,3 +1797,33 @@ class TestCancelIfUnfilledRace:
 
         assert order_executor._open_orders[oid].status == OrderStatus.CANCELLED
         mock_alpaca_client.submit_order.assert_called_once()
+
+    def test_market_retry_uses_a_fresh_client_order_id(
+        self, order_executor, mock_alpaca_client
+    ):
+        """Alpaca requires client_order_id to be unique across ALL orders.
+
+        Re-using the cancelled limit's id had the broker reject every single
+        retry with 40010001 "client_order_id must be unique" — eight times on
+        2026-09-11 — so the market fallback for sells and closes never
+        actually reached Alpaca. The trade_id must still be recoverable from
+        it, or signal → fill linking breaks.
+        """
+        oid = "race-oid-3"
+        self._seed_open_order(order_executor, oid)
+        trade_id = order_executor._open_orders[oid].trade_id
+        mock_alpaca_client.get_order.return_value    = {"status": "new"}
+        mock_alpaca_client.cancel_order.return_value = True
+        mock_alpaca_client.submit_order.return_value = _make_order_dict(side="sell")
+        market_request = MagicMock()
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.MarketOrderRequest", market_request), \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            order_executor._cancel_if_unfilled(oid, _make_signal(), 10.0, "sell",
+                                               retry_at_market=True)
+
+        sent = market_request.call_args.kwargs["client_order_id"]
+        assert sent != trade_id, "the cancelled order's id would be rejected"
+        assert trade_id in sent, "the retry must stay traceable to its trade"
