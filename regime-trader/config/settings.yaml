@@ -105,6 +105,16 @@ risk:
   # Maximum fraction of portfolio equity risked on a single trade
   max_risk_per_trade: 0.01
 
+  # Maximum fraction of equity the WHOLE book may risk down to its stops.
+  # max_risk_per_trade sizes each trade in isolation, so ten positions at 1%
+  # risk 10% together: a correlated gap through every stop would blow past
+  # daily_dd_halt and have the circuit breaker liquidate what the stops left.
+  # Kept deliberately BELOW daily_dd_halt (0.03) so a complete stop-out cannot
+  # trigger a forced liquidation on top of it.  Orders are scaled down to fit
+  # the remaining budget, not refused: the first positions get their full 1%,
+  # later ones get what is left.
+  max_portfolio_risk: 0.025
+
   # Maximum total gross market exposure as a fraction of NAV
   max_exposure: 0.80
 

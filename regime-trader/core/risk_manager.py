@@ -657,6 +657,7 @@ class RiskManager:
 
         # ── Risk thresholds (from settings.yaml) ─────────────────────────────
         self._max_risk_per_trade    = float(risk_cfg.get("max_risk_per_trade",    0.01))
+        self._max_portfolio_risk    = float(risk_cfg.get("max_portfolio_risk",    0.025))
         self._max_exposure          = float(risk_cfg.get("max_exposure",          0.80))
         self._max_leverage          = float(risk_cfg.get("max_leverage",          1.25))
         self._max_single_position   = float(risk_cfg.get("max_single_position",   0.15))
@@ -787,6 +788,17 @@ class RiskManager:
         # ── Step 6: Leverage rules ────────────────────────────────────────────
         leverage, lev_mods = self._compute_allowed_leverage(signal, portfolio_state)
         modifications.extend(lev_mods)
+
+        # ── Step 6b: Portfolio-risk cap ───────────────────────────────────────
+        # Ahead of the reduction test on purpose: a target the aggregate risk
+        # budget cuts below what is already held IS a de-risking order, and
+        # should be treated as one rather than refused as an increase.
+        heat_size_pct, heat_mods = self._apply_portfolio_heat_cap(
+            signal, portfolio_state, size_pct, leverage
+        )
+        if heat_mods:
+            modifications.extend(heat_mods)
+            size_pct = heat_size_pct
 
         # ── Step 7: Does this order ADD risk, or shed it? ────────────────────
         size_pct, is_reduction, reduce_mods = self._classify_reduction(
@@ -1195,6 +1207,102 @@ class RiskManager:
         return min(requested, 1.0), modifications
 
     # ── Private — portfolio limits ────────────────────────────────────────────
+
+    def portfolio_heat(
+        self,
+        portfolio_state: PortfolioState,
+        exclude:         Optional[str] = None,
+    ) -> float:
+        """
+        Dollars the open book loses if every stop is hit from here.
+
+        The measure the per-trade 1% rule never looks at: it sizes each trade
+        on its own, so N trades risk N%.  A position whose trailing stop has
+        ratcheted above the current price contributes 0, not a negative —
+        locked-in profit is not a risk budget to spend elsewhere.
+
+        Parameters
+        ----------
+        portfolio_state : PortfolioState
+        exclude         : str | None
+            Symbol whose contribution to leave out — used when sizing an
+            order for a symbol already held, whose existing risk the new
+            target replaces rather than adds to.
+        """
+        heat = 0.0
+        for sym, pos in portfolio_state.positions.items():
+            if sym == exclude or pos.shares <= 0:
+                continue
+            if pos.stop_loss and pos.stop_loss > 0:
+                heat += max(pos.current_price - pos.stop_loss, 0.0) * pos.shares
+            else:
+                # No stop is unbounded risk; charge it one full trade budget
+                # rather than zero, which would read as "free".
+                heat += self._max_risk_per_trade * portfolio_state.equity
+        return heat
+
+    def _apply_portfolio_heat_cap(
+        self,
+        signal:          "Signal",
+        portfolio_state: PortfolioState,
+        size_pct:        float,
+        leverage:        float,
+    ) -> Tuple[float, List[str]]:
+        """
+        Cap the order so the WHOLE book's risk-at-stops stays under budget.
+
+        ``max_risk_per_trade`` limits each trade in isolation, which is why
+        raising max_concurrent to 10 doubled the tail: ten positions each
+        risking 1% risk 10% together, and a correlated gap through all the
+        stops would blow past ``daily_dd_halt`` and have the circuit breaker
+        liquidate whatever the stops left.  ``max_portfolio_risk`` is the
+        aggregate ceiling, deliberately set below the daily halt so a
+        complete stop-out cannot trigger a forced liquidation on top.
+
+        This scales the order down rather than refusing it: the first
+        positions get their full 1%, later ones get whatever budget is left,
+        and an order with no room shrinks until the minimum-size guard
+        rejects it.  Trims are unaffected — they only ever release budget.
+
+        Returns
+        -------
+        (capped_size_pct, modifications)
+        """
+        equity = portfolio_state.equity
+        entry  = signal.entry_price
+        stop   = signal.stop_loss
+        if equity <= 0 or entry <= 0 or not stop or stop >= entry:
+            return size_pct, []
+        if self._max_portfolio_risk <= 0:
+            return size_pct, []
+
+        stop_fraction = (entry - stop) / entry          # loss per $ of notional
+        budget        = self._max_portfolio_risk * equity
+        used          = self.portfolio_heat(portfolio_state, exclude=signal.symbol)
+        candidate     = size_pct * leverage * equity * stop_fraction
+
+        if used + candidate <= budget:
+            return size_pct, []
+
+        allowed = max(budget - used, 0.0)
+
+        # A position already open gets a floor: its pro-rata share of the
+        # budget.  Without it an over-budget book drives every target to zero
+        # and the bot liquidates everything the moment a risk metric is
+        # breached — de-risking is the job here, wholesale liquidation is the
+        # circuit breaker's, and the two should not be confused.  A symbol not
+        # yet held has no floor: with no budget left, it does not get opened.
+        held = portfolio_state.positions.get(signal.symbol)
+        if held is not None and held.shares > 0:
+            n_open  = max(portfolio_state.n_open_positions, 1)
+            allowed = max(allowed, budget / n_open)
+
+        capped = allowed / (leverage * equity * stop_fraction)
+        return capped, [
+            f"Portfolio-risk cap: size {size_pct:.2%} → {capped:.2%} "
+            f"(book already risks ${used:,.0f} of the "
+            f"${budget:,.0f} budget = {self._max_portfolio_risk:.1%} of NAV)"
+        ]
 
     def _classify_reduction(
         self,

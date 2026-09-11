@@ -499,6 +499,90 @@ def _over_exposed_state(**kwargs) -> PortfolioState:
     return _make_portfolio_state(**kwargs)
 
 
+class TestPortfolioHeatCap:
+    """The aggregate ceiling the per-trade 1% rule never looks at.
+
+    Ten positions each risking 1% risk 10% together; a correlated gap through
+    every stop would pass daily_dd_halt and have the circuit breaker liquidate
+    whatever the stops left. max_portfolio_risk is what stops that, and it
+    scales orders down rather than refusing them.
+    """
+
+    def _state(self, n_positions: int, risk_each_pct: float = 0.01, **kwargs):
+        """A book of *n* positions each risking *risk_each_pct* of equity."""
+        equity = 100_000.0
+        price  = 100.0
+        # shares × (price − stop) = risk  →  with stop 10% below, shares = risk/10
+        positions = {}
+        for i in range(n_positions):
+            risk   = risk_each_pct * equity
+            shares = risk / (price * 0.10)
+            positions[f"SYM{i}"] = _make_position(
+                f"SYM{i}", shares=shares, entry_price=price,
+                stop_loss=price * 0.90, current_price=price, sector=None,
+            )
+        kwargs.setdefault("positions", positions)
+        return _make_portfolio_state(equity=equity, **kwargs)
+
+    def test_heat_is_the_loss_if_every_stop_is_hit(self, rm):
+        state = self._state(3)                      # 1% each
+        assert rm.portfolio_heat(state) == pytest.approx(3_000.0)
+
+    def test_a_symbols_own_risk_can_be_excluded(self, rm):
+        """Sizing an order for a held symbol replaces its risk, not adds to it."""
+        state = self._state(3)
+        assert rm.portfolio_heat(state, exclude="SYM0") == pytest.approx(2_000.0)
+
+    def test_profitable_stop_above_price_contributes_nothing(self, rm):
+        """Locked-in profit is not budget to spend elsewhere — but not negative."""
+        state = self._state(1)
+        state.positions["SYM0"].stop_loss = 120.0       # ratcheted above price
+        assert rm.portfolio_heat(state) == 0.0
+
+    def test_first_positions_keep_their_full_size(self, rm):
+        state = self._state(0)
+        dec   = rm.validate_signal(_make_signal(symbol="SPY"), state)
+
+        assert dec.approved
+        assert not any("Portfolio-risk cap" in m for m in dec.modifications)
+
+    def test_a_full_book_scales_the_next_order_down(self, rm):
+        """Budget 2.5%, book already at 2% → the next order gets the last 0.5%."""
+        state = self._state(2)                       # 2% used
+        sig   = _make_signal(symbol="SPY", entry_price=400.0, stop_loss=380.0)
+
+        dec = rm.validate_signal(sig, state)
+
+        assert dec.approved, dec.rejection_reason
+        assert any("Portfolio-risk cap" in m for m in dec.modifications)
+        risk = (
+            dec.modified_signal.position_size_pct
+            * dec.modified_signal.leverage
+            * state.equity
+            * (sig.entry_price - sig.stop_loss) / sig.entry_price
+        )
+        assert risk == pytest.approx(500.0, rel=1e-3)   # 2.5% − 2% of 100k
+
+    def test_an_exhausted_budget_leaves_nothing_to_open(self, rm):
+        state = self._state(3)                       # 3% used, over the 2.5% cap
+        dec   = rm.validate_signal(_make_signal(symbol="SPY"), state)
+
+        assert not dec.approved
+        assert dec.rejection_code == RejectionReason.POSITION_TOO_SMALL
+
+    def test_the_cap_never_blocks_a_trim(self, rm):
+        """Selling only ever releases budget, so it must pass either way."""
+        state = self._state(3)
+        state.positions["SPY"] = _make_position(
+            "SPY", shares=100.0, entry_price=400.0,
+            stop_loss=380.0, current_price=400.0, sector=None,
+        )
+        dec = rm.validate_signal(_make_signal(symbol="SPY"), state)
+
+        assert dec.approved, dec.rejection_reason
+        assert dec.risk_metrics["is_reduction"] is True
+
+
 class TestRiskReducingOrders:
     def test_reduction_approved_while_over_exposure_cap(self, rm):
         """A target below the position held is a sell — approve it at 3.4× gross."""
@@ -552,14 +636,20 @@ class TestRiskReducingOrders:
 
         assert dec.approved, dec.rejection_reason
 
-    def test_over_cap_target_trimmed_to_pro_rata_share(self, rm):
+    def test_over_cap_target_trimmed_to_pro_rata_share(self, risk_cfg):
         """Per-symbol caps alone leave the portfolio parked above the ceiling.
 
         Nine positions each sized at the 15 % single-position cap is 135 %
         gross — every target individually legal, the portfolio still over the
         80 % limit.  Over the cap each target is trimmed to its pro-rata share
         so the excess actually gets sold.
+
+        The portfolio-risk cap is disabled here on purpose: a book that far
+        over its exposure limit is also far over its risk budget, and this
+        test is about the exposure rule alone. Their interaction — the tighter
+        of the two binding — is TestPortfolioHeatCap's business.
         """
+        rm         = RiskManager({"risk": {**risk_cfg, "max_portfolio_risk": 1.0}})
         state      = _over_exposed_state()
         fair_share = 0.80 * state.equity / len(_OVER_EXPOSED_SYMBOLS)
 
