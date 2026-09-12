@@ -173,6 +173,9 @@ class AlpacaClient:
         self._data_client:  Optional[Any] = None   # StockHistoricalDataClient
         self._data_stream:  Optional[Any] = None   # StockDataStream
         self._trade_stream: Optional[Any] = None   # TradingStream
+        # name → thread actually running that stream, so start_streams() can
+        # be called by anyone without starting a second copy of one.
+        self._stream_threads: Dict[str, threading.Thread] = {}
         self._connected     = False
 
         logger.info(
@@ -670,26 +673,42 @@ class AlpacaClient:
 
         Data stream and trade stream each run in their own thread with
         automatic exponential-backoff reconnection on failure.
-        """
-        if self._data_stream is not None:
-            t = threading.Thread(
-                target = self._run_with_reconnect,
-                args   = (self._data_stream.run, "data-stream"),
-                daemon = True,
-                name   = "alpaca-data-stream",
-            )
-            t.start()
-            logger.info("Data stream thread started")
 
-        if self._trade_stream is not None:
-            t = threading.Thread(
+        Idempotent: a stream whose thread is already running is left alone, so
+        callers do not have to know who else might have started it.  They
+        previously did have to know, and got it wrong — this was called only
+        from MarketData.start_stream(), which runs only on intraday
+        timeframes, so with timeframe=1Day the trade stream was subscribed and
+        never run.  Fills therefore never arrived at all: the "silent
+        WebSocket" behind the 2026-09-09 blind re-entries and the 27
+        unreported fills of 2026-09-11.
+        """
+        for name, stream in (
+            ("data-stream",  self._data_stream),
+            ("trade-stream", self._trade_stream),
+        ):
+            if stream is None:
+                continue
+            running = self._stream_threads.get(name)
+            if running is not None and running.is_alive():
+                logger.debug("%s already running — not starting a second", name)
+                continue
+            thread = threading.Thread(
                 target = self._run_with_reconnect,
-                args   = (self._trade_stream.run, "trade-stream"),
+                args   = (stream.run, name),
                 daemon = True,
-                name   = "alpaca-trade-stream",
+                name   = f"alpaca-{name}",
             )
-            t.start()
-            logger.info("Trade stream thread started")
+            thread.start()
+            self._stream_threads[name] = thread
+            logger.info("%s thread started", name.replace("-", " ").capitalize())
+
+    def stream_status(self) -> Dict[str, bool]:
+        """Which stream threads are alive right now — one per subscribed stream."""
+        return {
+            name: bool(thread is not None and thread.is_alive())
+            for name, thread in self._stream_threads.items()
+        }
 
     def unsubscribe_all(self) -> None:
         """Gracefully close all active WebSocket subscriptions."""
@@ -702,6 +721,7 @@ class AlpacaClient:
                     logger.warning("Error stopping %s stream: %s", name, exc)
         self._data_stream  = None
         self._trade_stream = None
+        self._stream_threads.clear()
 
     def health_check(self) -> bool:
         """

@@ -477,6 +477,9 @@ class LiveTrader:
 
         # Feed health
         self._feed_healthy = True
+        # Whether the fill stream was alive at the last check, so its going
+        # down is logged once rather than every sync.
+        self._fill_stream_alive = True
         self._last_bar_ts: Optional[pd.Timestamp] = None
         # Wall-clock time the last bar was RECEIVED — staleness must be
         # measured on this, not on the bar's own timestamp (a daily bar is
@@ -625,8 +628,42 @@ class LiveTrader:
         except Exception:
             logger.exception("Periodic position sync failed")
 
+        self._check_fill_stream()
         self._sync_stop_prices()
         self._close_excess_positions()
+
+    def _check_fill_stream(self) -> None:
+        """Restart the fill stream if its thread has died.
+
+        This failure has now hidden twice — the stream was subscribed but
+        never started, and nothing said so after the startup line scrolled
+        away.  The 60-second sync keeps the book correct either way, so the
+        only symptom was silence.  Checking here makes the state observable
+        and, since start_streams() is idempotent, recoverable.
+        """
+        if self.alpaca_client is None or self.dry_run:
+            return
+        try:
+            alive = bool(self.alpaca_client.stream_status().get("trade-stream"))
+        except Exception:
+            return
+        if alive:
+            self._fill_stream_alive = True
+            return
+
+        if self._fill_stream_alive:
+            logger.warning(
+                "Fill stream is down — fills are being reconstructed from this "
+                "sync; attempting to restart it."
+            )
+            self._fill_stream_alive = False
+        try:
+            self.alpaca_client.start_streams()
+            if self.alpaca_client.stream_status().get("trade-stream"):
+                logger.info("Fill stream restarted.")
+                self._fill_stream_alive = True
+        except Exception as exc:
+            logger.debug("Fill stream restart failed: %s", exc)
 
     def _sync_stop_prices(self) -> None:
         """Re-adopt the broker's live stop legs and mirror their prices.
@@ -1213,6 +1250,21 @@ class LiveTrader:
                 circuit_breaker  = self.circuit_breaker,
                 on_fill_callback = self.order_executor.on_fill,
             )
+            # Subscribing only registers the handler; this is what runs the
+            # socket.  It used to be called from MarketData.start_stream(),
+            # which runs on intraday timeframes only — so with timeframe=1Day
+            # the stream was subscribed and never started, and no fill has
+            # ever been delivered in this configuration.  start_streams() is
+            # idempotent, so the intraday path calling it too is harmless.
+            self.alpaca_client.start_streams()
+            status = self.alpaca_client.stream_status()
+            if not status.get("trade-stream"):
+                logger.warning(
+                    "Trade-update stream did not start — fills will be "
+                    "reconstructed from the 60-second position sync instead."
+                )
+            else:
+                logger.info("Fill stream running: %s", status)
         except Exception as exc:
             logger.warning(
                 "Trade-update stream unavailable (%s). "

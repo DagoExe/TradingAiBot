@@ -818,12 +818,40 @@ class TestPositionTrackerSync:
         mock_alpaca_client.get_positions.return_value = [
             _make_alpaca_position("SPY", qty=4.0, avg_entry=95.0, current_price=100.0)
         ]
-        mock_alpaca_client.get_order_history.return_value = []
+        mock_alpaca_client.get_order_history.return_value = [
+            {"side": "sell", "filled_qty": "6", "filled_avg_price": "101.0"}
+        ]
         position_tracker.sync()
 
         assert [e.kind for e in events] == ["REDUCE"]
         assert events[0].qty == pytest.approx(6.0)
         assert events[0].position_qty == pytest.approx(4.0)
+
+    def test_no_broker_fill_means_no_trade_is_announced(
+        self, position_tracker, mock_alpaca_client
+    ):
+        """A position list that comes back empty is an API hiccup, not a sale.
+
+        The book still follows the broker — what is gated is the claim that a
+        trade happened, which would otherwise announce every position as
+        closed on a bad response.
+        """
+        events = []
+        position_tracker.set_trade_event_callback(events.append)
+        mock_alpaca_client.get_account.return_value = {
+            "cash": "10000", "equity": "11000", "buying_power": "9000"
+        }
+        mock_alpaca_client.get_positions.return_value = [
+            _make_alpaca_position("SPY", qty=10.0, avg_entry=95.0, current_price=100.0)
+        ]
+        position_tracker.sync()
+
+        mock_alpaca_client.get_positions.return_value = []      # "everything gone"
+        mock_alpaca_client.get_order_history.return_value = []  # …but nothing traded
+        position_tracker.sync()
+
+        assert events == [], "no fill record → no trade reported"
+        assert position_tracker.positions == {}, "the book still follows the broker"
 
     def test_a_streamed_fill_is_not_reported_twice(
         self, position_tracker, mock_alpaca_client

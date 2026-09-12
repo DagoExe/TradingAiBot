@@ -135,3 +135,88 @@ class TestMarketHoursCheckSurvivesAnOutage:
         trader._check_market_hours()
 
         trader.alpaca_client.get_clock.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# The fill stream: started, observable, restartable
+# ---------------------------------------------------------------------------
+
+class TestStreamStartup:
+    """Subscribing registers a handler; something has to run the socket.
+
+    Nothing did: start_streams() was called only from MarketData.start_stream(),
+    which runs on intraday timeframes, so with timeframe=1Day the trade stream
+    was subscribed and never started and no fill was ever delivered.
+    """
+
+    @pytest.fixture
+    def client(self) -> AlpacaClient:
+        c = object.__new__(AlpacaClient)
+        c._data_stream    = None
+        c._trade_stream   = None
+        c._stream_threads = {}
+        return c
+
+    def test_starting_runs_each_subscribed_stream(self, client):
+        client._trade_stream = MagicMock()
+
+        with patch("broker.alpaca_client.threading.Thread") as thread:
+            thread.return_value.is_alive.return_value = True
+            client.start_streams()
+
+        assert thread.call_count == 1
+        assert client.stream_status() == {"trade-stream": True}
+
+    def test_starting_twice_does_not_double_run_a_stream(self, client):
+        """Anyone may call it; only one socket per stream may exist."""
+        client._trade_stream = MagicMock()
+
+        with patch("broker.alpaca_client.threading.Thread") as thread:
+            thread.return_value.is_alive.return_value = True
+            client.start_streams()
+            client.start_streams()
+
+        assert thread.call_count == 1
+
+    def test_a_dead_thread_is_started_again(self, client):
+        client._trade_stream = MagicMock()
+
+        with patch("broker.alpaca_client.threading.Thread") as thread:
+            thread.return_value.is_alive.return_value = False
+            client.start_streams()
+            client.start_streams()
+
+        assert thread.call_count == 2
+        assert client.stream_status() == {"trade-stream": False}
+
+    def test_nothing_subscribed_starts_nothing(self, client):
+        with patch("broker.alpaca_client.threading.Thread") as thread:
+            client.start_streams()
+
+        thread.assert_not_called()
+        assert client.stream_status() == {}
+
+
+class TestFillStreamWatchdog:
+
+    def _trader(self, alive: bool):
+        trader = object.__new__(main.LiveTrader)
+        trader.dry_run            = False
+        trader._fill_stream_alive = True
+        trader.alpaca_client      = MagicMock()
+        trader.alpaca_client.stream_status.return_value = {"trade-stream": alive}
+        return trader
+
+    def test_a_live_stream_is_left_alone(self):
+        trader = self._trader(alive=True)
+
+        trader._check_fill_stream()
+
+        trader.alpaca_client.start_streams.assert_not_called()
+
+    def test_a_dead_stream_is_restarted(self):
+        trader = self._trader(alive=False)
+
+        trader._check_fill_stream()
+
+        trader.alpaca_client.start_streams.assert_called_once()

@@ -41,7 +41,7 @@ from timeutils import utcnow
 import logging
 import threading
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 import datetime
 
 import pandas as pd
@@ -791,7 +791,22 @@ class PositionTracker:
             side  = "buy" if delta > 0 else "sell"
             qty   = abs(delta)
             mark  = (after or before).current_price
-            price = self._reconstructed_fill_price(sym, side, qty) or float(mark or 0.0)
+
+            # A difference is only a fill if the broker has a fill to show for
+            # it.  Without this check a transiently empty position list — an
+            # API hiccup, not a trade — would announce every position as
+            # closed.  The local book still follows the broker either way;
+            # what is gated here is the claim that a trade happened.
+            fill  = self._recent_fill(sym, side, qty)
+            if fill is None:
+                logger.warning(
+                    "sync: %s changed by %+.4f shares with no matching %s fill "
+                    "at the broker — book updated, no trade reported",
+                    sym, delta, side,
+                )
+                continue
+
+            price = float(fill.get("filled_avg_price") or 0.0) or float(mark or 0.0)
             if price <= 0:
                 continue
 
@@ -846,42 +861,47 @@ class PositionTracker:
             )
         return events
 
-    def _reconstructed_fill_price(
+    def _recent_fill(
         self,
         symbol: str,
         side:   str,
         qty:    float,
-    ) -> Optional[float]:
+    ) -> Optional[Dict[str, Any]]:
         """
-        Price the broker actually filled at, when it can be read back.
+        The broker's own record of the fill that explains a position change.
 
-        Better than the last mark by exactly the amount that matters in an
-        alert: a stop-out fills at the stop, which can sit well below the
-        price the position was last marked at.  Returns None when the lookup
-        fails or finds nothing recent — the caller then uses the mark.
+        Serves two purposes.  It supplies the real fill price — a stop-out
+        fills at the stop, which can sit well below the last mark, and that
+        difference is the whole point of the alert.  And it corroborates that
+        a trade happened at all: no fill record, no trade reported.
+
+        Prefers a fill matching the observed size, falling back to the most
+        recent one on that side (a change can be the sum of several fills).
+        Returns None when the lookup fails or finds nothing — deliberately
+        conservative, since the alternative is announcing trades that never
+        happened.
         """
         try:
             recent = self.client.get_order_history(
                 status="closed", limit=20, symbols=[symbol]
             )
         except Exception as exc:
-            logger.debug("_reconstructed_fill_price: lookup failed for %s: %s", symbol, exc)
+            logger.warning("_recent_fill: lookup failed for %s: %s", symbol, exc)
             return None
         if not isinstance(recent, list):
             return None
 
-        best: Optional[float] = None
+        best: Optional[Dict[str, Any]] = None
         for order in recent:
             if not isinstance(order, dict) or order.get("side") != side:
                 continue
             filled = float(order.get("filled_qty") or 0.0)
-            price  = float(order.get("filled_avg_price") or 0.0)
-            if filled <= 0 or price <= 0:
+            if filled <= 0:
                 continue
             if abs(filled - qty) <= max(1e-6, qty * 0.01):
-                return price          # same size: almost certainly this fill
+                return order          # same size: almost certainly this fill
             if best is None:
-                best = price          # most recent fill on that side
+                best = order          # most recent fill on that side
         return best
 
     def _emit_trade_event(self, event: "TradeEvent") -> None:
