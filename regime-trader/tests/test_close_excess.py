@@ -280,3 +280,56 @@ class TestSellInfoForTheDashboard:
         closed  = [c.args[0] for c in trader.order_executor.close_position.call_args_list]
 
         assert [s for s, r in rows.items() if r["closing_next"]] == closed == ["QQQ"]
+
+
+# ---------------------------------------------------------------------------
+# The daily trade budget
+# ---------------------------------------------------------------------------
+
+class TestDailyTradeCounting:
+    """Counted on fills, not on submissions.
+
+    Charging the budget at submission billed the bot for orders that never
+    traded: on 2026-09-11, 11 of 38 limit orders expired unfilled, the 20/day
+    cap was reached at 18:43 and the last 1h15m of the session was blocked,
+    including any re-entry after GOOGL stopped out.
+    """
+
+    def _trader(self):
+        trader = object.__new__(main.LiveTrader)
+        trader.dry_run        = False
+        trader._daily_trades  = 0
+        trader._recent_events = collections.deque(maxlen=50)
+        trader.telegram       = MagicMock()
+        return trader
+
+    def _event(self, kind="CLOSE", symbol="SPY", qty=10.0, price=100.0):
+        event = MagicMock()
+        event.kind, event.symbol, event.qty, event.price = kind, symbol, qty, price
+        event.realised_pl, event.realised_pl_pct = 25.0, 0.025
+        return event
+
+    def test_a_fill_spends_one_trade(self):
+        trader = self._trader()
+
+        trader._on_trade_event(self._event())
+
+        assert trader._daily_trades == 1
+
+    def test_a_broker_side_stop_out_counts_too(self):
+        """The bot never submitted it, but it is still a trade that happened."""
+        trader = self._trader()
+
+        trader._on_trade_event(self._event(kind="CLOSE"))
+        trader._on_trade_event(self._event(kind="REDUCE", symbol="QQQ"))
+
+        assert trader._daily_trades == 2
+
+    def test_submitting_an_order_does_not_spend_the_budget(self):
+        """Only fills do — an order that expires unfilled costs nothing."""
+        import inspect
+        source = inspect.getsource(main.LiveTrader._execute_signals)
+
+        assert "_daily_trades +=" not in source, (
+            "the budget must be charged in _on_trade_event, not at submission"
+        )

@@ -768,6 +768,80 @@ class TestPositionTrackerSync:
         assert "QQQ" in caplog.text
         assert "SPY" not in caplog.text.split("a fill was missed")[0][-80:]
 
+    def test_sync_reconstructs_the_fill_the_stream_never_sent(
+        self, position_tracker, mock_alpaca_client
+    ):
+        """A stop-out must reach the operator even with a silent fill stream.
+
+        Measured 2026-09-11: the TradingStream subscribed cleanly and
+        delivered nothing all session; 27 fills, a stop-out among them,
+        produced no alert anywhere while sync quietly kept the book right.
+        """
+        events = []
+        position_tracker.set_trade_event_callback(events.append)
+        mock_alpaca_client.get_account.return_value = {
+            "cash": "10000", "equity": "11000", "buying_power": "9000"
+        }
+        mock_alpaca_client.get_positions.return_value = [
+            _make_alpaca_position("SPY", qty=10.0, avg_entry=95.0, current_price=100.0)
+        ]
+        position_tracker.sync()                        # adopt, no events
+        assert events == []
+
+        # The stop fires at the broker: position gone, price read back.
+        mock_alpaca_client.get_positions.return_value = []
+        mock_alpaca_client.get_order_history.return_value = [
+            {"side": "sell", "filled_qty": "10", "filled_avg_price": "97.5"}
+        ]
+        position_tracker.sync()
+
+        assert len(events) == 1
+        ev = events[0]
+        assert ev.kind == "CLOSE" and ev.symbol == "SPY" and ev.side == "sell"
+        assert ev.qty == pytest.approx(10.0)
+        assert ev.price == pytest.approx(97.5), "must use the real fill price"
+        assert ev.realised_pl == pytest.approx(25.0)   # (97.5 − 95) × 10
+
+    def test_sync_reconstructs_a_partial_sell(
+        self, position_tracker, mock_alpaca_client
+    ):
+        events = []
+        position_tracker.set_trade_event_callback(events.append)
+        mock_alpaca_client.get_account.return_value = {
+            "cash": "10000", "equity": "11000", "buying_power": "9000"
+        }
+        mock_alpaca_client.get_positions.return_value = [
+            _make_alpaca_position("SPY", qty=10.0, avg_entry=95.0, current_price=100.0)
+        ]
+        position_tracker.sync()
+
+        mock_alpaca_client.get_positions.return_value = [
+            _make_alpaca_position("SPY", qty=4.0, avg_entry=95.0, current_price=100.0)
+        ]
+        mock_alpaca_client.get_order_history.return_value = []
+        position_tracker.sync()
+
+        assert [e.kind for e in events] == ["REDUCE"]
+        assert events[0].qty == pytest.approx(6.0)
+        assert events[0].position_qty == pytest.approx(4.0)
+
+    def test_a_streamed_fill_is_not_reported_twice(
+        self, position_tracker, mock_alpaca_client
+    ):
+        """The stream already moved the book, so the next sync sees no gap."""
+        events = []
+        position_tracker.set_trade_event_callback(events.append)
+        mock_alpaca_client.get_account.return_value = {
+            "cash": "10000", "equity": "11000", "buying_power": "9000"
+        }
+        mock_alpaca_client.get_positions.return_value = [
+            _make_alpaca_position("SPY", qty=10.0, avg_entry=95.0, current_price=100.0)
+        ]
+        position_tracker.sync()
+        position_tracker.sync()          # same book, working stream
+
+        assert events == []
+
     def test_sync_clears_closed_positions(
         self, position_tracker, mock_alpaca_client
     ):

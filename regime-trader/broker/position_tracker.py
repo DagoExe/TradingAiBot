@@ -363,9 +363,21 @@ class PositionTracker:
                     )
 
             first_sync       = not self._synced_once
+            previous         = self._positions
             self._positions  = new_positions
             self._last_sync  = utcnow()
             self._synced_once = True
+
+        # Differences between two syncs are fills the stream never delivered.
+        # Not hypothetical: on 2026-09-11 the TradingStream subscribed cleanly
+        # and delivered nothing all session, so 27 fills — a stop-out among
+        # them — produced no alert on any surface while sync quietly kept the
+        # book correct. Reconstructing them here is what makes a broker-side
+        # exit visible to the operator at all.  Skipped on the first sync,
+        # where every position is an adoption rather than a fill.
+        reconstructed = (
+            [] if first_sync else self._reconstruct_trade_events(previous, new_positions)
+        )
 
         if first_sync and self._positions:
             logger.info(
@@ -377,6 +389,10 @@ class PositionTracker:
             "PositionTracker.sync: %d positions  equity=%.2f  cash=%.2f",
             len(self._positions), self._equity, self._cash,
         )
+
+        for event in reconstructed:
+            self._emit_trade_event(event)
+
         return dict(self._positions)
 
     # ──────────────────────────────────────────────────────────────────────────
@@ -740,6 +756,133 @@ class PositionTracker:
         # tracker (e.g. get_metrics for a notification) without deadlocking.
         if trade_event is not None:
             self._emit_trade_event(trade_event)
+
+    def _reconstruct_trade_events(
+        self,
+        previous: Dict[str, Position],
+        current:  Dict[str, Position],
+    ) -> List["TradeEvent"]:
+        """
+        Turn the difference between two syncs into the fills that caused it.
+
+        The fill stream is the fast path; when it goes quiet this is the only
+        thing that can tell the operator a position was sold.  Idempotent by
+        construction: a fill the stream DID deliver has already moved the
+        book, so the next sync finds no difference and emits nothing.
+
+        Prices come from the broker's own fill record where it can be read —
+        a stop-out reports the price it actually got, not an estimate — and
+        fall back to the last mark otherwise.  Realised P&L is booked into the
+        session total exactly as a streamed fill would.
+        """
+        events: List[TradeEvent] = []
+        now = utcnow()
+
+        symbols = set(previous) | set(current)
+        for sym in sorted(symbols):
+            before = previous.get(sym)
+            after  = current.get(sym)
+            old_qty = float(before.qty) if before else 0.0
+            new_qty = float(after.qty)  if after  else 0.0
+            delta   = new_qty - old_qty
+            if abs(delta) <= 1e-6:
+                continue
+
+            side  = "buy" if delta > 0 else "sell"
+            qty   = abs(delta)
+            mark  = (after or before).current_price
+            price = self._reconstructed_fill_price(sym, side, qty) or float(mark or 0.0)
+            if price <= 0:
+                continue
+
+            if side == "buy":
+                kind = TRADE_ADD if before and old_qty > 0 else TRADE_OPEN
+                events.append(TradeEvent(
+                    kind            = kind,
+                    symbol          = sym,
+                    side            = side,
+                    qty             = qty,
+                    price           = price,
+                    notional        = qty * price,
+                    position_qty    = new_qty,
+                    avg_entry_price = float(after.avg_entry_price) if after else price,
+                    stop_price      = after.stop_price   if after else None,
+                    regime_at_entry = after.regime_at_entry if after else None,
+                    holding_bars    = after.holding_bars if after else 0,
+                    timestamp       = now,
+                ))
+                continue
+
+            entry    = float(before.avg_entry_price) if before else price
+            basis    = qty * entry
+            realised = (price - entry) * qty
+            with self._lock:
+                self._realised_pl_today += realised
+                realised_today = self._realised_pl_today
+            events.append(TradeEvent(
+                kind              = TRADE_CLOSE if new_qty <= 1e-6 else TRADE_REDUCE,
+                symbol            = sym,
+                side              = side,
+                qty               = qty,
+                price             = price,
+                notional          = qty * price,
+                position_qty      = max(new_qty, 0.0),
+                avg_entry_price   = entry,
+                realised_pl       = realised,
+                realised_pl_pct   = realised / basis if basis > 0 else 0.0,
+                realised_pl_today = realised_today,
+                stop_price        = before.stop_price if before else None,
+                regime_at_entry   = before.regime_at_entry if before else None,
+                holding_bars      = before.holding_bars if before else 0,
+                holding_seconds   = _elapsed_seconds(before.entry_time, now) if before else None,
+                timestamp         = now,
+            ))
+
+        if events:
+            logger.info(
+                "sync: reconstructed %d fill event(s) the stream never "
+                "delivered: %s",
+                len(events), ", ".join(f"{e.kind} {e.symbol}" for e in events),
+            )
+        return events
+
+    def _reconstructed_fill_price(
+        self,
+        symbol: str,
+        side:   str,
+        qty:    float,
+    ) -> Optional[float]:
+        """
+        Price the broker actually filled at, when it can be read back.
+
+        Better than the last mark by exactly the amount that matters in an
+        alert: a stop-out fills at the stop, which can sit well below the
+        price the position was last marked at.  Returns None when the lookup
+        fails or finds nothing recent — the caller then uses the mark.
+        """
+        try:
+            recent = self.client.get_order_history(
+                status="closed", limit=20, symbols=[symbol]
+            )
+        except Exception as exc:
+            logger.debug("_reconstructed_fill_price: lookup failed for %s: %s", symbol, exc)
+            return None
+        if not isinstance(recent, list):
+            return None
+
+        best: Optional[float] = None
+        for order in recent:
+            if not isinstance(order, dict) or order.get("side") != side:
+                continue
+            filled = float(order.get("filled_qty") or 0.0)
+            price  = float(order.get("filled_avg_price") or 0.0)
+            if filled <= 0 or price <= 0:
+                continue
+            if abs(filled - qty) <= max(1e-6, qty * 0.01):
+                return price          # same size: almost certainly this fill
+            if best is None:
+                best = price          # most recent fill on that side
+        return best
 
     def _emit_trade_event(self, event: "TradeEvent") -> None:
         """Fan a TradeEvent out to the registered callbacks — never raises."""

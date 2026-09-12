@@ -1615,7 +1615,13 @@ class LiveTrader:
                     portfolio_nav     = nav,
                 )
                 if records:
-                    self._daily_trades += len(records)
+                    # The daily budget is spent by FILLS, counted in
+                    # _on_trade_event — not by submissions.  Counting these
+                    # charged the bot for orders that never traded: on
+                    # 2026-09-11, 11 of 38 limit orders expired unfilled, the
+                    # 20/day cap was reached at 18:43, and the last 1h15m of
+                    # the session was blocked — including any re-entry after
+                    # GOOGL stopped out.  A limit nobody hit is not a trade.
                     for rec in records:
                         logger.info(
                             "ORDER%s  %s %s  qty=%.4f  type=%s  trade_id=%.8s…",
@@ -2064,6 +2070,12 @@ class LiveTrader:
             qty    = float(getattr(event, "qty",   0.0) or 0.0)
             price  = float(getattr(event, "price", 0.0) or 0.0)
             pnl    = float(getattr(event, "realised_pl", 0.0) or 0.0)
+
+            # One fill, one trade against the daily budget.  Counted here
+            # rather than at submission so orders that expire unfilled cost
+            # nothing, and so a broker-side stop-out — which the bot never
+            # submitted — is still counted as the trade it is.
+            self._daily_trades += 1
 
             detail = f"{kind} {symbol} qty={qty:.4f} @ {price:,.2f}"
             if kind in ("CLOSE", "REDUCE"):
