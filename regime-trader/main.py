@@ -479,6 +479,7 @@ class LiveTrader:
         # so the dashboard can tell the operator WHEN a position would be
         # trimmed, instead of leaving "when does this sell?" unanswerable.
         self._last_targets: Dict[str, float] = {}
+        self._trailing_cfg = self._strategy_cfg.get("trailing_stop", {}) or {}
         self._rebalance_threshold = float(
             self._strategy_cfg.get("rebalance_threshold", 0.10)
         )
@@ -1783,6 +1784,15 @@ class LiveTrader:
             proposed = max(current_price - 3.0 * atr, ema50 - 0.5 * atr)
         else:   # MID / UNKNOWN → cautious formula
             proposed = ema50 - 0.5 * atr
+        proposed = self._apply_profit_trail(
+            symbol       = symbol,
+            entry        = float(getattr(pos, "avg_entry_price", 0.0) or 0.0),
+            current_price = current_price,
+            atr          = atr,
+            vol_regime   = vol_regime,
+            strategy_stop = proposed,
+        )
+
         # A LONG stop must always sit below the current price
         proposed = round(min(proposed, current_price - 0.5 * atr), 2)
 
@@ -1795,6 +1805,65 @@ class LiveTrader:
                     "Trailing stop tightened: %s  %.4f → %.4f",
                     symbol, current_stop, proposed,
                 )
+
+    def _apply_profit_trail(
+        self,
+        symbol:        str,
+        entry:         float,
+        current_price: float,
+        atr:           float,
+        vol_regime,
+        strategy_stop: float,
+    ) -> float:
+        """Lift the stop toward the price once the trade is far enough ahead.
+
+        The strategy stops are anchored to EMA50 in two regimes out of three,
+        so a rising price leaves them following a slow average: they climbed
+        above the entry so rarely that a sale in profit was something the
+        operator said he never saw.  The only exits were a stop below entry,
+        the circuit breaker, or an incidental rebalancing trim.
+
+        This trail is anchored to the price, and returns whichever of the two
+        stops is TIGHTER, so protection can only ever improve — it never
+        loosens what the strategy asked for.
+
+        It stays off until the position is ``activation_atr`` ahead.  That
+        matters: position size was computed from ``entry − strategy_stop``, so
+        arming the trail at entry would silently make real risk smaller than
+        the size model assumed and stop trades out before they can work.
+
+        Returns the stop to propose; ``modify_stop`` still refuses to widen.
+        """
+        if not self._trailing_cfg.get("enabled", False):
+            return strategy_stop
+        if entry <= 0 or atr <= 0:
+            return strategy_stop
+
+        activation = float(self._trailing_cfg.get("activation_atr", 1.0) or 0.0)
+        if current_price - entry < activation * atr:
+            return strategy_stop          # not far enough ahead yet
+
+        from core.hmm_engine import VolRegime
+        distances = self._trailing_cfg.get("distance_atr", {}) or {}
+        key = ("high" if vol_regime == VolRegime.HIGH
+               else "low" if vol_regime == VolRegime.LOW
+               else "mid")
+        try:
+            mult = float(distances.get(key, 2.0))
+        except (TypeError, ValueError):
+            mult = 2.0
+
+        trail = current_price - mult * atr
+        if trail <= strategy_stop:
+            return strategy_stop          # the strategy stop is already tighter
+
+        if trail > entry and strategy_stop <= entry:
+            logger.info(
+                "Profit trail armed above entry: %s  stop %.4f → %.4f "
+                "(entry %.4f, price %.4f) — this exit would now book a gain",
+                symbol, strategy_stop, trail, entry, current_price,
+            )
+        return trail
 
     def _force_close_positions(self, positions) -> None:
         """

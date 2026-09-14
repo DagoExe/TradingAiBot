@@ -100,6 +100,44 @@ strategy:
   # Multiplier applied to position sizes when HMM posterior < min_confidence
   uncertainty_size_mult: 0.50
 
+  # ── Profit-locking trailing stop ────────────────────────────────────────
+  # The strategy stops are anchored to EMA50 in two regimes out of three, so
+  # as price rises the stop follows a slow average rather than the price and
+  # rarely climbs above the entry.  Exits were therefore almost never in
+  # profit: the only ways out were a stop below entry, the circuit breaker,
+  # or an incidental rebalancing trim.
+  #
+  # This trail is anchored to the PRICE instead, and is applied on top of the
+  # strategy stop — never instead of it.  The stop taken is whichever of the
+  # two is tighter, so protection can only ever improve.
+  trailing_stop:
+    enabled: true
+
+    # The trail stays OFF until the position is this far ahead, in ATRs.
+    # Until then the strategy's own stop is the only one in force, so entry
+    # risk stays exactly what position sizing assumed it was.
+    activation_atr: 2.0
+
+    # Distance from the current price once armed, in ATRs, per regime.
+    #
+    # These are deliberately <= activation_atr, so the moment the trail arms
+    # the stop sits at or above the entry price:
+    #
+    #     stop_at_arming = entry + (activation_atr - distance_atr) x ATR
+    #       low  : entry + 0.0 x ATR   break-even, profit from there on
+    #       mid  : entry + 0.5 x ATR   in profit the moment it arms
+    #       high : entry + 0.0 x ATR   break-even; widest room for the noise
+    #
+    # That is the property worth having: arming the trail means the trade can
+    # no longer end as a loss.  Raising distance_atr gives the position more
+    # room but delays the point where an exit is guaranteed to book a gain.
+    # On DAILY bars ATR runs 2-5% of price, so a trade needs a multi-day move
+    # of roughly 2 x ATR before any of this engages at all.
+    distance_atr:
+      low:  2.0
+      mid:  1.5
+      high: 2.0
+
 # ── Risk Management ───────────────────────────────────────────────────────────
 risk:
   # Maximum fraction of portfolio equity risked on a single trade

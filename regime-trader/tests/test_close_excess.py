@@ -443,3 +443,137 @@ class TestEventFeedSurvivesARestart:
         trader._recover_snapshot()
 
         assert len(trader._recent_events) == 1
+
+
+class TestProfitLockingTrail:
+    """The trail that makes a profitable exit possible at all.
+
+    Strategy stops are anchored to EMA50 in two regimes out of three, so a
+    rising price left them following a slow average and they climbed above the
+    entry so rarely that the operator never saw a sale close in profit.  This
+    trail is anchored to the price and applied ON TOP of the strategy stop:
+    it may only ever tighten what the strategy asked for.
+    """
+
+    CFG = {
+        "enabled": True,
+        "activation_atr": 1.0,
+        "distance_atr": {"low": 2.5, "mid": 2.0, "high": 3.0},
+    }
+
+    def _trader(self, cfg=None):
+        trader = object.__new__(main.LiveTrader)
+        trader._trailing_cfg = self.CFG if cfg is None else cfg
+        return trader
+
+    def _call(self, trader, entry, price, atr=1.0, stop=None, regime=None):
+        from core.hmm_engine import VolRegime
+        return trader._apply_profit_trail(
+            symbol        = "SPY",
+            entry         = entry,
+            current_price = price,
+            atr           = atr,
+            vol_regime    = regime if regime is not None else VolRegime.MID,
+            strategy_stop = entry - 5.0 if stop is None else stop,
+        )
+
+    # ── the trail stays out of the way until it has earned the right ────────
+    def test_disabled_leaves_the_strategy_stop_alone(self):
+        trader = self._trader({"enabled": False})
+        assert self._call(trader, entry=100.0, price=120.0) == 95.0
+
+    def test_a_trade_not_yet_ahead_keeps_the_strategy_stop(self):
+        """Entry risk must stay exactly what position sizing assumed."""
+        trader = self._trader()
+        # +0.5 ATR of gain, activation is 1.0 ATR
+        assert self._call(trader, entry=100.0, price=100.5, atr=1.0) == 95.0
+
+    def test_a_losing_trade_keeps_the_strategy_stop(self):
+        trader = self._trader()
+        assert self._call(trader, entry=100.0, price=97.0) == 95.0
+
+    def test_it_never_loosens_a_tighter_strategy_stop(self):
+        """max(), not replacement: protection may only ever improve."""
+        trader = self._trader()
+        # price 110, mid trail = 110 - 2*1 = 108; strategy stop already 109
+        assert self._call(trader, entry=100.0, price=110.0, atr=1.0, stop=109.0) == 109.0
+
+    # ── and does its job once armed ─────────────────────────────────────────
+    def test_it_tightens_once_the_trade_is_ahead(self):
+        trader = self._trader()
+        # gain 10 ATR ≥ activation; mid trail = 110 - 2*1 = 108 > 95
+        assert self._call(trader, entry=100.0, price=110.0, atr=1.0) == pytest.approx(108.0)
+
+    def test_it_locks_the_stop_above_the_entry(self):
+        """The whole point: the exit becomes a sale in profit."""
+        trader = self._trader()
+        stop = self._call(trader, entry=100.0, price=110.0, atr=1.0)
+        assert stop > 100.0, "a stop-out here would book a gain, not a loss"
+
+    def test_each_regime_uses_its_own_distance(self):
+        from core.hmm_engine import VolRegime
+        trader = self._trader()
+        low  = self._call(trader, 100.0, 120.0, atr=2.0, regime=VolRegime.LOW)
+        mid  = self._call(trader, 100.0, 120.0, atr=2.0, regime=VolRegime.MID)
+        high = self._call(trader, 100.0, 120.0, atr=2.0, regime=VolRegime.HIGH)
+        assert low  == pytest.approx(120.0 - 2.5 * 2.0)   # 115.0
+        assert mid  == pytest.approx(120.0 - 2.0 * 2.0)   # 116.0
+        assert high == pytest.approx(120.0 - 3.0 * 2.0)   # 114.0
+        assert high < low < mid, "HIGH vol must give the position the most room"
+
+    def test_the_trail_ratchets_and_never_gives_ground(self):
+        """Feeding a rising then falling price must never lower the stop."""
+        trader = self._trader()
+        stop = 95.0
+        for price in (108.0, 112.0, 118.0, 115.0, 111.0):
+            proposed = self._call(trader, 100.0, price, atr=1.0, stop=stop)
+            stop = max(stop, proposed)        # modify_stop refuses to widen
+        assert stop == pytest.approx(116.0)   # the high-water mark, 118 - 2
+
+    # ── degenerate inputs must not move anything ────────────────────────────
+    def test_a_missing_atr_changes_nothing(self):
+        trader = self._trader()
+        assert self._call(trader, entry=100.0, price=120.0, atr=0.0) == 95.0
+
+    def test_an_unknown_entry_price_changes_nothing(self):
+        trader = self._trader()
+        assert self._call(trader, entry=0.0, price=120.0) == -5.0
+
+    def test_a_malformed_distance_falls_back_instead_of_raising(self):
+        trader = self._trader({
+            "enabled": True, "activation_atr": 1.0,
+            "distance_atr": {"mid": "non-un-numero"},
+        })
+        assert self._call(trader, entry=100.0, price=110.0, atr=1.0) == pytest.approx(108.0)
+
+
+class TestShippedTrailingConfig:
+    """The shipped defaults must keep the property they were chosen for.
+
+    distance_atr <= activation_atr in every regime, so the moment the trail
+    arms the stop sits at or above the entry: arming means the trade can no
+    longer end as a loss.  A well-meant tweak to one number could quietly undo
+    that, and nothing else in the system would notice.
+    """
+
+    def _cfg(self):
+        import yaml, pathlib
+        root = pathlib.Path(__file__).resolve().parent.parent
+        cfg = yaml.safe_load((root / "config" / "settings.yaml").read_text())
+        return cfg["strategy"]["trailing_stop"]
+
+    def test_arming_can_never_leave_the_stop_below_entry(self):
+        cfg = self._cfg()
+        activation = float(cfg["activation_atr"])
+        for regime, distance in cfg["distance_atr"].items():
+            assert float(distance) <= activation, (
+                f"{regime}: distance {distance} > activation {activation} — "
+                "the trail would arm with the stop still under water"
+            )
+
+    def test_every_regime_has_a_distance(self):
+        assert set(self._cfg()["distance_atr"]) == {"low", "mid", "high"}
+
+    def test_high_vol_is_given_at_least_as_much_room_as_mid(self):
+        d = self._cfg()["distance_atr"]
+        assert float(d["high"]) >= float(d["mid"])
