@@ -1943,3 +1943,58 @@ class TestConfigurableSpreadCap:
         )
         dec = rm2.validate_signal(_make_signal(), state)
         assert dec.rejection_code != RejectionReason.BID_ASK_TOO_WIDE
+
+
+class TestHaltSurvivesSameSessionRollover:
+    """A breaker must not be cleared by the rollover of the day it fired on.
+
+    The daily/weekly rollover is driven by the first bar of the new trading
+    day, which can arrive long after the breaker has already fired on that
+    same day's prices.  On 2026-09-14 HALT_DAILY fired at 13:32:18 and
+    liquidated the book; the new-day bar landed at 13:33:16 and reset the
+    level to NONE; the bot was buying again at 13:38.  Only a reset for a
+    strictly later session may clear a breaker.
+    """
+
+    def _state(self, daily_pnl=0.0, weekly_pnl=0.0, fired_at="2026-09-14 13:32:18"):
+        st = _make_portfolio_state(daily_pnl=daily_pnl, weekly_pnl=weekly_pnl)
+        st.timestamp = pd.Timestamp(fired_at, tz="UTC")
+        return st
+
+    def test_daily_reset_does_not_clear_a_halt_from_the_same_session(self, cb):
+        cb.update(self._state(daily_pnl=-0.055))
+        assert cb.level == CircuitBreakerLevel.HALT_DAILY
+
+        # The new-day bar for 2026-09-14 arrives 58 seconds later.
+        cb.reset_daily(pd.Timestamp("2026-09-14 04:00:00", tz="UTC"))
+
+        assert cb.level == CircuitBreakerLevel.HALT_DAILY
+
+    def test_weekly_reset_does_not_clear_a_halt_from_the_same_session(self, cb):
+        """The weekly reset ran one second after the daily one and finished the job."""
+        cb.update(self._state(daily_pnl=-0.055))
+        cb.reset_daily(pd.Timestamp("2026-09-14 04:00:00", tz="UTC"))
+
+        cb.reset_weekly(pd.Timestamp("2026-09-14 04:00:00", tz="UTC"))
+
+        assert cb.level == CircuitBreakerLevel.HALT_DAILY
+
+    def test_next_session_does_clear_it(self, cb):
+        """The reset still does its job — one session later, as intended."""
+        cb.update(self._state(daily_pnl=-0.055))
+
+        cb.reset_daily(pd.Timestamp("2026-09-15 04:00:00", tz="UTC"))
+
+        assert cb.level == CircuitBreakerLevel.NONE
+
+    def test_halt_all_still_survives_a_later_session(self, cb):
+        cb.update(self._state(daily_pnl=0.0, weekly_pnl=0.0))
+        st = self._state()
+        st.drawdown_from_peak = -0.11
+        cb.update(st)
+        assert cb.level == CircuitBreakerLevel.HALT_ALL
+
+        cb.reset_daily(pd.Timestamp("2026-09-15 04:00:00", tz="UTC"))
+        cb.reset_weekly(pd.Timestamp("2026-09-15 04:00:00", tz="UTC"))
+
+        assert cb.level == CircuitBreakerLevel.HALT_ALL

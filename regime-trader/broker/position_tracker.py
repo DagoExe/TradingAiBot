@@ -315,6 +315,8 @@ class PositionTracker:
                 self._daily_open_equity  = self._equity
             if self._weekly_open_equity == 0.0:
                 self._weekly_open_equity = self._equity
+            # The only place the peak is allowed to rise: self._equity here is
+            # the broker's own account equity, not a locally derived estimate.
             self._peak_equity = max(self._peak_equity, self._equity)
 
             new_positions: Dict[str, Position] = {}
@@ -417,7 +419,11 @@ class PositionTracker:
             # Recalculate total equity = cash + long market value
             long_mv         = sum(p.market_value for p in self._positions.values())
             self._equity    = self._cash + long_mv
-            self._peak_equity = max(self._peak_equity, self._equity)
+            # _peak_equity is deliberately NOT advanced here.  This equity is
+            # an intrabar estimate; the peak is the denominator the HALT_ALL
+            # breaker measures against, and max() never walks back, so one bad
+            # estimate poisons every drawdown that follows for the rest of the
+            # session.  Only broker-confirmed equity may raise it — see sync().
 
     def update_regime(self, symbol: str, regime_name: str) -> None:
         """
@@ -1136,6 +1142,17 @@ class PositionTracker:
                     holding_seconds   = held_seconds,
                     timestamp         = now,
                 )
+
+        # A fill moves cash as well as shares.  _cash is otherwise refreshed
+        # only by sync(), so between two syncs it sat at the pre-trade figure
+        # while long_mv moved with every partial fill — and the estimate below
+        # drifted by the full notional of everything traded since.  On
+        # 2026-09-14 that read 116k mid-buy and 44k mid-liquidation against a
+        # real 97k, latched a peak that never existed, and fired the
+        # peak-drawdown breaker on a drawdown that never happened.
+        if side in ("buy", "sell"):
+            notional = qty_filled * fill_price
+            self._cash += -notional if side == "buy" else notional
 
         # Recalculate running equity estimate
         long_mv      = sum(p.market_value for p in self._positions.values())

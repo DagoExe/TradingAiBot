@@ -1929,3 +1929,98 @@ class TestCancelIfUnfilledRace:
         sent = market_request.call_args.kwargs["client_order_id"]
         assert sent != trade_id, "the cancelled order's id would be rejected"
         assert trade_id in sent, "the retry must stay traceable to its trade"
+
+
+# ---------------------------------------------------------------------------
+# Regression: the 2026-09-14 phantom drawdown
+# ---------------------------------------------------------------------------
+
+class TestEquityEstimateBetweenSyncs:
+    """Equity must not move when cash merely changes form.
+
+    ``_cash`` used to be refreshed only by ``sync()``, while ``long_mv`` moved
+    with every partial fill.  Between two syncs a buy therefore inflated the
+    equity estimate by its full notional and a liquidation deflated it by the
+    same amount.  On 2026-09-14 that read 116,106 mid-buy and 43,872
+    mid-liquidation against a real 97,207: the high latched ``_peak_equity``
+    and the low then measured -11.16% against it, firing HALT_ALL on a book
+    that was flat on the day.
+    """
+
+    def test_buy_fill_moves_cash_into_shares(self, position_tracker):
+        pt = position_tracker
+        pt._cash = pt._equity = 100_000.0
+
+        pt._record_fill("SPY", 100.0, 500.0, "buy")
+
+        assert pt._cash   == pytest.approx(50_000.0)
+        assert pt._equity == pytest.approx(100_000.0)
+
+    def test_sell_fill_moves_shares_back_into_cash(self, position_tracker):
+        pt = position_tracker
+        pt._cash = pt._equity = 100_000.0
+        pt._record_fill("SPY", 100.0, 500.0, "buy")
+
+        pt._record_fill("SPY", 100.0, 500.0, "sell")
+
+        assert pt._cash   == pytest.approx(100_000.0)
+        assert pt._equity == pytest.approx(100_000.0)
+        assert "SPY" not in pt._positions
+
+    def test_liquidation_does_not_fabricate_a_drawdown(self, position_tracker):
+        """The incident itself: deploy, then liquidate, both between syncs."""
+        pt = position_tracker
+        pt._cash = pt._equity = pt._peak_equity = 97_000.0
+
+        # 13:38 — ~37k deployed across two names.
+        pt._record_fill("NVDA", 70.0, 209.0, "buy")
+        pt._record_fill("AMZN", 47.0, 254.0, "buy")
+        assert pt._equity == pytest.approx(97_000.0)   # read 116_106 before the fix
+
+        # 13:48 — circuit breaker liquidates the book.
+        pt._record_fill("NVDA", 70.0, 209.0, "sell")
+        pt._record_fill("AMZN", 47.0, 254.0, "sell")
+        assert pt._equity == pytest.approx(97_000.0)   # read 43_872 before the fix
+        assert pt._positions == {}
+
+    def test_update_prices_never_raises_the_peak(self, position_tracker):
+        """Only broker-confirmed equity may advance _peak_equity.
+
+        ``max()`` never walks back, so a single bad intrabar estimate poisons
+        the denominator of every drawdown for the rest of the session.
+        """
+        pt = position_tracker
+        pt._cash = pt._equity = pt._peak_equity = 100_000.0
+        pt._record_fill("SPY", 100.0, 500.0, "buy")
+
+        pt.update_prices({"SPY": 600.0})
+
+        assert pt._equity      == pytest.approx(110_000.0)
+        assert pt._peak_equity == pytest.approx(100_000.0)
+
+
+class TestCloseAllPositionsResponseShape:
+    """``close_all_positions`` returns ClosePositionResponse, not Order.
+
+    Handing one to ``_order_to_dict`` raised ``'ClosePositionResponse' object
+    has no attribute 'id'``; the executor caught it and returned [], reporting
+    a failed liquidation for orders the broker had in fact accepted — twice on
+    2026-09-14, at the two moments the book most needed to be known.
+    """
+
+    def test_unwraps_the_order_from_the_response_body(self):
+        order = MagicMock()
+        order.id = "abc"
+        resp = MagicMock(spec=["symbol", "status", "body"])
+        resp.body = order
+        assert AlpacaClient._close_response_order(resp) is order
+
+    def test_passes_a_bare_order_through(self):
+        order = MagicMock()
+        order.id = "abc"
+        assert AlpacaClient._close_response_order(order) is order
+
+    def test_a_refused_close_yields_none(self):
+        resp = MagicMock(spec=["symbol", "status", "body"])
+        resp.body = None
+        assert AlpacaClient._close_response_order(resp) is None

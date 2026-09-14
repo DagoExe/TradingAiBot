@@ -562,7 +562,44 @@ class AlpacaClient:
             "close_all_positions called — %d liquidation orders submitted",
             len(orders) if orders else 0,
         )
-        return [self._order_to_dict(o) for o in orders] if orders else []
+        records: List[Dict[str, Any]] = []
+        refused: List[str] = []
+        for entry in orders or []:
+            order = self._close_response_order(entry)
+            if order is None:
+                refused.append(
+                    f"{getattr(entry, 'symbol', '?')} "
+                    f"(status={getattr(entry, 'status', '?')})"
+                )
+                continue
+            records.append(self._order_to_dict(order))
+        if refused:
+            logger.error(
+                "close_all_positions: broker refused to close %d position(s): %s",
+                len(refused), ", ".join(refused),
+            )
+        return records
+
+    @staticmethod
+    def _close_response_order(entry: Any) -> Any:
+        """
+        Pull the submitted Order out of one close_all_positions() entry.
+
+        alpaca-py returns ClosePositionResponse here, not Order: each carries
+        the per-symbol HTTP status and wraps the actual order in ``.body``.
+        Handing one to _order_to_dict raised ``'ClosePositionResponse' object
+        has no attribute 'id'``, which the caller caught and turned into an
+        empty result — so on 2026-09-14 both forced liquidations logged a
+        broker failure and reported zero orders while the orders had in fact
+        been submitted and filled, leaving the executor's book out of step
+        with the broker at the exact moment it mattered most.
+
+        Returns the Order, or None when that symbol's close was refused.
+        """
+        if hasattr(entry, "id"):
+            return entry                       # already an Order
+        body = getattr(entry, "body", None)
+        return body if body is not None and hasattr(body, "id") else None
 
     # ── WebSocket streaming ───────────────────────────────────────────────────
 

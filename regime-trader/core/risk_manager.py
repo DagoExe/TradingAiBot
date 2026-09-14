@@ -323,6 +323,11 @@ class CircuitBreaker:
         self._level: CircuitBreakerLevel = CircuitBreakerLevel.NONE
         self._history: List[CircuitBreakerEvent] = []
 
+        # When the level in force was set, so a daily/weekly reset can tell a
+        # breaker left over from a previous session from one that fired during
+        # the session it is opening.  See reset_daily().
+        self._level_set_at: Optional[pd.Timestamp] = None
+
         # Highest-severity level reached within the current day / week
         # (so a HALT doesn't downgrade to REDUCE after a partial recovery).
         # _daily_max_level tracks DAILY-scoped levels only (REDUCE/HALT_DAILY);
@@ -436,6 +441,7 @@ class CircuitBreaker:
         # Level changed — record event
         old_level = self._level
         self._level = new_level
+        self._level_set_at = portfolio_state.timestamp
 
         positions_closed: List[str] = []
         action_str = self._describe_action(new_level)
@@ -502,28 +508,84 @@ class CircuitBreaker:
 
         return event
 
-    def reset_daily(self) -> None:
+    def _session_date(self, session_ts: Optional[pd.Timestamp] = None):
+        """Calendar date of the session a reset is opening."""
+        ts = session_ts if session_ts is not None else pd.Timestamp.now(tz="UTC")
+        return pd.Timestamp(ts).date()
+
+    def _fired_in_an_earlier_session(
+        self,
+        session_ts: Optional[pd.Timestamp] = None,
+    ) -> bool:
+        """
+        True when the level in force was set on a day before the one this
+        reset is opening — the only case in which a reset may clear it.
+        """
+        if self._level_set_at is None:
+            return True
+        return pd.Timestamp(self._level_set_at).date() < self._session_date(session_ts)
+
+    def _skip_reset(self, scope: str, session_ts: Optional[pd.Timestamp]) -> None:
+        logger.warning(
+            "Circuit breaker %s reset SKIPPED — %s fired during the session "
+            "being opened (%s), not a leftover from an earlier one; it stands "
+            "until the next session.",
+            scope, self._level.value, self._session_date(session_ts),
+        )
+
+    def reset_daily(self, session_ts: Optional[pd.Timestamp] = None) -> None:
         """
         Reset daily circuit-breaker counters at market open.
 
         HALT_ALL and HALT_WEEKLY persist across daily resets.
+
+        A breaker that fired *during the session being opened* is not cleared.
+        The rollover is driven by the first bar of the new day, which can
+        arrive minutes after the breaker fired on that same day's prices: on
+        2026-09-14 a HALT_DAILY at 13:32 was wiped by the new-day bar at
+        13:33, and the bot resumed buying sixty seconds after liquidating its
+        whole book.  Only a reset for a strictly later session may clear it.
+
+        Parameters
+        ----------
+        session_ts : pd.Timestamp | None
+            Timestamp of the session being opened.  Defaults to now.
         """
         self._daily_max_level = CircuitBreakerLevel.NONE
-        if self._level in (CircuitBreakerLevel.REDUCE_DAILY, CircuitBreakerLevel.HALT_DAILY):
-            self._level = CircuitBreakerLevel.NONE
-            logger.info("Circuit breaker daily reset → NONE")
+        if self._level not in (CircuitBreakerLevel.REDUCE_DAILY, CircuitBreakerLevel.HALT_DAILY):
+            return
+        if not self._fired_in_an_earlier_session(session_ts):
+            self._skip_reset("daily", session_ts)
+            return
+        self._level = CircuitBreakerLevel.NONE
+        logger.info("Circuit breaker daily reset → NONE")
 
-    def reset_weekly(self) -> None:
+    def reset_weekly(self, session_ts: Optional[pd.Timestamp] = None) -> None:
         """
         Reset weekly circuit-breaker counters at the start of each trading week.
 
-        HALT_ALL persists — requires manual deletion of the lock file.
+        HALT_ALL persists — requires manual deletion of the lock file.  As in
+        reset_daily(), a breaker that fired during the session being opened
+        survives: the weekly rollover runs off the same first-bar-of-the-day
+        trigger and cleared the 2026-09-14 halt one second after the daily
+        reset had been refused it.
+
+        Parameters
+        ----------
+        session_ts : pd.Timestamp | None
+            Timestamp of the session being opened.  Defaults to now.
         """
         self._daily_max_level  = CircuitBreakerLevel.NONE
         self._weekly_max_level = CircuitBreakerLevel.NONE
-        if self._level not in (CircuitBreakerLevel.HALT_ALL,):
-            self._level = CircuitBreakerLevel.NONE
-            logger.info("Circuit breaker weekly reset → NONE")
+        if self._level is CircuitBreakerLevel.HALT_ALL:
+            return
+        if self._level is CircuitBreakerLevel.NONE:
+            return
+        if not self._fired_in_an_earlier_session(session_ts):
+            self._skip_reset("weekly", session_ts)
+            return
+        self._level = CircuitBreakerLevel.NONE
+        logger.info("Circuit breaker weekly reset → NONE")
 
     def get_history(self) -> List[CircuitBreakerEvent]:
         """Return immutable copy of circuit-breaker event history."""
@@ -959,7 +1021,7 @@ class RiskManager:
         for k in today_keys:
             del self._last_order_times[k]
 
-        self._circuit_breaker.reset_daily()
+        self._circuit_breaker.reset_daily(cutoff)
         logger.info("RiskManager daily counters reset", extra={"timestamp": str(timestamp)})
 
     def reset_weekly_counters(self, timestamp: Optional[pd.Timestamp] = None) -> None:
@@ -970,7 +1032,7 @@ class RiskManager:
         ----------
         timestamp : pd.Timestamp | None
         """
-        self._circuit_breaker.reset_weekly()
+        self._circuit_breaker.reset_weekly(timestamp)
         logger.info("RiskManager weekly counters reset", extra={"timestamp": str(timestamp)})
 
     def record_trade(self) -> None:
