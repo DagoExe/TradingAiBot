@@ -1146,6 +1146,15 @@ class LiveTrader:
         if snap_date != str(datetime.date.today()):
             self._daily_trades = 0
             self._realised_before_restart = 0.0
+
+        # The event feed is written to the snapshot but was never read back, so
+        # every restart wiped the operator's record of what the bot had just
+        # done — including the exits it is the main surface for.  Events carry
+        # their own timestamps, so they are restored whatever the session date:
+        # a panel that is empty every morning teaches you not to look at it.
+        for ev in (snap.get("recent_events") or []):
+            if isinstance(ev, dict):
+                self._recent_events.append(ev)
         self._daily_open_equity  = float(snap.get("daily_open_equity",  0.0))
         self._weekly_open_equity = float(snap.get("weekly_open_equity", 0.0))
         self._peak_equity        = float(snap.get("peak_equity",        0.0))

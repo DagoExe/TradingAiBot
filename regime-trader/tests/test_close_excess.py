@@ -389,3 +389,57 @@ class TestRealisedTodaySurvivesARestart:
         trader = self._trader(before=999.0, dry_run=True)
         trader._dry_realised_today = 42.0
         assert trader._realised_today(self._metrics(123.0)) == 42.0
+
+
+class TestEventFeedSurvivesARestart:
+    """recent_events was written to the snapshot and never read back.
+
+    Every restart therefore wiped the operator's record of what the bot had
+    just done — including the exits the feed is the main surface for.  Today
+    that happened five times in one session.
+    """
+
+    def _trader(self):
+        trader = object.__new__(main.LiveTrader)
+        trader.dry_run = False
+        trader._daily_trades = 0
+        trader._dry_realised_today = 0.0
+        trader._realised_before_restart = 0.0
+        trader._recent_events = collections.deque(maxlen=50)
+        trader._regime_history = []
+        return trader
+
+    def test_events_are_restored_from_the_snapshot(self, tmp_path, monkeypatch):
+        events = [
+            {"time": "2026-09-14T15:38:53", "kind": "position",
+             "text": "REDUCE TSLA qty=5.0000 @ 362.73  P&L +21.70 (+1.21%)"},
+            {"time": "2026-09-14T15:58:57", "kind": "order",
+             "text": "sell TSLA qty=2.0000 (limit)"},
+        ]
+        snap = {"trading_date": "2026-09-14", "recent_events": events}
+        monkeypatch.setattr(main, "_load_snapshot", lambda: snap)
+        trader = self._trader()
+
+        trader._recover_snapshot()
+
+        assert len(trader._recent_events) == 2
+        assert "P&L +21.70" in trader._recent_events[0]["text"]
+
+    def test_a_snapshot_without_events_leaves_an_empty_feed(self, monkeypatch):
+        monkeypatch.setattr(main, "_load_snapshot", lambda: {"trading_date": "2026-09-14"})
+        trader = self._trader()
+
+        trader._recover_snapshot()
+
+        assert list(trader._recent_events) == []
+
+    def test_malformed_entries_are_skipped(self, monkeypatch):
+        """A hand-edited or truncated snapshot must not take the bot down."""
+        snap = {"trading_date": "2026-09-14",
+                "recent_events": [{"kind": "position", "text": "ok"}, "not-a-dict", None]}
+        monkeypatch.setattr(main, "_load_snapshot", lambda: snap)
+        trader = self._trader()
+
+        trader._recover_snapshot()
+
+        assert len(trader._recent_events) == 1
