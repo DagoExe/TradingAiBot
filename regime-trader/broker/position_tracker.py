@@ -163,6 +163,11 @@ class TradeEvent:
     holding_bars      : Bars held at the time of the event.
     holding_seconds   : Wall-clock seconds since entry_time (None if unknown).
     timestamp         : UTC time the event was built.
+    order_id          : Broker order this fill belongs to, when there is one.
+                        None for an event reconstructed from a sync diff — a
+                        broker-side change (a stop-out, a manual close) that no
+                        order of ours produced.  Consumers that must not count
+                        one order twice key on this; see main._on_trade_event.
     """
 
     kind:              str
@@ -181,6 +186,7 @@ class TradeEvent:
     holding_bars:      int             = 0
     holding_seconds:   Optional[float] = None
     timestamp:         datetime.datetime = field(default_factory=utcnow)
+    order_id:          Optional[str]   = None
 
     @property
     def is_profit(self) -> bool:
@@ -751,7 +757,9 @@ class PositionTracker:
                     for k in list(self._order_fill_progress)[:256]:
                         del self._order_fill_progress[k]
 
-            trade_event = self._record_fill(sym, delta_qty, delta_price, side)
+            trade_event = self._record_fill(
+                sym, delta_qty, delta_price, side, order_id=order_id,
+            )
 
         logger.info(
             "on_fill: %s  %s  qty=%.4f @ %.4f  (cum=%.4f)  event=%s",
@@ -999,6 +1007,7 @@ class PositionTracker:
         qty_filled: float,
         fill_price: float,
         side:       str,
+        order_id:   Optional[str] = None,
     ) -> Optional["TradeEvent"]:
         """
         Update position state and realised P&L after a confirmed fill.
@@ -1011,6 +1020,9 @@ class PositionTracker:
         qty_filled : float   Absolute filled quantity.
         fill_price : float
         side       : str     "buy" | "sell"
+        order_id   : str | None  Broker order this fill belongs to, carried
+                     onto the TradeEvent so the daily trade budget can charge
+                     once per order instead of once per partial fill.
 
         Returns
         -------
@@ -1052,6 +1064,7 @@ class PositionTracker:
                     holding_bars    = existing.holding_bars,
                     holding_seconds = _elapsed_seconds(existing.entry_time, now),
                     timestamp       = now,
+                    order_id        = order_id,
                 )
             else:
                 # New position
@@ -1084,6 +1097,7 @@ class PositionTracker:
                     avg_entry_price = fill_price,
                     holding_seconds = 0.0,
                     timestamp       = now,
+                    order_id        = order_id,
                 )
 
         elif side == "sell":
@@ -1141,6 +1155,7 @@ class PositionTracker:
                     holding_bars      = held_bars,
                     holding_seconds   = held_seconds,
                     timestamp         = now,
+                    order_id          = order_id,
                 )
 
         # A fill moves cash as well as shares.  _cash is otherwise refreshed

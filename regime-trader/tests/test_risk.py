@@ -1998,3 +1998,56 @@ class TestHaltSurvivesSameSessionRollover:
         cb.reset_weekly(pd.Timestamp("2026-09-15 04:00:00", tz="UTC"))
 
         assert cb.level == CircuitBreakerLevel.HALT_ALL
+
+
+class TestDailyBudgetChargedPerOrder:
+    """The daily trade budget costs one unit per order, not per partial fill.
+
+    Three properties have to hold together:
+      * an order sliced into many fills costs one trade (2026-09-14);
+      * an order that expires unfilled costs nothing (commit aafdb03);
+      * a broker-side stop-out, which we never submitted, still costs one.
+    """
+
+    class _Bot:
+        """The counting logic of main._on_trade_event, isolated."""
+        def __init__(self):
+            self.daily_trades = 0
+            self.charged: set[str] = set()
+
+        def on_event(self, order_id):
+            if order_id is None or order_id not in self.charged:
+                self.daily_trades += 1
+                if order_id is not None:
+                    self.charged.add(order_id)
+
+    def test_one_order_sliced_into_many_fills_costs_one_trade(self):
+        bot = self._Bot()
+        for _ in range(12):
+            bot.on_event("order-1")
+        assert bot.daily_trades == 1
+
+    def test_distinct_orders_each_cost_one(self):
+        bot = self._Bot()
+        for oid in ("order-1", "order-2", "order-3"):
+            bot.on_event(oid)
+            bot.on_event(oid)          # its second partial fill
+        assert bot.daily_trades == 3
+
+    def test_broker_side_events_each_cost_one(self):
+        """No order id means no order of ours — two stop-outs are two trades."""
+        bot = self._Bot()
+        bot.on_event(None)
+        bot.on_event(None)
+        assert bot.daily_trades == 2
+
+    def test_the_2026_09_14_session_fits_the_budget(self):
+        """Six entry orders, 25 partial fills: 6 against the budget, not 25."""
+        bot = self._Bot()
+        fills_per_order = [2, 1, 6, 7, 6, 3]      # 25 fills across 6 orders
+        for i, n in enumerate(fills_per_order):
+            for _ in range(n):
+                bot.on_event(f"order-{i}")
+        assert sum(fills_per_order) == 25
+        assert bot.daily_trades == 6
+        assert bot.daily_trades < 20

@@ -299,20 +299,36 @@ class TestDailyTradeCounting:
         trader = object.__new__(main.LiveTrader)
         trader.dry_run        = False
         trader._daily_trades  = 0
+        trader._charged_orders = set()
         trader._recent_events = collections.deque(maxlen=50)
         trader.telegram       = MagicMock()
         return trader
 
-    def _event(self, kind="CLOSE", symbol="SPY", qty=10.0, price=100.0):
+    def _event(self, kind="CLOSE", symbol="SPY", qty=10.0, price=100.0,
+               order_id=None):
+        # order_id defaults to None: that is a broker-side event, one no order
+        # of ours produced.  Left as a bare MagicMock it would be a distinct
+        # auto-created attribute per event, which counts correctly by accident
+        # and hides what the budget is actually keyed on.
         event = MagicMock()
         event.kind, event.symbol, event.qty, event.price = kind, symbol, qty, price
         event.realised_pl, event.realised_pl_pct = 25.0, 0.025
+        event.order_id = order_id
         return event
 
     def test_a_fill_spends_one_trade(self):
         trader = self._trader()
 
-        trader._on_trade_event(self._event())
+        trader._on_trade_event(self._event(order_id="order-1"))
+
+        assert trader._daily_trades == 1
+
+    def test_further_fills_of_the_same_order_spend_nothing(self):
+        """The venue decides how an order is sliced; the budget must not."""
+        trader = self._trader()
+
+        for _ in range(8):
+            trader._on_trade_event(self._event(order_id="order-1"))
 
         assert trader._daily_trades == 1
 

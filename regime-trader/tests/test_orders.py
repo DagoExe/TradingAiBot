@@ -2024,3 +2024,34 @@ class TestCloseAllPositionsResponseShape:
         resp = MagicMock(spec=["symbol", "status", "body"])
         resp.body = None
         assert AlpacaClient._close_response_order(resp) is None
+
+
+class TestTradeEventCarriesOrderId:
+    """A fill must say which order it belongs to.
+
+    The daily trade budget is charged on fills so that orders expiring
+    unfilled cost nothing (commit aafdb03), but without an order id every
+    partial fill looked like a separate trade: on 2026-09-14 six entry orders
+    arrived as 25 fills and spent a 20/day budget in one cycle.
+    """
+
+    def test_partial_fills_of_one_order_share_its_id(self, position_tracker):
+        pt = position_tracker
+        pt._cash = pt._equity = 100_000.0
+
+        first  = pt._record_fill("SPY", 10.0, 500.0, "buy", order_id="order-1")
+        second = pt._record_fill("SPY", 15.0, 500.0, "buy", order_id="order-1")
+
+        assert first.order_id  == "order-1"
+        assert second.order_id == "order-1"
+
+    def test_a_reconstructed_event_has_no_order_id(self, position_tracker):
+        """A broker-side change carries no order of ours — and must still count."""
+        pt = position_tracker
+        pt._cash = pt._equity = 100_000.0
+        pt._record_fill("SPY", 10.0, 500.0, "buy", order_id="order-1")
+
+        # A stop-out seen only as a difference between two syncs.
+        event = pt._record_fill("SPY", 10.0, 490.0, "sell")
+
+        assert event.order_id is None

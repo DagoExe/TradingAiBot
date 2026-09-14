@@ -445,6 +445,9 @@ class LiveTrader:
 
         # Session counters (restored from snapshot)
         self._daily_trades       = 0
+        # Orders already charged against today's trade budget, so the later
+        # partial fills of an order the venue sliced do not charge it again.
+        self._charged_orders: set[str] = set()
         self._daily_open_equity  = 0.0
         self._weekly_open_equity = 0.0
         self._peak_equity        = 0.0
@@ -1813,6 +1816,7 @@ class LiveTrader:
         )
         self._current_session_date = bar_date
         self._daily_trades = 0
+        self._charged_orders.clear()
         self._dry_realised_today = 0.0
         try:
             self.position_tracker.reset_daily_pnl()
@@ -2123,11 +2127,21 @@ class LiveTrader:
             price  = float(getattr(event, "price", 0.0) or 0.0)
             pnl    = float(getattr(event, "realised_pl", 0.0) or 0.0)
 
-            # One fill, one trade against the daily budget.  Counted here
-            # rather than at submission so orders that expire unfilled cost
-            # nothing, and so a broker-side stop-out — which the bot never
-            # submitted — is still counted as the trade it is.
-            self._daily_trades += 1
+            # One ORDER, one trade against the daily budget — not one per
+            # fill.  Charging per fill let the venue set the price of a trade:
+            # on 2026-09-14 six entry orders arrived as 25 partial fills and
+            # exhausted a 20/day budget that had barely been spent, blocking
+            # every new entry for the rest of the session.
+            #
+            # Still charged on fills rather than at submission, so the two
+            # properties this replaced are kept: an order that expires unfilled
+            # costs nothing, and a broker-side stop-out — which carries no
+            # order id of ours — is counted as the trade it is.
+            order_id = getattr(event, "order_id", None)
+            if order_id is None or order_id not in self._charged_orders:
+                self._daily_trades += 1
+                if order_id is not None:
+                    self._charged_orders.add(order_id)
 
             detail = f"{kind} {symbol} qty={qty:.4f} @ {price:,.2f}"
             if kind in ("CLOSE", "REDUCE"):
