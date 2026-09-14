@@ -349,3 +349,43 @@ class TestDailyTradeCounting:
         assert "_daily_trades +=" not in source, (
             "the budget must be charged in _on_trade_event, not at submission"
         )
+
+
+class TestRealisedTodaySurvivesARestart:
+    """The day's realised P&L must not reset when the process does.
+
+    PositionTracker tallies only the fills THIS session saw, so reading it
+    straight after a restart reports zero however much was banked earlier in
+    the day.  A figure that silently resets is worse on a panel than no figure,
+    so what the snapshot recorded is carried and added to the live tally.
+    """
+
+    def _trader(self, before=0.0, dry_run=False):
+        trader = object.__new__(main.LiveTrader)
+        trader.dry_run = dry_run
+        trader._realised_before_restart = before
+        trader._dry_realised_today = 0.0
+        return trader
+
+    def _metrics(self, realised):
+        m = MagicMock()
+        m.realised_pl_today = realised
+        return m
+
+    def test_a_fresh_session_reports_only_its_own_fills(self):
+        trader = self._trader(before=0.0)
+        assert trader._realised_today(self._metrics(25.0)) == 25.0
+
+    def test_earlier_profit_is_carried_across_the_restart(self):
+        trader = self._trader(before=487.71)
+        assert trader._realised_today(self._metrics(25.0)) == pytest.approx(512.71)
+
+    def test_a_loss_banked_before_the_restart_keeps_its_sign(self):
+        trader = self._trader(before=-138.33)
+        assert trader._realised_today(self._metrics(0.0)) == pytest.approx(-138.33)
+
+    def test_dry_run_uses_its_own_simulated_tally(self):
+        """Simulated fills never reach the tracker, so it must not be added in."""
+        trader = self._trader(before=999.0, dry_run=True)
+        trader._dry_realised_today = 42.0
+        assert trader._realised_today(self._metrics(123.0)) == 42.0

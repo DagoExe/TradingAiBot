@@ -1210,3 +1210,38 @@ class TestFeedHealth:
         assert main_mod._is_market_hours() is False
         monkeypatch.setattr(wd, "is_market_hours", lambda *_a, **_kw: True)
         assert main_mod._is_market_hours() is True
+
+
+class TestRealisedPnlIsSurfaced:
+    """The money actually banked today must reach the API.
+
+    The dashboard's headline figure is ``pnl_today``, which is *unrealised* —
+    what the open book is worth on paper.  Realised P&L lived only inside the
+    tracker and as a fragment of individual event lines, so a profitable exit
+    was invisible unless you happened to be watching the feed scroll past.
+    """
+
+    def test_realised_today_reaches_the_payload(self):
+        now  = wd.utcnow()
+        snap = _snapshot(now, pnl_today=-250.0, realised_today=487.71)
+
+        payload = wd.build_state_payload(snap, None, now=now)
+
+        assert payload["portfolio"]["realised_today"] == 487.71
+        assert payload["portfolio"]["pnl_today"] == -250.0, "unrealised is a separate figure"
+
+    def test_a_losing_day_keeps_its_sign(self):
+        now  = wd.utcnow()
+        snap = _snapshot(now, realised_today=-138.33)
+
+        payload = wd.build_state_payload(snap, None, now=now)
+
+        assert payload["portfolio"]["realised_today"] == -138.33
+
+    def test_an_old_snapshot_without_the_key_reads_zero(self):
+        """Snapshots written before this existed must not break the panel."""
+        now  = wd.utcnow()
+
+        payload = wd.build_state_payload(_snapshot(now), None, now=now)
+
+        assert payload["portfolio"]["realised_today"] == 0.0

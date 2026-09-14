@@ -448,6 +448,11 @@ class LiveTrader:
         # Orders already charged against today's trade budget, so the later
         # partial fills of an order the venue sliced do not charge it again.
         self._charged_orders: set[str] = set()
+        # Realised P&L banked earlier today, before this process started.  The
+        # tracker's own tally only counts fills THIS session saw, so without
+        # this a restart would silently reset the day's realised figure to zero
+        # — a wrong number on the panel is worse than no number at all.
+        self._realised_before_restart = 0.0
         self._daily_open_equity  = 0.0
         self._weekly_open_equity = 0.0
         self._peak_equity        = 0.0
@@ -1134,8 +1139,13 @@ class LiveTrader:
         # a snapshot from a previous session date must not eat into today's
         # max_daily_trades budget.
         snap_date = snap.get("trading_date")
+        # Realised P&L carries over a same-day restart for the same reason the
+        # trade counter does, and is dropped on a new session date for the same
+        # reason too.
+        self._realised_before_restart = float(snap.get("realised_today", 0.0) or 0.0)
         if snap_date != str(datetime.date.today()):
             self._daily_trades = 0
+            self._realised_before_restart = 0.0
         self._daily_open_equity  = float(snap.get("daily_open_equity",  0.0))
         self._weekly_open_equity = float(snap.get("weekly_open_equity", 0.0))
         self._peak_equity        = float(snap.get("peak_equity",        0.0))
@@ -1817,6 +1827,7 @@ class LiveTrader:
         self._current_session_date = bar_date
         self._daily_trades = 0
         self._charged_orders.clear()
+        self._realised_before_restart = 0.0
         self._dry_realised_today = 0.0
         try:
             self.position_tracker.reset_daily_pnl()
@@ -2276,6 +2287,23 @@ class LiveTrader:
             return None
         return target_value / ((1.0 - self._rebalance_threshold) * qty)
 
+    def _realised_today(self, metrics) -> float:
+        """Realised P&L booked so far today.
+
+        The number no surface showed.  The dashboard's headline figure is
+        ``pnl_today``, which is *unrealised* — what the open book is worth on
+        paper — so money the bot had actually banked was visible only as a
+        P&L fragment inside individual event lines, and never as a total.
+
+        In dry-run the fills are simulated, so the tracker never sees them and
+        the simulated tally is the only truthful source.
+        """
+        if self.dry_run:
+            return float(self._dry_realised_today or 0.0)
+        return self._realised_before_restart + float(
+            getattr(metrics, "realised_pl_today", 0.0) or 0.0
+        )
+
     def _save_snapshot_now(self) -> None:
         metrics = None
         try:
@@ -2321,6 +2349,7 @@ class LiveTrader:
                                   if isinstance(getattr(self, "_risk_cfg", None), dict) else 20,
             "pnl_today":          unpl,
             "pnl_pct":            unpl / nav if nav > 1 else 0.0,
+            "realised_today":     self._realised_today(metrics),
             "cash":               float(getattr(metrics, "cash", 0.0) or 0.0) if metrics else 0.0,
             "gross_exposure":     float(getattr(metrics, "gross_long_exposure", 0.0) or 0.0)
                                   if metrics else 0.0,
@@ -2500,6 +2529,7 @@ class LiveTrader:
             "nav":              nav,
             "pnl_today":        unpl,
             "pnl_pct":          pnl_pct,
+            "realised_today":   self._realised_today(metrics),
             "regime":           self._last_regime_name,
             "regime_prob":      regime_prob,
             "regime_history":   self._regime_history[-10:],

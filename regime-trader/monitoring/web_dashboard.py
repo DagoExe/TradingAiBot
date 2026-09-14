@@ -313,6 +313,7 @@ def build_state_payload(
             "cash":               _f(snap.get("cash")),
             "pnl_today":          _f(snap.get("pnl_today")),
             "pnl_pct":            _f(snap.get("pnl_pct")),
+            "realised_today":     _f(snap.get("realised_today")),
             "gross_exposure":     _f(snap.get("gross_exposure")),
             "exposure_pct":       _f(snap.get("gross_exposure")) / nav if nav > 1 else 0.0,
             "leverage":           _f(snap.get("leverage")),

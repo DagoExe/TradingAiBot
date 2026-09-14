@@ -126,6 +126,12 @@
     font-size: 10px; letter-spacing: .08em; text-transform: uppercase; padding: 1px 6px;
     border-radius: 4px; border: 1px solid currentColor; white-space: nowrap; align-self: center;
   }
+  .evfilter { float: right; display: inline-flex; gap: 4px; }
+  .evfilter button {
+    background: transparent; border: 1px solid rgba(34,48,64,.9); color: var(--muted);
+    font: inherit; font-size: 11px; padding: 2px 8px; border-radius: 5px; cursor: pointer;
+  }
+  .evfilter button.on { color: var(--fg); border-color: var(--blue); }
   .tag.order  { color: var(--blue); }
   .tag.regime { color: var(--violet); }
   .tag.risk   { color: var(--amber); }
@@ -193,6 +199,7 @@
       <div>
         <div id="nav" class="big">—</div>
         <div id="pnl" class="sub">—</div>
+        <div id="realised" class="sub">—</div>
       </div>
       <div style="text-align:right">
         <div class="kv">peak / day open</div>
@@ -231,7 +238,7 @@
 
   <!-- Events -->
   <section class="card c12">
-    <h2>Recent events</h2>
+    <h2>Recent events <span id="evFilter" class="evfilter"><button type="button" data-f="all" class="on">all</button><button type="button" data-f="position">positions</button><button type="button" data-f="order">orders</button></span></h2>
     <ul id="events" class="events"></ul>
   </section>
 </main>
@@ -310,6 +317,12 @@
     var pnlEl = $("pnl");
     pnlEl.className = "sub " + cls(p.pnl_today);
     text(pnlEl, signed(p.pnl_today) + "   (" + (p.pnl_pct >= 0 ? "+" : "") + pct(p.pnl_pct) + ")  unrealised");
+    // Realised is the money actually banked today.  It used to exist only as
+    // a fragment inside individual event lines, so a profitable exit was
+    // invisible unless you happened to be reading the feed as it scrolled.
+    var realEl = $("realised");
+    realEl.className = "sub " + cls(p.realised_today);
+    text(realEl, signed(p.realised_today) + "   realised today");
     text($("equityMeta"), money(p.peak_equity) + " / " + money(p.daily_open_equity));
   }
 
@@ -633,10 +646,22 @@
   }
 
   // ── Events ─────────────────────────────────────────────────────────────
+  var eventFilter = "all";
+  var lastEvents  = [];
+
   function renderEvents(events) {
     var ul = $("events");
-    if (!events.length) { ul.innerHTML = '<li class="empty">No events recorded yet.</li>'; return; }
-    ul.innerHTML = events.slice().reverse().map(function (e) {
+    lastEvents = events || [];
+    var shown = eventFilter === "all" ? lastEvents : lastEvents.filter(function (e) {
+      return String(e.kind || "").toLowerCase().indexOf(eventFilter) !== -1;
+    });
+    if (!shown.length) {
+      ul.innerHTML = '<li class="empty">' +
+        (lastEvents.length ? 'No ' + eventFilter + ' events in the last 25.'
+                           : 'No events recorded yet.') + '</li>';
+      return;
+    }
+    ul.innerHTML = shown.slice().reverse().map(function (e) {
       var kind = String(e.kind || "info").toLowerCase();
       var li = document.createElement("li");
       var t = document.createElement("time");
@@ -650,6 +675,15 @@
       return li.outerHTML;
     }).join("");
   }
+
+  document.getElementById("evFilter").addEventListener("click", function (ev) {
+    var b = ev.target.closest("button");
+    if (!b) return;
+    eventFilter = b.getAttribute("data-f");
+    var all = this.querySelectorAll("button");
+    for (var i = 0; i < all.length; i++) all[i].className = all[i] === b ? "on" : "";
+    renderEvents(lastEvents);
+  });
 
   // ── Header / banner ────────────────────────────────────────────────────
   function renderHeader(s) {
