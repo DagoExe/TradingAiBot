@@ -1248,6 +1248,81 @@ class OrderExecutor:
 
         return prices
 
+    def sweep_stop_coverage(
+        self,
+        stop_prices: Dict[str, float],
+    ) -> List[str]:
+        """
+        Put a stop back over every position the broker no longer covers.
+
+        :meth:`modify_stop` already repairs a missing leg, but it only runs
+        when a new bar arrives, and bars stop at the closing bell — which is
+        the very moment a DAY-scoped bracket leg expires.  Left to that path
+        the hole stays open all night and closes on the next session's first
+        bar, which is exactly the window an overnight gap would exploit.
+
+        Two broker calls for the whole book, so this is cheap enough to ride
+        the 60-second reconciliation.  ``stop_prices`` carries the level the
+        bot already holds for each symbol: with no new bars there is nothing
+        to recompute from, and the job here is to restore protection, not to
+        revise it.
+
+        Parameters
+        ----------
+        stop_prices : dict[str, float]   symbol → stop level to restore.
+
+        Returns
+        -------
+        list[str]   Symbols for which a replacement stop was submitted.
+        """
+        try:
+            open_orders = self.client.get_order_history(status="open", limit=500)
+            positions   = self.client.get_positions()
+        except Exception as exc:
+            logger.warning("sweep_stop_coverage: broker unreachable: %s", exc)
+            return []
+        if not isinstance(open_orders, list) or not isinstance(positions, list):
+            return []
+
+        # Everything in an "open" listing is live by definition, so unlike the
+        # tracked-leg path there is no status to second-guess here.
+        covered: Dict[str, float] = {}
+        for order in open_orders:
+            if not isinstance(order, dict) or order.get("side") != "sell":
+                continue
+            if order.get("stop_price") in (None, ""):
+                continue      # a take-profit leg protects nothing on the downside
+            sym = str(order.get("symbol") or "")
+            try:
+                covered[sym] = covered.get(sym, 0.0) + float(order.get("qty") or 0.0)
+            except (TypeError, ValueError):
+                logger.warning(
+                    "sweep_stop_coverage: unreadable qty on a %s leg — "
+                    "leaving the symbol to the next pass", sym,
+                )
+                covered[sym] = float("inf")
+
+        repaired: List[str] = []
+        for pos in positions:
+            if not isinstance(pos, dict):
+                continue
+            sym  = str(pos.get("symbol") or "")
+            stop = float(stop_prices.get(sym) or 0.0)
+            if not sym or stop <= 0:
+                continue
+            held  = float(pos.get("qty") or 0.0)
+            naked = self._floor_shares(held - covered.get(sym, 0.0))
+            if naked <= 0:
+                continue
+            logger.warning(
+                "%s: %.4f of %.4f shares lost their stop — resubmitting at %.2f",
+                sym, naked, held, stop,
+            )
+            if self._submit_stop_order(sym, naked, stop) is not None:
+                repaired.append(sym)
+
+        return repaired
+
     def _broker_sell_order_ids(self, symbol: str) -> List[str]:
         """
         Open SELL order-ids the broker currently holds for ``symbol``.

@@ -695,6 +695,39 @@ class LiveTrader:
         for sym, stop_price in stops.items():
             self.position_tracker.set_stop_price(sym, stop_price)
 
+        self._repair_missing_stops()
+
+    def _repair_missing_stops(self) -> None:
+        """
+        Re-protect shares whose stop leg has died since the last check.
+
+        A bracket's stop leg inherits the parent's DAY time-in-force, so it
+        expires at the closing bell while the shares live on.  ``modify_stop``
+        repairs that, but it only runs off a new bar and bars stop at the
+        bell: without this the book would sit unprotected from the close
+        until the next session's first bar.
+
+        The level restored is the one already tracked for the position — with
+        no new bars there is nothing to recompute from, and reinstating what
+        the strategy last chose is not the same thing as choosing anew.
+        """
+        if self.order_executor is None or self.position_tracker is None:
+            return
+        if self.dry_run:
+            return
+
+        levels = {
+            sym: float(pos.stop_price)
+            for sym, pos in self.position_tracker.positions.items()
+            if pos.stop_price
+        }
+        if not levels:
+            return
+        try:
+            self.order_executor.sweep_stop_coverage(levels)
+        except Exception:
+            logger.exception("Stop-coverage sweep failed")
+
     def _excess_close_candidates(self, positions: Dict[str, Any]) -> List[str]:
         """Symbols the excess-position rule would close next, worst P&L first.
 

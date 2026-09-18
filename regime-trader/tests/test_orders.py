@@ -805,6 +805,146 @@ class TestModifyStopCoversNakedShares:
         stop_req.assert_not_called()
 
 
+class TestSweepStopCoverage:
+    """
+    modify_stop() only runs off a new bar, and bars stop at the closing bell —
+    the moment a DAY-scoped bracket leg expires.  The 60-second sweep is what
+    keeps the book covered overnight instead of from the next session's first
+    bar onwards.
+    """
+
+    @staticmethod
+    def _leg(symbol, qty, stop="100.0"):
+        return {
+            "id": f"leg-{symbol}", "symbol": symbol, "side": "sell",
+            "qty": str(qty), "stop_price": stop,
+        }
+
+    def test_resubmits_for_the_shares_that_lost_their_leg(
+        self, order_executor, mock_alpaca_client
+    ):
+        """58 held, a live leg over 32 → a stop for the remaining 26."""
+        mock_alpaca_client.get_order_history.return_value = [self._leg("AMZN", 32)]
+        mock_alpaca_client.get_positions.return_value = [
+            _make_alpaca_position(symbol="AMZN", qty=58,
+                                  avg_entry=248.08, current_price=251.87),
+        ]
+        mock_alpaca_client.submit_order.return_value = _make_order_dict(
+            order_id="new-stop", side="sell",
+        )
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.StopOrderRequest") as stop_req, \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            repaired = order_executor.sweep_stop_coverage({"AMZN": 249.34})
+
+        assert repaired == ["AMZN"]
+        assert stop_req.call_args.kwargs["qty"] == 26
+        assert stop_req.call_args.kwargs["stop_price"] == 249.34
+
+    def test_position_with_no_leg_at_all_is_covered(
+        self, order_executor, mock_alpaca_client
+    ):
+        """The QQQ case: the leg expired overnight and nothing replaced it."""
+        mock_alpaca_client.get_order_history.return_value = []
+        mock_alpaca_client.get_positions.return_value = [
+            _make_alpaca_position(symbol="QQQ", qty=10,
+                                  avg_entry=703.96, current_price=721.09),
+        ]
+        mock_alpaca_client.submit_order.return_value = _make_order_dict(
+            order_id="new-stop", side="sell",
+        )
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.StopOrderRequest") as stop_req, \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            repaired = order_executor.sweep_stop_coverage({"QQQ": 705.95})
+
+        assert repaired == ["QQQ"]
+        assert stop_req.call_args.kwargs["qty"] == 10
+
+    def test_fully_covered_book_is_left_alone(
+        self, order_executor, mock_alpaca_client
+    ):
+        mock_alpaca_client.get_order_history.return_value = [self._leg("SPY", 11)]
+        mock_alpaca_client.get_positions.return_value = [
+            _make_alpaca_position(symbol="SPY", qty=11,
+                                  avg_entry=753.0, current_price=763.0),
+        ]
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.StopOrderRequest") as stop_req, \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            repaired = order_executor.sweep_stop_coverage({"SPY": 754.99})
+
+        assert repaired == []
+        stop_req.assert_not_called()
+
+    def test_take_profit_leg_does_not_count_as_protection(
+        self, order_executor, mock_alpaca_client
+    ):
+        """A sell leg without a stop price protects nothing on the downside."""
+        tp = {"id": "tp", "symbol": "META", "side": "sell",
+              "qty": "4", "stop_price": None}
+        mock_alpaca_client.get_order_history.return_value = [tp]
+        mock_alpaca_client.get_positions.return_value = [
+            _make_alpaca_position(symbol="META", qty=4,
+                                  avg_entry=652.54, current_price=685.89),
+        ]
+        mock_alpaca_client.submit_order.return_value = _make_order_dict(
+            order_id="new-stop", side="sell",
+        )
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.StopOrderRequest") as stop_req, \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            repaired = order_executor.sweep_stop_coverage({"META": 621.60})
+
+        assert repaired == ["META"]
+        assert stop_req.call_args.kwargs["qty"] == 4
+
+    def test_symbol_without_a_known_level_is_skipped(
+        self, order_executor, mock_alpaca_client
+    ):
+        """
+        No tracked stop means no level to restore.  Inventing one here would
+        be the sweep choosing a stop the strategy never chose.
+        """
+        mock_alpaca_client.get_order_history.return_value = []
+        mock_alpaca_client.get_positions.return_value = [
+            _make_alpaca_position(symbol="TSLA", qty=15,
+                                  avg_entry=363.58, current_price=368.70),
+        ]
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.StopOrderRequest") as stop_req, \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            repaired = order_executor.sweep_stop_coverage({"TSLA": 0.0})
+
+        assert repaired == []
+        stop_req.assert_not_called()
+
+    def test_unreachable_broker_submits_nothing(
+        self, order_executor, mock_alpaca_client
+    ):
+        """A failed listing must not be read as "nothing is protected"."""
+        mock_alpaca_client.get_order_history.side_effect = RuntimeError("timeout")
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.StopOrderRequest") as stop_req, \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            repaired = order_executor.sweep_stop_coverage({"AAPL": 316.09})
+
+        assert repaired == []
+        stop_req.assert_not_called()
+
+
 class TestOrderExecutorRefresh:
 
     def test_refresh_order_statuses_updates_records(
