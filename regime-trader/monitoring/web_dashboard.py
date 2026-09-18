@@ -5,21 +5,29 @@ Read-only web dashboard for regime-trader.
 
 Runs in a SEPARATE process from the trading loop (``python main.py
 --web-dashboard``) and never imports or touches trading state in-process:
-its only inputs are the files ``LiveTrader._save_snapshot_now()`` writes
-atomically: ``state_snapshot.json``, the OHLC export ``state_bars.json``, and
-the append-only equity log ``logs/state_history.jsonl``.
+its only inputs are files the trading process writes: the snapshot
+``state_snapshot.json``, the OHLC export ``state_bars.json``, the append-only
+equity log ``logs/state_history.jsonl``, the append-only realised-trade log
+``logs/trade_log.jsonl``, and the presence of ``trading_halted.lock``.
 If the trading loop dies the dashboard stays
 up (showing a stale-data banner); if the dashboard dies the trading loop is
 unaffected.
 
 Endpoints
 ---------
-GET /              Single self-contained HTML page (no build step, no CDN).
-GET /api/state     Enriched snapshot as JSON — also consumed by Telegram.
-GET /api/history   NAV / regime / circuit-breaker series for the equity curve.
-GET /api/bars      OHLC candles per symbol, from the loop's bar buffers.
-GET /healthz       200 when the snapshot is fresh (or the market is closed),
-                   503 when the market is open and the snapshot is stale.
+GET /                Single self-contained HTML page (no build step, no CDN).
+GET /api/state       Enriched snapshot as JSON — also consumed by Telegram.
+GET /api/history     NAV / regime / circuit-breaker series plus the drawdown
+                     from the running peak, over a selectable range.
+GET /api/performance Risk-adjusted metrics (Sharpe, Sortino, Calmar, CAGR,
+                     max drawdown, underwater runs) computed live from the
+                     equity log by the same :class:`PerformanceAnalyzer` the
+                     backtester uses.
+GET /api/trades      Realised round-trip / trim log with win rate, profit
+                     factor and a per-regime breakdown.
+GET /api/bars        OHLC candles per symbol, from the loop's bar buffers.
+GET /healthz         200 when the snapshot is fresh (or the market is closed),
+                     503 when the market is open and the snapshot is stale.
 
 Security
 --------
@@ -58,7 +66,18 @@ ROOT           = Path(__file__).resolve().parent.parent
 SNAPSHOT_PATH  = ROOT / "state_snapshot.json"
 BARS_PATH      = ROOT / "state_bars.json"
 HISTORY_PATH   = ROOT / "logs" / "state_history.jsonl"
+TRADES_PATH    = ROOT / "logs" / "trade_log.jsonl"
 INDEX_PATH     = Path(__file__).resolve().parent / "web_static" / "index.html"
+
+# RiskManager writes this on a HALT_ALL and nothing deletes it automatically.
+# It is the ONLY durable record that trading is stopped: ``cb_level`` lives in
+# the snapshot, and the breaker level is not restored on start-up, so after a
+# restart the snapshot says NONE while the lock still blocks every entry. The
+# dashboard therefore reads the file, never the level, to answer "is it
+# trading?".  Resolved against the project root rather than the process CWD —
+# RiskManager uses a bare relative Path, which only agrees with this because
+# the container WORKDIR is /app.
+HALT_LOCK_PATH = ROOT / "trading_halted.lock"
 
 # ─── Defaults ─────────────────────────────────────────────────────────────────
 DEFAULT_HOST      = "127.0.0.1"
@@ -66,9 +85,37 @@ DEFAULT_PORT      = 8899
 LOOPBACK_HOSTS    = {"127.0.0.1", "localhost", "::1"}
 STALE_AFTER_SECS  = 15 * 60      # /healthz threshold at market hours
 HISTORY_RETENTION_DAYS = 30
+TRADES_RETENTION_DAYS  = 365     # trades are rare and small; keep a year
 HISTORY_MAX_POINTS     = 5000    # cap returned by /api/history
+TRADES_MAX_ROWS        = 500     # cap returned by /api/trades
 BARS_MAX_POINTS        = 500     # cap returned by /api/bars
 _PRUNE_INTERVAL_SECS   = 3600.0  # at most one history rewrite per hour
+
+# Ranges offered by /api/history. "session" is what the page opens on; the
+# longer ones exist because a drawdown curve over a single session cannot show
+# the thing it is for — how deep the account went and how long it stayed there.
+HISTORY_RANGES = {"session": None, "1d": 1, "7d": 7, "30d": 30, "all": 36500}
+
+# Ranges served as one point per day instead of raw samples.  Not cosmetic:
+# the equity log stores a point per snapshot write, including writes taken
+# mid-liquidation when NAV is transiently wrong — on 2026-09-14 it recorded
+# 116,106 at 13:38 and 43,872 at 13:48 while the account was really near
+# 97,000 the whole time (the same bad reading that tripped the phantom
+# HALT_ALL).  A running-peak drawdown over raw samples turned that pair into a
+# -62% crash that never happened.  Daily closes are also what every ratio in
+# :func:`build_performance_payload` is defined on, so the curve and the
+# numbers under it now describe the same series.  The intraday views stay raw,
+# where a transient is legible as a spike at a timestamp rather than as
+# history.
+DAILY_RESOLUTION_RANGES = {"7d", "30d", "all"}
+
+# Annualising a Sharpe from a handful of daily returns produces a confident
+# number that means nothing.  Below this many daily points the metrics are
+# still computed and returned, but flagged ``sufficient: false`` so the page
+# can show them as provisional instead of as fact.  The bot has already been
+# burned once by a risk number nobody questioned (the 2026-09-14 HALT_ALL on a
+# -11.16% drawdown that never happened).
+MIN_DAYS_FOR_RATIOS    = 20
 
 _ENV_TOKEN_VAR = "DASHBOARD_AUTH_TOKEN"
 
@@ -256,10 +303,55 @@ def is_market_hours(now: Optional[datetime.datetime] = None) -> bool:
     return 9 * 60 + 30 <= minutes <= 16 * 60
 
 
+def read_halt_lock(path: Path = HALT_LOCK_PATH) -> dict:
+    """
+    Report whether ``trading_halted.lock`` is present, and what it says.
+
+    This is the dashboard's answer to "is the bot allowed to trade?".  The
+    snapshot's ``cb_level`` is NOT that answer: the breaker level is rebuilt
+    from scratch on start-up, so a bot that was halted, restarted and is still
+    locked out reports ``cb_level: NONE`` while every entry is rejected with
+    ``RejectionReason.HALT_LOCK_FILE``.  Exits are unaffected either way —
+    ``is_reduction`` skips the entry gates — so "halted" here means "cannot
+    open or add", never "cannot get out".
+
+    Never raises: an unreadable lock file still counts as present, because the
+    risk manager only checks ``exists()`` too.
+    """
+    path = Path(path)
+    try:
+        if not path.exists():
+            return {"present": False}
+    except OSError as exc:                       # pragma: no cover - env dependent
+        logger.debug("Could not stat halt lock: %s", exc)
+        return {"present": False}
+
+    block: Dict[str, Any] = {"present": True, "path": str(path)}
+    try:
+        # Not utcfromtimestamp(): deprecated from 3.12, and this module is
+        # imported by the trading process too.
+        block["written_at"] = (
+            datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.timezone.utc)
+            .replace(tzinfo=None)
+            .isoformat(timespec="seconds") + "Z"
+        )
+    except OSError:
+        block["written_at"] = None
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace").strip()
+        block["reason"] = text[:1000]
+        block["headline"] = text.splitlines()[0] if text else "TRADING HALTED"
+    except OSError:
+        block["reason"] = ""
+        block["headline"] = "TRADING HALTED — lock file present but unreadable"
+    return block
+
+
 def build_state_payload(
     snap: Optional[dict],
     error: Optional[str] = None,
     now: Optional[datetime.datetime] = None,
+    halt_lock_path: Optional[Path] = HALT_LOCK_PATH,
 ) -> dict:
     """
     Turn a raw snapshot into the enriched JSON served by ``/api/state``.
@@ -271,10 +363,15 @@ def build_state_payload(
     now  = now or utcnow()
     snap = snap if isinstance(snap, dict) else None
 
+    # Read before the early return: "no snapshot AND locked out" is the exact
+    # state a restart-after-HALT leaves behind, and the one worth shouting.
+    halt = read_halt_lock(halt_lock_path) if halt_lock_path is not None else {"present": False}
+
     payload: Dict[str, Any] = {
         "available":   snap is not None,
         "error":       error,
         "server_time": now.isoformat(timespec="seconds") + "Z",
+        "halt":        halt,
     }
     if snap is None:
         payload.update({
@@ -326,6 +423,9 @@ def build_state_payload(
 
         "risk": {
             "cb_level":            str(snap.get("cb_level") or "NONE"),
+            # Surfaced next to cb_level on purpose: these two disagree after a
+            # restart, and the lock is the one that decides.
+            "halted_by_lock":      bool(halt.get("present")),
             "daily_dd_pct":        _f(dd.get("daily_pct")),
             "daily_dd_limit_pct":  _f(dd.get("daily_limit_pct"),  0.03),
             "weekly_dd_pct":       _f(dd.get("weekly_pct")),
@@ -538,7 +638,10 @@ def build_bars_payload(
 # ═══════════════════════════════════════════════════════════════════════════════
 
 _prune_lock  = threading.Lock()
-_last_prune: Optional[float] = None
+# Keyed by path: the equity log and the trade log are pruned on independent
+# hourly timers, so appending a trade never drags the (much larger) equity log
+# through a rewrite as a side effect.
+_last_prune: Dict[str, float] = {}
 
 
 def append_history(
@@ -555,28 +658,55 @@ def append_history(
     to *retention_days* at most once an hour per process (and on the first
     append after start-up).
     """
-    global _last_prune
-    path = Path(path)
+    _append_jsonl(record, Path(path), retention_days, force_prune, "state history")
+
+
+def _append_jsonl(
+    record: dict,
+    path: Path,
+    retention_days: int,
+    force_prune: bool,
+    what: str,
+) -> None:
+    """
+    Append one JSON line and prune the file at most once an hour per process.
+
+    Shared by the equity log and the trade log.  Never raises — both are
+    written from inside the trading process (the trade log from the broker's
+    trade-update thread), where an OSError on a monitoring write must not take
+    down the loop or a fill handler.
+    """
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, default=str) + "\n")
     except OSError as exc:
-        logger.debug("Could not append state history: %s", exc)
+        logger.debug("Could not append %s: %s", what, exc)
         return
 
+    key = str(path)
     now = time.monotonic()
     with _prune_lock:
-        due = force_prune or _last_prune is None or (now - _last_prune) >= _PRUNE_INTERVAL_SECS
+        last = _last_prune.get(key)
+        due  = force_prune or last is None or (now - last) >= _PRUNE_INTERVAL_SECS
         if due:
-            _last_prune = now
+            _last_prune[key] = now
     if due:
-        prune_history(path, retention_days)
+        _prune_jsonl(path, retention_days)
 
 
 def prune_history(
     path: Path = HISTORY_PATH,
     retention_days: int = HISTORY_RETENTION_DAYS,
+    now: Optional[datetime.datetime] = None,
+) -> int:
+    """Drop equity-log records older than *retention_days*; returns how many."""
+    return _prune_jsonl(Path(path), retention_days, now)
+
+
+def _prune_jsonl(
+    path: Path,
+    retention_days: int,
     now: Optional[datetime.datetime] = None,
 ) -> int:
     """
@@ -686,6 +816,363 @@ def session_history(
     }
 
 
+def attach_drawdown(points: List[dict]) -> List[dict]:
+    """
+    Add ``dd_pct`` — drawdown from the running peak — to every point.
+
+    Plotting NAV alone hides the two numbers that actually describe the pain:
+    how far below the peak the account went, and how long it stayed there.
+    The peak runs from the START OF THE RETURNED WINDOW, not from the bot's
+    all-time peak in the snapshot, so the curve answers "what happened inside
+    this window" and is consistent whichever range the page asks for.  The
+    snapshot's ``peak_dd_pct`` remains the all-time figure the breaker uses;
+    the two are allowed to differ and the page labels them differently.
+
+    Points with a non-positive NAV are GAPS, not a wipeout: the loop appends a
+    history record on every snapshot write, including the ones between start-up
+    and the broker's first equity reply, where ``total_nav`` is still 0.0 (18
+    such records sit in the log from 2026-09-11 alone).  Scoring those as
+    ``0/peak - 1`` reported a -100% drawdown over every multi-day range — the
+    same shape of bug as the phantom -11.16% that tripped HALT_ALL.  They are
+    flagged ``gap`` and carry the last real drawdown forward, so they neither
+    move the peak nor dent the curve.
+
+    Returns a new list; the input records are copied, not mutated.
+    """
+    out: List[dict] = []
+    peak = 0.0
+    last_dd = 0.0
+    for rec in points:
+        nav = _f(rec.get("nav"))
+        row = dict(rec)
+        if nav <= 0:
+            row["dd_pct"] = last_dd
+            row["gap"]    = True
+        else:
+            if nav > peak:
+                peak = nav
+            last_dd = (nav / peak - 1.0) if peak > 0 else 0.0
+            row["dd_pct"] = last_dd
+        out.append(row)
+    return out
+
+
+def range_history(
+    snap: Optional[dict],
+    path: Path = HISTORY_PATH,
+    limit: int = HISTORY_MAX_POINTS,
+    range_key: str = "session",
+    now: Optional[datetime.datetime] = None,
+) -> dict:
+    """
+    Equity + drawdown series over one of :data:`HISTORY_RANGES`.
+
+    ``session`` reproduces :func:`session_history` exactly (same filter, same
+    fallback) so the default view is unchanged; the dated ranges cut on wall
+    clock instead.  Ranges in :data:`DAILY_RESOLUTION_RANGES` are collapsed to
+    one point per day first — see the constant for why.  Every range gets
+    ``dd_pct`` attached.
+    """
+    key = range_key if range_key in HISTORY_RANGES else "session"
+    if key == "session":
+        base = session_history(snap, path, limit=limit)
+        since_label = base["session_start"]
+        points = base["points"]
+    else:
+        days   = HISTORY_RANGES[key] or HISTORY_RETENTION_DAYS
+        cutoff = (now or utcnow()) - datetime.timedelta(days=days)
+        points = read_history(path, limit=limit, since=cutoff)
+        since_label = cutoff.isoformat() if points else None
+
+    resolution = "daily" if key in DAILY_RESOLUTION_RANGES else "raw"
+    if resolution == "daily":
+        points = daily_points(points)
+
+    points = attach_drawdown(points)
+    worst  = min((p["dd_pct"] for p in points if not p.get("gap")), default=0.0)
+    return {
+        "range":         key,
+        "ranges":        list(HISTORY_RANGES),
+        "resolution":    resolution,
+        "session_start": since_label,
+        "count":         len(points),
+        "max_drawdown":  worst,
+        "points":        points,
+    }
+
+
+def daily_points(points: List[dict]) -> List[dict]:
+    """One record per UTC day — the day's last valid close — oldest first."""
+    days, navs, regimes = daily_nav_and_regime(points)
+    return [
+        {"timestamp": day, "nav": nav, "regime": regime, "daily": True}
+        for day, nav, regime in zip(days, navs, regimes)
+    ]
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Live performance metrics  (equity log → PerformanceAnalyzer)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def daily_nav_and_regime(points: List[dict]) -> Tuple[List[str], List[float], List[str]]:
+    """
+    Collapse the equity log to one NAV and one regime label per UTC day.
+
+    The log is appended once per snapshot write — hundreds of points a day —
+    but every ratio downstream is defined on DAILY returns.  Feeding it raw
+    would annualise intraday noise by sqrt(252) and inflate every number.
+    The day's LAST point wins, which is the session close for a trading day.
+    """
+    by_day: Dict[str, Tuple[str, float, str]] = {}
+    for rec in points:
+        ts = str(rec.get("timestamp") or "")
+        if len(ts) < 10:
+            continue
+        nav = _f(rec.get("nav"))
+        if nav <= 0:
+            continue
+        day = ts[:10]
+        prev = by_day.get(day)
+        if prev is None or ts >= prev[0]:
+            by_day[day] = (ts, nav, str(rec.get("regime") or "UNKNOWN"))
+    days = sorted(by_day)
+    return days, [by_day[d][1] for d in days], [by_day[d][2] for d in days]
+
+
+def build_performance_payload(
+    points: List[dict],
+    config: Optional[dict] = None,
+    min_days: int = MIN_DAYS_FOR_RATIOS,
+) -> dict:
+    """
+    Risk-adjusted metrics for the LIVE account, from the equity log.
+
+    Reuses :class:`backtest.performance.PerformanceAnalyzer` rather than
+    reimplementing the ratios, so the live dashboard and the ``--backtest``
+    summary can never drift apart in how they define Sharpe.
+
+    Two honesty rules are baked into the payload:
+
+    * ``sufficient`` is false below *min_days* daily points.  Five days of
+      returns produce a Sharpe with a confidence interval wider than the
+      number; the page renders those as provisional.
+    * the analyzer's ``win_rate`` / ``avg_win`` / ``profit_factor`` are
+      computed on daily RETURNS, not on trades, so they are namespaced under
+      ``daily`` here.  The per-trade versions live in :func:`build_trades_payload`
+      and the two disagree on purpose.
+
+    Degrades to ``available: false`` when pandas/numpy are unavailable — the
+    web process must keep serving the rest of the page either way.
+    """
+    days, navs, regimes = daily_nav_and_regime(points)
+    base: Dict[str, Any] = {
+        "available":  False,
+        "n_days":     len(days),
+        "min_days":   min_days,
+        "sufficient": len(days) >= min_days,
+        "first_day":  days[0] if days else None,
+        "last_day":   days[-1] if days else None,
+    }
+    if len(days) < 2:
+        base["reason"] = "Not enough daily equity points yet — need at least two closes."
+        return base
+
+    try:
+        import pandas as pd
+        from backtest.performance import PerformanceAnalyzer
+    except Exception as exc:                      # pragma: no cover - env dependent
+        base["reason"] = f"Performance analytics unavailable: {exc}"
+        return base
+
+    try:
+        index    = pd.to_datetime(pd.Series(days))
+        nav_s    = pd.Series(navs, index=index)
+        regime_s = pd.Series(regimes, index=index)
+        analyzer = PerformanceAnalyzer(config or {})
+        report   = analyzer.analyze(nav_series=nav_s, regime_series=regime_s)
+    except Exception as exc:
+        logger.debug("Live performance analysis failed: %s", exc)
+        base["reason"] = f"Performance analysis failed: {exc}"
+        return base
+
+    breakdown: List[dict] = []
+    try:
+        rb = report.regime_breakdown
+        if rb is not None and not rb.empty:
+            for name, row in rb.iterrows():
+                breakdown.append({
+                    "regime":       str(name),
+                    "days":         int(row.get("days", 0)),
+                    "pct_time":     float(row.get("pct_time", 0.0)),
+                    "total_return": float(row.get("total_return", 0.0)),
+                    "sharpe":       float(row.get("sharpe", 0.0)),
+                    "win_rate":     float(row.get("win_rate", 0.0)),
+                })
+    except Exception as exc:                      # pragma: no cover - defensive
+        logger.debug("Regime breakdown serialisation failed: %s", exc)
+
+    base.update({
+        "available": True,
+        "returns": {
+            "total":  float(report.total_return),
+            "cagr":   float(report.cagr),
+            "vol":    float(report.annualised_vol),
+        },
+        "ratios": {
+            "sharpe":  float(report.sharpe_ratio),
+            "sortino": float(report.sortino_ratio),
+            "calmar":  float(report.calmar_ratio),
+        },
+        "drawdown": {
+            "max":              float(report.max_drawdown),
+            "max_duration_days": int(report.max_drawdown_duration_days),
+            "avg":              float(report.avg_drawdown),
+            "longest_underwater_days": int(report.longest_underwater_days),
+        },
+        "daily": {
+            "win_rate":      float(report.win_rate),
+            "avg_win":       float(report.avg_win),
+            "avg_loss":      float(report.avg_loss),
+            "profit_factor": float(report.profit_factor),
+            "worst_day":     float(report.worst_day),
+            "worst_week":    float(report.worst_week),
+            "max_consecutive_losses": int(report.max_consecutive_losses),
+        },
+        "risk_free_rate": float(report.risk_free_rate),
+        "by_regime":      breakdown,
+    })
+    return base
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Realised trade log  (logs/trade_log.jsonl)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def append_trade(
+    record: dict,
+    path: Path = TRADES_PATH,
+    retention_days: int = TRADES_RETENTION_DAYS,
+    force_prune: bool = False,
+) -> None:
+    """
+    Append one realised fill to ``logs/trade_log.jsonl``.
+
+    Called from ``LiveTrader._on_trade_event()`` for CLOSE and REDUCE fills —
+    the ones that realise P&L.  Entries are deliberately not logged here: the
+    row this file is built to answer questions about is "what did this trade
+    make", which only exists once something is sold.
+
+    Never raises: this runs on the broker's trade-update thread.
+    """
+    _append_jsonl(record, Path(path), retention_days, force_prune, "trade log")
+
+
+def read_trades(
+    path: Path = TRADES_PATH,
+    limit: int = TRADES_MAX_ROWS,
+    since: Optional[datetime.datetime] = None,
+) -> List[dict]:
+    """Read realised trades, oldest first; corrupt lines are skipped."""
+    path = Path(path)
+    if not path.exists():
+        return []
+    rows: List[dict] = []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                if since is not None:
+                    ts = _parse_iso(rec.get("timestamp"))
+                    if ts is None or ts < since:
+                        continue
+                rows.append(rec)
+    except OSError as exc:
+        logger.debug("Could not read trade log: %s", exc)
+        return []
+    if limit and limit > 0:
+        rows = rows[-limit:]
+    return rows
+
+
+def build_trades_payload(trades: List[dict]) -> dict:
+    """
+    Realised-trade statistics, plus the same cut by entry regime.
+
+    Per-TRADE win rate, unlike the per-DAY win rate in
+    :func:`build_performance_payload`.  The regime cut is the one number this
+    bot cannot be run without: the whole thesis is that the three regimes
+    behave differently, and until now nothing outside ``--backtest`` ever
+    checked whether that held in the live account.
+
+    ``regime_at_entry`` is the regime when the position was OPENED, not when
+    it was sold — attributing the result to the regime that chose the trade.
+    """
+    rows = [t for t in trades if isinstance(t, dict)]
+    stats = _trade_stats(rows)
+
+    by_regime: Dict[str, List[dict]] = {}
+    for t in rows:
+        by_regime.setdefault(str(t.get("regime_at_entry") or "UNKNOWN"), []).append(t)
+
+    breakdown = [
+        dict(_trade_stats(group), regime=name)
+        for name, group in sorted(by_regime.items())
+    ]
+    breakdown.sort(key=lambda r: r["realised"], reverse=True)
+
+    return {
+        "count":     len(rows),
+        "stats":     stats,
+        "by_regime": breakdown,
+        "trades":    list(reversed(rows)),        # newest first for the table
+    }
+
+
+def _trade_stats(rows: List[dict]) -> dict:
+    """Win rate / profit factor / streak for one set of realised fills."""
+    pls   = [_f(t.get("realised_pl")) for t in rows]
+    wins  = [v for v in pls if v > 0]
+    losses = [v for v in pls if v < 0]
+    gross_win  = sum(wins)
+    gross_loss = abs(sum(losses))
+    decided    = len(wins) + len(losses)          # flat fills decide nothing
+
+    streak = worst_streak = 0
+    for v in pls:
+        if v < 0:
+            streak += 1
+            worst_streak = max(worst_streak, streak)
+        elif v > 0:
+            streak = 0
+
+    holds = [_f(t.get("holding_seconds")) for t in rows if _f(t.get("holding_seconds")) > 0]
+
+    return {
+        "n":             len(rows),
+        "wins":          len(wins),
+        "losses":        len(losses),
+        "win_rate":      (len(wins) / decided) if decided else 0.0,
+        "avg_win":       (gross_win / len(wins)) if wins else 0.0,
+        "avg_loss":      (gross_loss / len(losses)) if losses else 0.0,
+        # Capped rather than infinite: a JSON `Infinity` is not valid JSON and
+        # silently breaks JSON.parse() in the browser.
+        "profit_factor": (gross_win / gross_loss) if gross_loss > 0 else (999.0 if gross_win > 0 else 0.0),
+        "realised":      sum(pls),
+        "best":          max(pls) if pls else 0.0,
+        "worst":         min(pls) if pls else 0.0,
+        "max_consecutive_losses": worst_streak,
+        "avg_holding_hours": (sum(holds) / len(holds) / 3600.0) if holds else 0.0,
+    }
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # FastAPI application
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -710,17 +1197,23 @@ def create_app(
     snapshot_path: Path = SNAPSHOT_PATH,
     history_path:  Path = HISTORY_PATH,
     bars_path:     Path = BARS_PATH,
+    trades_path:   Path = TRADES_PATH,
+    halt_lock_path: Path = HALT_LOCK_PATH,
 ):
     """
     Build the FastAPI application.
 
     Parameters
     ----------
-    config        : full settings.yaml dict (ignored when *web_config* is given).
-    web_config    : pre-resolved :class:`WebDashboardConfig`.
-    snapshot_path : override for tests.
-    history_path  : override for tests.
-    bars_path     : override for tests.
+    config         : full settings.yaml dict.  Still consulted when
+                     *web_config* is given: ``/api/performance`` reads
+                     ``backtest.risk_free_rate`` from it.
+    web_config     : pre-resolved :class:`WebDashboardConfig`.
+    snapshot_path  : override for tests.
+    history_path   : override for tests.
+    bars_path      : override for tests.
+    trades_path    : override for tests.
+    halt_lock_path : override for tests.
     """
     # NOTE: parameters of the route/dependency functions below are annotated
     # with builtins only.  This module uses `from __future__ import annotations`,
@@ -740,10 +1233,13 @@ def create_app(
         redoc_url   = None,
         openapi_url = None,
     )
-    app.state.web_config    = cfg
-    app.state.snapshot_path = snapshot_path
-    app.state.history_path  = history_path
-    app.state.bars_path     = bars_path
+    app.state.web_config     = cfg
+    app.state.snapshot_path  = snapshot_path
+    app.state.history_path   = history_path
+    app.state.bars_path      = bars_path
+    app.state.trades_path    = trades_path
+    app.state.halt_lock_path = halt_lock_path
+    app.state.config         = config or {}
 
     def require_token(
         token: str = Query(default=""),
@@ -769,12 +1265,39 @@ def create_app(
     @app.get("/api/state", dependencies=[Depends(require_token)])
     def api_state() -> JSONResponse:
         snap, err = load_snapshot(app.state.snapshot_path)
-        return JSONResponse(build_state_payload(snap, err))
+        return JSONResponse(
+            build_state_payload(snap, err, halt_lock_path=app.state.halt_lock_path)
+        )
 
     @app.get("/api/history", dependencies=[Depends(require_token)])
-    def api_history(limit: int = Query(default=HISTORY_MAX_POINTS, ge=1, le=50000)) -> JSONResponse:
+    def api_history(
+        limit: int = Query(default=HISTORY_MAX_POINTS, ge=1, le=50000),
+        range: str = Query(default="session"),
+    ) -> JSONResponse:
         snap, _ = load_snapshot(app.state.snapshot_path)
-        return JSONResponse(session_history(snap, app.state.history_path, limit=limit))
+        return JSONResponse(
+            range_history(snap, app.state.history_path, limit=limit, range_key=range)
+        )
+
+    @app.get("/api/performance", dependencies=[Depends(require_token)])
+    def api_performance(
+        limit: int = Query(default=HISTORY_MAX_POINTS, ge=1, le=50000),
+    ) -> JSONResponse:
+        # Always the WHOLE retained log, never the session: a ratio computed
+        # over one morning is not a ratio.
+        points = read_history(app.state.history_path, limit=limit)
+        return JSONResponse(build_performance_payload(points, app.state.config))
+
+    @app.get("/api/trades", dependencies=[Depends(require_token)])
+    def api_trades(
+        limit: int = Query(default=TRADES_MAX_ROWS, ge=1, le=5000),
+        days:  int = Query(default=0, ge=0, le=3650),
+    ) -> JSONResponse:
+        since = utcnow() - datetime.timedelta(days=days) if days else None
+        rows  = read_trades(app.state.trades_path, limit=limit, since=since)
+        payload = build_trades_payload(rows)
+        payload["days"] = days
+        return JSONResponse(payload)
 
     @app.get("/api/bars", dependencies=[Depends(require_token)])
     def api_bars(
@@ -818,7 +1341,7 @@ def run_web_dashboard(
         ) from exc
 
     cfg = load_web_config(config, host=host, port=port)
-    app = create_app(web_config=cfg)
+    app = create_app(config, web_config=cfg)
 
     logger.info(
         "Web dashboard on %s  (auth=%s, snapshot=%s)",

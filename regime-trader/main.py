@@ -2238,10 +2238,52 @@ class LiveTrader:
                 detail += f"  P&L {pnl:+,.2f} ({pct:+.2%})"
             self._record_event("position", detail)
             logger.info("POSITION %s", detail)
+            if kind in ("CLOSE", "REDUCE"):
+                self._append_trade_log(event)
 
             self.telegram.notify_trade_event(event, dry_run=self.dry_run)
         except Exception as exc:
             logger.error("Trade-event handling failed: %s", exc)
+
+    def _append_trade_log(self, event) -> None:
+        """
+        Append one realised fill to logs/trade_log.jsonl.
+
+        The operator event buffer holds 50 entries and formats P&L into prose,
+        so a win rate, a profit factor or a per-regime cut could only ever be
+        eyeballed off the last few lines.  This writes the same fill as fields,
+        append-only, which is what /api/trades aggregates.
+
+        Only CLOSE and REDUCE reach here: those are the fills that realise P&L.
+        ``regime_at_entry`` is carried from the position, so the result is
+        attributed to the regime that chose the trade rather than to whatever
+        regime happened to be current when the stop fired.
+
+        Best-effort, like every other monitoring write: this runs on the
+        broker's trade-update thread and must never raise into it.
+        """
+        try:
+            from monitoring.web_dashboard import append_trade
+
+            ts = getattr(event, "timestamp", None)
+            append_trade({
+                "timestamp":       ts.isoformat() if ts else utcnow().isoformat(),
+                "kind":            str(getattr(event, "kind", "") or ""),
+                "symbol":          str(getattr(event, "symbol", "") or ""),
+                "side":            str(getattr(event, "side", "") or ""),
+                "qty":             float(getattr(event, "qty", 0.0) or 0.0),
+                "price":           float(getattr(event, "price", 0.0) or 0.0),
+                "avg_entry_price": float(getattr(event, "avg_entry_price", 0.0) or 0.0),
+                "notional":        float(getattr(event, "notional", 0.0) or 0.0),
+                "realised_pl":     float(getattr(event, "realised_pl", 0.0) or 0.0),
+                "realised_pl_pct": float(getattr(event, "realised_pl_pct", 0.0) or 0.0),
+                "position_qty":    float(getattr(event, "position_qty", 0.0) or 0.0),
+                "regime_at_entry": getattr(event, "regime_at_entry", None) or "UNKNOWN",
+                "holding_seconds": float(getattr(event, "holding_seconds", 0.0) or 0.0),
+                "mode":            self._mode_label(),
+            })
+        except Exception as exc:
+            logger.debug("Trade log append failed: %s", exc)
 
     def _record_event(self, kind: str, text: str) -> None:
         """Append an operator-visible event to the ring buffer (never raises)."""

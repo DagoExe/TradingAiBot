@@ -97,7 +97,8 @@ OHLCV bars (Alpaca REST / WebSocket)
          ▼
   state_snapshot.json      Atomic writes every 5 bars: session state, the
   state_bars.json          OHLC buffers, and one appended line in the
-  logs/state_history.jsonl 30-day equity log.
+  logs/state_history.jsonl 30-day equity log.  Every realised fill also
+  logs/trade_log.jsonl     appends one line to the trade log.
          │
          ▼
   Web dashboard            SEPARATE process (`--web-dashboard`) that only
@@ -146,7 +147,8 @@ regime-trader/
 │   ├── test_strategies.py     — strategy layer (88 tests)
 │   ├── test_risk.py           — risk manager (105 tests)
 │   ├── test_orders.py         — order executor + position tracker (43 tests)
-│   └── test_web_dashboard.py  — web dashboard API, auth, bars, history (58 tests)
+│   └── test_web_dashboard.py  — web dashboard API, auth, bars, history,
+│                                  halt lock, drawdown, performance, trades
 └── main.py                    — CLI entry point
 ```
 
@@ -285,8 +287,12 @@ Every 5 processed bars the trading loop writes three files atomically:
 `state_snapshot.json` (session state, kept small — it is also the recovery
 file), `state_bars.json` (last 240 OHLC bars per symbol, for the candle
 chart), and one appended `{timestamp, nav, regime, cb_level}` line in
-`logs/state_history.jsonl` (rotated to the last 30 days). Both dashboards are
-**read-only consumers** of those files, so neither can disturb trading.
+`logs/state_history.jsonl` (rotated to the last 30 days). Each CLOSE or
+REDUCE fill also appends one `{timestamp, symbol, qty, price, realised_pl,
+regime_at_entry, holding_seconds, …}` line to `logs/trade_log.jsonl` (rotated
+to the last 365 days) — the structured form of what the 50-entry event buffer
+can only show as prose. Both dashboards are **read-only consumers** of those
+files, so neither can disturb trading.
 
 ### Web dashboard
 
@@ -298,11 +304,42 @@ python main.py --web-dashboard          # http://127.0.0.1:8899
 Started without a running bot it serves the page anyway and shows
 *"Waiting for state snapshot"* until the trading loop writes one. The page
 auto-refreshes every 5 s and shows the current regime (probability, stability
-bars, flicker rate), the session equity curve and NAV, daily P&L, open
-positions (qty, entry, last, P&L %, stop, weight), the circuit-breaker level
-with the daily / weekly / from-peak drawdown bars against their 3 % / 7 % /
-10 % limits, recent orders and regime changes, and a prominent
-DRY-RUN / PAPER / LIVE badge.
+bars, flicker rate), the equity curve and NAV over a selectable range
+(session / 24 h / 7 d / 30 d / all) with a **drawdown-from-peak curve** under
+it, daily P&L, open positions (qty, entry, last, P&L %, stop, weight), the
+circuit-breaker level with the daily / weekly / from-peak drawdown bars
+against their 3 % / 7 % / 10 % limits, recent orders and regime changes, and a
+prominent DRY-RUN / PAPER / LIVE badge.
+
+**Halt state comes from the lock file, not from `cb_level`.** The breaker
+level is not persisted, so after a restart the snapshot reports `NONE` while
+`trading_halted.lock` is still on disk rejecting every entry. The page reads
+the file and shows a red `TRADING HALTED` badge plus the lock's contents; the
+risk card prints `HALTED (LOCK FILE)` instead of `NORMAL` and says so. Exits
+are never blocked — `is_reduction` skips the entry gates — so "halted" means
+"cannot open or add", never "cannot get out".
+
+Two cards report performance rather than state:
+
+* **Live performance** runs the same `backtest.performance.PerformanceAnalyzer`
+  the backtester uses over the equity log's **daily closes** — Sharpe,
+  Sortino, Calmar, CAGR, annualised vol, max drawdown and its duration, the
+  longest underwater run, and a per-regime cut. Below
+  `MIN_DAYS_FOR_RATIOS` (20) daily closes the whole card is greyed and
+  labelled provisional: annualising from a handful of returns produces a
+  confident number with no information in it.
+* **Realised trades** aggregates `logs/trade_log.jsonl` into per-**trade** win
+  rate, average win/loss, profit factor, loss streak, average hold, and the
+  same cut by `regime_at_entry` — attribution to the regime that *chose* the
+  trade. These will not match the Live performance card, whose win rate and
+  profit factor are per-**day**; both are labelled accordingly.
+
+Multi-day equity ranges are served as one point per day rather than as raw
+samples. The log holds a point per snapshot write, including writes taken
+mid-liquidation when NAV is transiently wrong — on 2026-09-14 it recorded
+116,106 at 13:38 and 43,872 at 13:48 with the account really near 97,000
+throughout. A running-peak drawdown over those samples invented a -62 % crash;
+over daily closes the same window reads -1.3 %, which is what happened.
 
 It also plots **OHLC candles** per symbol — click a symbol tab to switch. The
 candles come from the same rolling bar buffers the HMM consumes, with a volume
@@ -313,7 +350,9 @@ open position on that symbol.
 |---|---|
 | `GET /` | the dashboard page (one static HTML file, no build step, no CDN) |
 | `GET /api/state` | enriched snapshot as JSON |
-| `GET /api/history` | NAV / regime / circuit-breaker series for the equity curve |
+| `GET /api/history?range=30d` | NAV / regime / circuit-breaker series plus `dd_pct` from the running peak; `range` is one of `session` `1d` `7d` `30d` `all` |
+| `GET /api/performance` | Sharpe / Sortino / Calmar / CAGR / drawdown over the equity log's daily closes, with a `sufficient` flag |
+| `GET /api/trades?limit=500&days=30` | realised fills with win rate, profit factor and the per-regime breakdown |
 | `GET /api/bars?symbol=SPY&limit=300` | OHLC candles for one symbol + the symbol list |
 | `GET /healthz` | `200` when the snapshot is fresh **or** the market is closed; `503` when the market is open and the snapshot is older than 15 minutes |
 

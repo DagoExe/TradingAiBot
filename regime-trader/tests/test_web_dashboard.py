@@ -55,6 +55,27 @@ Feed staleness (LiveTrader._check_feed_health shares the market-hours gate)
   WD-31  A stale gap during market hours warns once and clears the flag
   WD-32  The same gap out of hours is ignored — no bar is expected
   WD-33  The flag recovers once bars flow again inside market hours
+
+Halt lock (trading_halted.lock → /api/state)
+  WD-34  Absent / present / unreadable, and risk.halted_by_lock alongside a
+         stale cb_level of NONE
+  WD-35  The lock is reported even when there is no snapshot at all
+
+Drawdown series (/api/history)
+  WD-36  dd_pct runs from the window's own peak
+  WD-37  Zero-NAV start-up records are gaps, not a -100 % drawdown
+  WD-38  Multi-day ranges collapse to daily closes; intraday ranges stay raw
+
+Live performance (/api/performance)
+  WD-39  The equity log collapses to one close per day
+  WD-40  Ratios below MIN_DAYS_FOR_RATIOS are returned but flagged provisional
+  WD-41  A missing pandas/backtest stack degrades instead of raising
+
+Realised trades (logs/trade_log.jsonl → /api/trades)
+  WD-42  append_trade round-trips through read_trades
+  WD-43  Win rate / profit factor / streak over realised fills
+  WD-44  Per-regime breakdown keyed on regime_at_entry
+  WD-45  An all-winners set reports a capped, JSON-safe profit factor
 """
 
 from __future__ import annotations
@@ -340,7 +361,15 @@ class TestHttpEndpoints:
 
         def _make(token: str = ""):
             cfg = wd.WebDashboardConfig(host="127.0.0.1", port=8899, auth_token=token)
-            app = wd.create_app(web_config=cfg, snapshot_path=snap_path, history_path=hist_path)
+            app = wd.create_app(
+                web_config     = cfg,
+                snapshot_path  = snap_path,
+                history_path   = hist_path,
+                trades_path    = tmp_path / "trade_log.jsonl",
+                # Never the real project root: a halt lock left on disk by a
+                # live incident would otherwise leak into every test run.
+                halt_lock_path = tmp_path / "trading_halted.lock",
+            )
             return TestClient(app)
 
         return _make
@@ -471,9 +500,11 @@ class TestHttpEndpoints:
         from fastapi.testclient import TestClient
 
         app = wd.create_app(
-            web_config    = wd.WebDashboardConfig(host="127.0.0.1"),
-            snapshot_path = tmp_path / "absent.json",
-            history_path  = tmp_path / "absent.jsonl",
+            web_config     = wd.WebDashboardConfig(host="127.0.0.1"),
+            snapshot_path  = tmp_path / "absent.json",
+            history_path   = tmp_path / "absent.jsonl",
+            trades_path    = tmp_path / "absent-trades.jsonl",
+            halt_lock_path = tmp_path / "absent.lock",
         )
         client = TestClient(app)
         assert client.get("/").status_code == 200          # page still served
@@ -481,7 +512,9 @@ class TestHttpEndpoints:
         body = client.get("/api/state").json()
         assert body["available"] is False and body["error"] == "missing"
         assert client.get("/api/history").json() == {
-            "session_start": None, "count": 0, "points": [],
+            "range": "session", "ranges": list(wd.HISTORY_RANGES),
+            "resolution": "raw", "session_start": None,
+            "count": 0, "max_drawdown": 0.0, "points": [],
         }
 
 
@@ -1245,3 +1278,358 @@ class TestRealisedPnlIsSurfaced:
         payload = wd.build_state_payload(_snapshot(now), None, now=now)
 
         assert payload["portfolio"]["realised_today"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# WD-34 … WD-35  Halt lock file
+# ---------------------------------------------------------------------------
+
+class TestHaltLock:
+    """
+    The lock file, not cb_level, is the answer to "is it trading?".
+
+    The breaker level is rebuilt from scratch on start-up, so a bot that was
+    halted and then restarted reports ``cb_level: NONE`` while every entry is
+    still rejected.  The dashboard must never present that as normal.
+    """
+
+    def test_absent_lock_reports_not_present(self, tmp_path):
+        assert wd.read_halt_lock(tmp_path / "nope.lock") == {"present": False}
+
+    def test_present_lock_carries_reason_and_mtime(self, tmp_path):
+        lock = tmp_path / "trading_halted.lock"
+        lock.write_text(
+            "TRADING HALTED — peak drawdown circuit breaker fired\n"
+            "Peak DD    : -11.16%\n",
+            encoding="utf-8",
+        )
+        block = wd.read_halt_lock(lock)
+        assert block["present"] is True
+        assert block["headline"].startswith("TRADING HALTED")
+        assert "-11.16%" in block["reason"]
+        assert block["written_at"]
+
+    def test_payload_contradicts_a_stale_none_level(self, tmp_path):
+        """WD-34: cb_level NONE + lock present → halted_by_lock wins."""
+        lock = tmp_path / "trading_halted.lock"
+        lock.write_text("TRADING HALTED\n", encoding="utf-8")
+
+        snap = _snapshot(wd.utcnow())
+        snap["cb_level"] = "NONE"                 # what a restart leaves behind
+        payload = wd.build_state_payload(snap, halt_lock_path=lock)
+
+        assert payload["risk"]["cb_level"] == "NONE"
+        assert payload["risk"]["halted_by_lock"] is True
+        assert payload["halt"]["present"] is True
+
+    def test_lock_is_reported_without_a_snapshot(self, tmp_path):
+        """WD-35: loop dead AND locked out is one state; show both halves."""
+        lock = tmp_path / "trading_halted.lock"
+        lock.write_text("TRADING HALTED\n", encoding="utf-8")
+
+        payload = wd.build_state_payload(None, "missing", halt_lock_path=lock)
+        assert payload["available"] is False
+        assert payload["halt"]["present"] is True
+
+    def test_unreadable_lock_still_counts_as_halted(self, tmp_path):
+        """A directory at that path: exists() is what RiskManager checks too."""
+        lock = tmp_path / "trading_halted.lock"
+        lock.mkdir()
+        block = wd.read_halt_lock(lock)
+        assert block["present"] is True
+
+
+# ---------------------------------------------------------------------------
+# WD-36 … WD-38  Drawdown series
+# ---------------------------------------------------------------------------
+
+def _hist(day: str, nav: float, hour: int = 20, regime: str = "NEUTRAL") -> dict:
+    return {"timestamp": f"{day}T{hour:02d}:00:00", "nav": nav,
+            "regime": regime, "cb_level": "NONE"}
+
+
+class TestDrawdownSeries:
+
+    def test_drawdown_runs_from_the_window_peak(self):
+        rows = wd.attach_drawdown([
+            _hist("2026-09-01", 100.0),
+            _hist("2026-09-02", 110.0),
+            _hist("2026-09-03",  99.0),
+            _hist("2026-09-04", 104.5),
+        ])
+        assert [round(r["dd_pct"], 4) for r in rows] == [0.0, 0.0, -0.1, -0.05]
+
+    def test_zero_nav_records_are_gaps_not_a_wipeout(self):
+        """
+        WD-37: the loop appends history points between start-up and the
+        broker's first equity reply, where total_nav is still 0.0.  Scoring
+        those as 0/peak-1 reported a -100 % drawdown over every multi-day
+        range.
+        """
+        rows = wd.attach_drawdown([
+            _hist("2026-09-01", 100.0),
+            _hist("2026-09-02",   0.0),          # start-up, NAV not known yet
+            _hist("2026-09-03",  95.0),
+        ])
+        assert rows[1]["gap"] is True
+        assert rows[1]["dd_pct"] == 0.0          # carried forward, not -1.0
+        assert round(rows[2]["dd_pct"], 4) == -0.05
+        assert min(r["dd_pct"] for r in rows) > -0.5
+
+    def test_multi_day_ranges_use_daily_closes(self, tmp_path):
+        """
+        WD-38: raw samples include mid-liquidation NAV readings that are
+        transiently wrong; a running peak over those invents a crash.  The
+        day's close is the same series every ratio is defined on.
+        """
+        path = tmp_path / "state_history.jsonl"
+        path.write_text("\n".join(json.dumps(r) for r in [
+            _hist("2026-09-01", 100_000.0, hour=14),
+            _hist("2026-09-01", 116_000.0, hour=15),   # mid-liquidation spike
+            _hist("2026-09-01",  44_000.0, hour=16),   # and its mirror
+            _hist("2026-09-01",  99_000.0, hour=20),   # the actual close
+            _hist("2026-09-02",  99_500.0, hour=10),
+        ]) + "\n", encoding="utf-8")
+
+        now = datetime.datetime(2026, 9, 2, 12, 0, 0)
+        wide = wd.range_history(None, path, range_key="7d", now=now)
+        assert wide["resolution"] == "daily"
+        assert wide["count"] == 2
+        assert [round(p["nav"]) for p in wide["points"]] == [99_000, 99_500]
+        assert wide["max_drawdown"] == 0.0        # not the -62 % the spike implies
+
+        intraday = wd.range_history(None, path, range_key="1d", now=now)
+        assert intraday["resolution"] == "raw"
+        assert intraday["count"] == 5             # the transients stay visible
+
+    def test_unknown_range_falls_back_to_session(self, tmp_path):
+        out = wd.range_history(None, tmp_path / "absent.jsonl", range_key="bogus")
+        assert out["range"] == "session"
+
+
+# ---------------------------------------------------------------------------
+# WD-39 … WD-41  Live performance metrics
+# ---------------------------------------------------------------------------
+
+class TestLivePerformance:
+
+    def test_equity_log_collapses_to_one_close_per_day(self):
+        """WD-39: ratios are defined on daily returns; the log is per-write."""
+        days, navs, regimes = wd.daily_nav_and_regime([
+            _hist("2026-09-01", 100.0, hour=14, regime="NEUTRAL"),
+            _hist("2026-09-01", 101.0, hour=20, regime="LOW_VOL_BULL"),
+            _hist("2026-09-01",   0.0, hour=21),          # gap, not a close
+            _hist("2026-09-02", 102.0, hour=20, regime="NEUTRAL"),
+        ])
+        assert days == ["2026-09-01", "2026-09-02"]
+        assert navs == [101.0, 102.0]
+        assert regimes == ["LOW_VOL_BULL", "NEUTRAL"]
+
+    def test_too_few_points_is_reported_not_guessed(self):
+        out = wd.build_performance_payload([_hist("2026-09-01", 100.0)])
+        assert out["available"] is False
+        assert out["n_days"] == 1
+        assert "at least two" in out["reason"]
+
+    def test_short_history_is_flagged_provisional(self):
+        """
+        WD-40: a Sharpe annualised from five daily returns is not a small
+        Sharpe, it is not a Sharpe.  It is still returned — the page greys it
+        rather than hiding it — but never as fact.
+        """
+        pytest.importorskip("pandas", reason="pandas not installed")
+        points = [_hist(f"2026-09-{d:02d}", 100.0 + d) for d in range(1, 6)]
+        out = wd.build_performance_payload(points)
+        assert out["available"] is True
+        assert out["n_days"] == 5
+        assert out["sufficient"] is False
+        assert "sharpe" in out["ratios"]
+
+    def test_enough_history_is_stated_as_fact(self):
+        pytest.importorskip("pandas", reason="pandas not installed")
+        points = [
+            _hist((datetime.date(2026, 3, 2) + datetime.timedelta(days=d)).isoformat(),
+                  100.0 + d)
+            for d in range(30)
+        ]
+        out = wd.build_performance_payload(points)
+        assert out["sufficient"] is True
+        assert out["drawdown"]["max"] <= 0.0
+        assert out["by_regime"] and out["by_regime"][0]["regime"] == "NEUTRAL"
+
+    def test_missing_analytics_stack_degrades(self, monkeypatch):
+        """WD-41: the rest of the page must keep serving without pandas."""
+        import builtins
+        real_import = builtins.__import__
+
+        def _blocked(name, *args, **kwargs):
+            if name == "pandas":
+                raise ImportError("no pandas here")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", _blocked)
+        out = wd.build_performance_payload(
+            [_hist("2026-09-01", 100.0), _hist("2026-09-02", 101.0)]
+        )
+        assert out["available"] is False
+        assert "unavailable" in out["reason"]
+
+
+# ---------------------------------------------------------------------------
+# WD-42 … WD-45  Realised trade log
+# ---------------------------------------------------------------------------
+
+def _trade(pnl: float, regime: str = "NEUTRAL", symbol: str = "AAPL",
+           kind: str = "CLOSE", held_h: float = 4.0) -> dict:
+    return {
+        "timestamp":       "2026-09-14T15:00:00",
+        "kind":            kind,
+        "symbol":          symbol,
+        "side":            "sell",
+        "qty":             10.0,
+        "price":           100.0,
+        "realised_pl":     pnl,
+        "realised_pl_pct": pnl / 1000.0,
+        "regime_at_entry": regime,
+        "holding_seconds": held_h * 3600.0,
+    }
+
+
+class TestTradeLog:
+
+    def test_append_and_read_round_trip(self, tmp_path):
+        path = tmp_path / "trade_log.jsonl"
+        wd.append_trade(_trade(12.5), path=path)
+        wd.append_trade(_trade(-3.0), path=path)
+
+        rows = wd.read_trades(path)
+        assert [r["realised_pl"] for r in rows] == [12.5, -3.0]
+
+    def test_corrupt_lines_are_skipped(self, tmp_path):
+        path = tmp_path / "trade_log.jsonl"
+        wd.append_trade(_trade(5.0), path=path)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write('{"realised_pl": 1.0\n')        # half-written by a crash
+        assert len(wd.read_trades(path)) == 1
+
+    def test_missing_log_reads_empty(self, tmp_path):
+        assert wd.read_trades(tmp_path / "absent.jsonl") == []
+
+    def test_stats_over_realised_fills(self):
+        """WD-43: per-TRADE win rate, unlike the per-DAY one in /api/performance."""
+        payload = wd.build_trades_payload([
+            _trade(100.0), _trade(-50.0), _trade(-25.0), _trade(50.0),
+        ])
+        st = payload["stats"]
+        assert st["n"] == 4
+        assert st["wins"] == 2 and st["losses"] == 2
+        assert st["win_rate"] == 0.5
+        assert st["avg_win"] == 75.0
+        assert st["avg_loss"] == 37.5
+        assert st["profit_factor"] == 2.0
+        assert st["realised"] == 75.0
+        assert st["max_consecutive_losses"] == 2
+        assert st["avg_holding_hours"] == 4.0
+
+    def test_breakdown_is_keyed_on_the_entry_regime(self):
+        """
+        WD-44: the whole thesis of this bot is that the three regimes behave
+        differently.  Attribution is to the regime that CHOSE the trade, not
+        the one current when the stop fired.
+        """
+        payload = wd.build_trades_payload([
+            _trade(100.0, regime="LOW_VOL_BULL"),
+            _trade(-40.0, regime="HIGH_VOL"),
+            _trade(-10.0, regime="HIGH_VOL"),
+        ])
+        by = {r["regime"]: r for r in payload["by_regime"]}
+        assert by["LOW_VOL_BULL"]["n"] == 1
+        assert by["LOW_VOL_BULL"]["win_rate"] == 1.0
+        assert by["HIGH_VOL"]["n"] == 2
+        assert by["HIGH_VOL"]["win_rate"] == 0.0
+        assert by["HIGH_VOL"]["realised"] == -50.0
+        assert payload["by_regime"][0]["regime"] == "LOW_VOL_BULL"   # best first
+
+    def test_newest_trade_is_first_in_the_table(self):
+        payload = wd.build_trades_payload([_trade(1.0, symbol="AAPL"),
+                                           _trade(2.0, symbol="MSFT")])
+        assert payload["trades"][0]["symbol"] == "MSFT"
+
+    def test_profit_factor_stays_json_safe(self):
+        """WD-45: a raw Infinity is not valid JSON and kills JSON.parse()."""
+        payload = wd.build_trades_payload([_trade(10.0), _trade(5.0)])
+        pf = payload["stats"]["profit_factor"]
+        assert pf == 999.0
+        assert json.loads(json.dumps(payload))["stats"]["profit_factor"] == 999.0
+
+    def test_empty_log_reports_zeroes(self):
+        payload = wd.build_trades_payload([])
+        assert payload["count"] == 0
+        assert payload["stats"]["win_rate"] == 0.0
+        assert payload["by_regime"] == []
+
+
+# ---------------------------------------------------------------------------
+# The two new endpoints
+# ---------------------------------------------------------------------------
+
+class TestNewEndpoints:
+
+    @pytest.fixture
+    def client(self, tmp_path):
+        pytest.importorskip("fastapi", reason="FastAPI not installed")
+        from fastapi.testclient import TestClient
+
+        snap_path = _write(tmp_path / "state_snapshot.json", _snapshot(wd.utcnow()))
+        hist_path = tmp_path / "state_history.jsonl"
+        hist_path.write_text("\n".join(
+            json.dumps(_hist(f"2026-09-{d:02d}", 100_000.0 + d * 10))
+            for d in range(1, 8)
+        ) + "\n", encoding="utf-8")
+
+        trades_path = tmp_path / "trade_log.jsonl"
+        wd.append_trade(_trade(40.0, regime="LOW_VOL_BULL"), path=trades_path)
+        wd.append_trade(_trade(-15.0, regime="HIGH_VOL"), path=trades_path)
+
+        app = wd.create_app(
+            web_config     = wd.WebDashboardConfig(host="127.0.0.1"),
+            snapshot_path  = snap_path,
+            history_path   = hist_path,
+            trades_path    = trades_path,
+            halt_lock_path = tmp_path / "trading_halted.lock",
+        )
+        return TestClient(app)
+
+    def test_performance_endpoint(self, client):
+        pytest.importorskip("pandas", reason="pandas not installed")
+        body = client.get("/api/performance").json()
+        assert body["available"] is True
+        assert body["n_days"] == 7
+        assert body["sufficient"] is False        # 7 < MIN_DAYS_FOR_RATIOS
+
+    def test_trades_endpoint(self, client):
+        body = client.get("/api/trades").json()
+        assert body["count"] == 2
+        assert body["stats"]["win_rate"] == 0.5
+        assert {r["regime"] for r in body["by_regime"]} == {"LOW_VOL_BULL", "HIGH_VOL"}
+
+    def test_history_endpoint_honours_range(self, client):
+        body = client.get("/api/history?range=30d").json()
+        assert body["range"] == "30d"
+        assert body["resolution"] == "daily"
+        assert all("dd_pct" in p for p in body["points"])
+
+    def test_new_endpoints_are_behind_the_token(self, tmp_path):
+        pytest.importorskip("fastapi", reason="FastAPI not installed")
+        from fastapi.testclient import TestClient
+        app = wd.create_app(
+            web_config     = wd.WebDashboardConfig(host="127.0.0.1", auth_token="s3cret"),
+            snapshot_path  = tmp_path / "absent.json",
+            history_path   = tmp_path / "absent.jsonl",
+            trades_path    = tmp_path / "absent-trades.jsonl",
+            halt_lock_path = tmp_path / "absent.lock",
+        )
+        client = TestClient(app)
+        assert client.get("/api/performance").status_code == 401
+        assert client.get("/api/trades").status_code == 401
+        assert client.get("/api/trades?token=s3cret").status_code == 200

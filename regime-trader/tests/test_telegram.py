@@ -627,6 +627,25 @@ class _SimRecord:
 
 class TestDryRunMirror:
 
+    @pytest.fixture(autouse=True)
+    def _isolate_trade_log(self, monkeypatch, tmp_path):
+        """
+        Keep synthetic fills out of the real account's trade history.
+
+        ``_on_trade_event`` appends every CLOSE/REDUCE to
+        ``logs/trade_log.jsonl``, which ``/api/trades`` then aggregates into a
+        live win rate.  The writer resolves its path from a default argument
+        bound at import time, so the function is wrapped rather than the path
+        constant — without this the simulated $500 win below shows up on the
+        dashboard as a real one.
+        """
+        from monitoring import web_dashboard as wd
+        real = wd.append_trade
+        monkeypatch.setattr(
+            wd, "append_trade",
+            lambda record, **_kw: real(record, path=tmp_path / "trade_log.jsonl"),
+        )
+
     @pytest.fixture
     def trader(self):
         import main as main_mod

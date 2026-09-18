@@ -45,6 +45,7 @@
   .badge.dry   { color: var(--blue); }
   .badge.paper { color: var(--green); }
   .badge.live  { color: var(--red); background: rgba(242,85,90,.12); }
+  .badge.halt  { color: var(--red); background: rgba(242,85,90,.18); }
   .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 6px; }
   .dot.ok    { background: var(--green); box-shadow: 0 0 8px var(--green); }
   .dot.stale { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
@@ -156,6 +157,32 @@
     background: rgba(232,178,58,.08); border-radius: 10px; padding: 10px 14px; font-size: 13px;
   }
   .banner.err { border-color: var(--red); color: var(--red); background: rgba(242,85,90,.08); }
+  /* The halt banner is its own element, not a mode of #banner: "the loop is
+     dead AND the lock is still down" is one real state and both halves of it
+     need to be on screen at once. */
+  .banner.halt {
+    border-color: var(--red); color: var(--red); background: rgba(242,85,90,.10);
+  }
+  .banner.halt b { display: block; margin-bottom: 4px; letter-spacing: .04em; }
+  .banner.halt pre {
+    margin: 6px 0 0; font: inherit; font-size: 12px; color: var(--muted);
+    white-space: pre-wrap; max-height: 120px; overflow-y: auto;
+  }
+
+  /* ── Stat tiles ──────────────────────────────────────────────────────── */
+  .tiles { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(126px, 1fr)); margin-top: 8px; }
+  .tile { background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; min-width: 0; }
+  .tile .k { color: var(--muted); font-size: 10px; letter-spacing: .07em; text-transform: uppercase; }
+  .tile .v { font-size: 18px; font-weight: 700; margin-top: 3px; white-space: nowrap; }
+  /* Below the sample-size threshold every ratio is greyed. A Sharpe from five
+     daily returns is not a small Sharpe, it is not a Sharpe — so it must not
+     be allowed to look like the confident numbers next to it. */
+  .provisional .tile .v { color: var(--muted); }
+  .note { font-size: 12px; margin-top: 10px; color: var(--muted); }
+  .note.warn { color: var(--amber); }
+  #ddcurve { height: 74px; }
+  .ddlabel { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-top: 2px; }
+  #rangeTabs { margin-left: auto; }
   footer { padding: 6px 20px 24px; color: var(--muted); font-size: 11px; }
   svg { display: block; width: 100%; height: 190px; }
 </style>
@@ -167,11 +194,13 @@
   <div class="brand">regime-trader <span>&nbsp;web dashboard</span></div>
   <span id="mode" class="badge paper">—</span>
   <span id="paused" class="badge" style="display:none;color:var(--amber)">SIGNALS PAUSED</span>
+  <span id="haltBadge" class="badge halt" style="display:none">TRADING HALTED</span>
   <div class="spacer"></div>
   <div class="status"><span id="dot" class="dot down"></span><span id="conn">connecting…</span></div>
 </header>
 
 <main id="root">
+  <div id="haltBanner" class="banner halt" style="display:none"></div>
   <div id="banner" class="banner" style="display:none"></div>
 
   <!-- Regime -->
@@ -194,7 +223,10 @@
 
   <!-- Equity -->
   <section class="card c8">
-    <h2>Net asset value — session</h2>
+    <div class="cardhead">
+      <h2>Net asset value</h2>
+      <div id="rangeTabs" class="tabs"></div>
+    </div>
     <div class="row">
       <div>
         <div id="nav" class="big">—</div>
@@ -206,8 +238,10 @@
         <div id="equityMeta" class="sub">—</div>
       </div>
     </div>
-    <svg id="curve" viewBox="0 0 800 190" preserveAspectRatio="none" aria-label="Session equity curve"></svg>
+    <svg id="curve" viewBox="0 0 800 190" preserveAspectRatio="none" aria-label="Equity curve"></svg>
     <div class="row"><span id="curveFrom" class="kv">—</span><span id="curveTo" class="kv">—</span></div>
+    <svg id="ddcurve" viewBox="0 0 800 74" preserveAspectRatio="none" aria-label="Drawdown from running peak"></svg>
+    <div class="ddlabel"><span>drawdown from running peak</span><span id="ddWorst">—</span></div>
   </section>
 
   <!-- Risk -->
@@ -217,6 +251,7 @@
       <span id="cbLevel" class="mid">—</span>
       <span id="tradeCount" class="sub">—</span>
     </div>
+    <div id="lockRow" class="sub" style="margin:2px 0 10px">—</div>
     <div id="dd"></div>
   </section>
 
@@ -224,6 +259,28 @@
   <section class="card c7">
     <h2>Open positions</h2>
     <div id="positionsWrap"></div>
+  </section>
+
+  <!-- Live performance -->
+  <section class="card c12">
+    <div class="cardhead">
+      <h2>Live performance</h2>
+      <span id="perfMeta" class="sub">—</span>
+    </div>
+    <div id="perfTiles" class="tiles"></div>
+    <div id="perfNote" class="note"></div>
+    <div id="perfRegime" style="margin-top:12px"></div>
+  </section>
+
+  <!-- Closed trades -->
+  <section class="card c12">
+    <div class="cardhead">
+      <h2>Realised trades</h2>
+      <span id="tradesMeta" class="sub">—</span>
+    </div>
+    <div id="tradeTiles" class="tiles"></div>
+    <div id="tradeRegime" style="margin-top:12px"></div>
+    <div id="tradeTable" style="margin-top:12px"></div>
   </section>
 
   <!-- OHLC candles -->
@@ -369,12 +426,121 @@
     text($("curveTo"), money(last) + "  ·  " + n + " pts");
   }
 
+  // ── Drawdown curve ─────────────────────────────────────────────────────
+  // Sits directly under the NAV curve and shares its x-axis. The equity line
+  // alone hides depth and duration underwater, which is the pair of numbers a
+  // drawdown-triggered circuit breaker actually acts on.
+  function renderDrawdown(points) {
+    var svg = $("ddcurve"), W = 800, H = 74, PAD = 4;
+    var dds = points.map(function (p) { return Number(p.dd_pct) || 0; });
+    if (dds.length < 2) {
+      svg.innerHTML = "";
+      text($("ddWorst"), "—");
+      return;
+    }
+    var worst = Math.min.apply(null, dds);
+    // Floor the scale: without it a series that never went underwater renders
+    // rounding dust as a full-height canyon.
+    var scale = Math.min(worst, -0.005);
+    var n = dds.length;
+    var x = function (i) { return PAD + (i / (n - 1)) * (W - 2 * PAD); };
+    var y = function (v) { return PAD + (Math.max(Math.min(v, 0), scale) / scale) * (H - 2 * PAD); };
+
+    var line = "", wi = 0;
+    for (var i = 0; i < n; i++) {
+      line += (i ? "L" : "M") + x(i).toFixed(1) + " " + y(dds[i]).toFixed(1) + " ";
+      if (dds[i] < dds[wi]) wi = i;
+    }
+    var area = line + "L" + x(n - 1).toFixed(1) + " " + PAD + " L" + x(0).toFixed(1) + " " + PAD + " Z";
+
+    svg.innerHTML =
+      '<defs><linearGradient id="gdd" x1="0" y1="0" x2="0" y2="1">' +
+      '<stop offset="0%" stop-color="#f2555a" stop-opacity="0"/>' +
+      '<stop offset="100%" stop-color="#f2555a" stop-opacity=".32"/></linearGradient></defs>' +
+      '<path d="M' + PAD + " " + PAD + " L" + (W - PAD) + " " + PAD + '" stroke="#223040" ' +
+      'stroke-width="1" fill="none" vector-effect="non-scaling-stroke"/>' +
+      '<path d="' + area + '" fill="url(#gdd)"/>' +
+      '<path d="' + line + '" fill="none" stroke="#f2555a" stroke-width="1.5" ' +
+      'stroke-linejoin="round" vector-effect="non-scaling-stroke"/>' +
+      (worst < 0
+        ? '<circle cx="' + x(wi).toFixed(1) + '" cy="' + y(worst).toFixed(1) + '" r="2.5" fill="#f2555a"/>'
+        : "");
+
+    text($("ddWorst"), "worst in window " + pct(worst, 2));
+  }
+
+  // ── Range selector ─────────────────────────────────────────────────────
+  var RANGE = "session";
+  var RANGE_KEY = "";
+  var RANGE_LABEL = { session: "session", "1d": "24 h", "7d": "7 d", "30d": "30 d", all: "all" };
+
+  function renderRangeTabs(ranges) {
+    var key = (ranges || []).join(",");
+    if (key === RANGE_KEY) {
+      Array.prototype.forEach.call($("rangeTabs").children, function (b) {
+        b.className = b.getAttribute("data-r") === RANGE ? "on" : "";
+      });
+      return;
+    }
+    RANGE_KEY = key;
+    var wrap = $("rangeTabs");
+    wrap.innerHTML = "";
+    (ranges || []).forEach(function (r) {
+      var b = document.createElement("button");
+      b.type = "button";
+      b.setAttribute("data-r", r);
+      b.textContent = RANGE_LABEL[r] || r;
+      b.className = r === RANGE ? "on" : "";
+      wrap.appendChild(b);
+    });
+  }
+
+  document.getElementById("rangeTabs").addEventListener("click", function (ev) {
+    var b = ev.target.closest("button");
+    if (!b) return;
+    RANGE = b.getAttribute("data-r");
+    Array.prototype.forEach.call(this.children, function (x) {
+      x.className = x === b ? "on" : "";
+    });
+    loadHistory();
+  });
+
+  function loadHistory() {
+    return api("/api/history?limit=5000&range=" + encodeURIComponent(RANGE))
+      .then(function (h) {
+        renderRangeTabs(h.ranges || ["session"]);
+        renderCurve(h.points || []);
+        renderDrawdown(h.points || []);
+      });
+  }
+
   // ── Risk ───────────────────────────────────────────────────────────────
-  function renderRisk(risk, trading) {
+  function renderRisk(risk, trading, halt) {
     var lvl = risk.cb_level || "NONE";
+    var locked = !!(halt && halt.present);
     var el = $("cbLevel");
-    text(el, lvl === "NONE" ? "NORMAL" : lvl);
-    el.style.color = /HALT/.test(lvl) ? "var(--red)" : /REDUCE/.test(lvl) ? "var(--amber)" : "var(--green)";
+
+    // The lock wins over cb_level, always. The breaker level is not persisted:
+    // after a restart the snapshot reports NONE while trading_halted.lock is
+    // still on disk rejecting every entry. Printing "NORMAL" there was the one
+    // thing on this page that actively lied.
+    if (locked) {
+      text(el, "HALTED (LOCK FILE)");
+      el.style.color = "var(--red)";
+    } else {
+      text(el, lvl === "NONE" ? "NORMAL" : lvl);
+      el.style.color = /HALT/.test(lvl) ? "var(--red)" : /REDUCE/.test(lvl) ? "var(--amber)" : "var(--green)";
+    }
+
+    var lock = $("lockRow");
+    if (locked) {
+      lock.innerHTML = '<span style="color:var(--red)">trading_halted.lock present' +
+        (halt.written_at ? " since " + clock(halt.written_at) : "") +
+        "</span> — entries rejected until it is deleted by hand. Stops and trims still run." +
+        (lvl === "NONE" ? ' <span style="color:var(--muted)">(breaker reports NONE: the level is not persisted across restarts)</span>' : "");
+    } else {
+      lock.innerHTML = '<span style="color:var(--muted)">no halt lock file — entries allowed</span>';
+    }
     text($("tradeCount"), trading.daily_trades + " / " + trading.max_daily_trades + " trades today");
 
     var rows = [
@@ -685,6 +851,149 @@
     renderEvents(lastEvents);
   });
 
+  // ── Stat tiles ─────────────────────────────────────────────────────────
+  // rows: [label, value, optional colour class]
+  function tiles(el, rows, provisional) {
+    el.className = "tiles" + (provisional ? " provisional" : "");
+    el.innerHTML = rows.map(function (r) {
+      return '<div class="tile"><div class="k">' + r[0] + '</div>' +
+             '<div class="v' + (r[2] ? " " + r[2] : "") + '">' + r[1] + "</div></div>";
+    }).join("");
+  }
+
+  function table(el, head, rows) {
+    if (!rows.length) { el.innerHTML = '<div class="empty">Nothing recorded yet.</div>'; return; }
+    el.innerHTML =
+      "<table><thead><tr>" + head.map(function (h) { return "<th>" + h + "</th>"; }).join("") +
+      "</tr></thead><tbody>" +
+      rows.map(function (r) {
+        return "<tr>" + r.map(function (c) {
+          return typeof c === "object" && c !== null
+            ? '<td class="' + (c.cls || "") + '">' + c.v + "</td>"
+            : "<td>" + c + "</td>";
+        }).join("") + "</tr>";
+      }).join("") + "</tbody></table>";
+  }
+
+  function ratio(v) { return (Number(v) || 0).toFixed(2); }
+
+  // ── Live performance ───────────────────────────────────────────────────
+  var PERF_EVERY = 12;              // ticks — see POLL note in tick()
+
+  function renderPerformance(d) {
+    var meta = $("perfMeta"), note = $("perfNote");
+    if (!d || !d.available) {
+      tiles($("perfTiles"), [], false);
+      $("perfTiles").innerHTML = '<div class="empty">' +
+        ((d && d.reason) || "Performance metrics unavailable.") + "</div>";
+      text(meta, (d && d.n_days ? d.n_days + " daily points" : "—"));
+      note.className = "note"; text(note, "");
+      $("perfRegime").innerHTML = "";
+      return;
+    }
+
+    var r = d.returns || {}, q = d.ratios || {}, dd = d.drawdown || {}, day = d.daily || {};
+    tiles($("perfTiles"), [
+      ["Sharpe",           ratio(q.sharpe)],
+      ["Sortino",          ratio(q.sortino)],
+      ["Calmar",           ratio(q.calmar)],
+      ["CAGR",             pct(r.cagr, 1),   cls(r.cagr)],
+      ["Ann. vol",         pct(r.vol, 1)],
+      ["Total return",     pct(r.total, 2),  cls(r.total)],
+      ["Max drawdown",     pct(-Math.abs(dd.max || 0), 2), "neg"],
+      ["DD duration",      (dd.max_duration_days || 0) + " d"],
+      ["Underwater run",   (dd.longest_underwater_days || 0) + " d"],
+      ["Win rate (days)",  pct(day.win_rate, 1)],
+      ["Profit factor (days)", ratio(day.profit_factor)],
+      ["Worst day",        pct(day.worst_day, 2), "neg"]
+    ], !d.sufficient);
+
+    text(meta, d.n_days + " daily closes · " + (d.first_day || "?") + " → " + (d.last_day || "?") +
+               " · rf " + pct(d.risk_free_rate, 1));
+
+    if (!d.sufficient) {
+      note.className = "note warn";
+      note.textContent =
+        "Provisional: " + d.n_days + " daily closes, under the " + d.min_days +
+        " this page requires before it will state a ratio as fact. Annualising " +
+        "from this few returns produces a confident number with no information in it.";
+    } else {
+      note.className = "note";
+      note.textContent =
+        "Win rate and profit factor above are computed on daily returns, not on trades — " +
+        "the per-trade versions are in the Realised trades card below and will not match.";
+    }
+
+    table($("perfRegime"),
+      ["Regime (daily)", "Days", "% time", "Return", "Sharpe", "Win rate"],
+      (d.by_regime || []).map(function (b) {
+        return [b.regime, b.days, pct(b.pct_time, 0),
+                { v: pct(b.total_return, 2), cls: cls(b.total_return) },
+                ratio(b.sharpe), pct(b.win_rate, 0)];
+      }));
+  }
+
+  function loadPerformance() {
+    return api("/api/performance").then(renderPerformance).catch(function () {});
+  }
+
+  // ── Realised trades ────────────────────────────────────────────────────
+  function held(secs) {
+    var h = (Number(secs) || 0) / 3600;
+    if (h <= 0) return "—";
+    return h < 24 ? h.toFixed(1) + " h" : (h / 24).toFixed(1) + " d";
+  }
+
+  function renderTrades(d) {
+    var st = (d && d.stats) || {};
+    text($("tradesMeta"), (d && d.count ? d.count + " realised fills" : "no realised fills yet"));
+
+    if (!d || !d.count) {
+      $("tradeTiles").innerHTML =
+        '<div class="empty">No closed or trimmed positions logged yet — ' +
+        "logs/trade_log.jsonl fills up as exits happen.</div>";
+      $("tradeRegime").innerHTML = "";
+      $("tradeTable").innerHTML = "";
+      return;
+    }
+
+    tiles($("tradeTiles"), [
+      ["Fills",           st.n],
+      ["Win rate",        pct(st.win_rate, 1)],
+      ["Won / lost",      st.wins + " / " + st.losses],
+      ["Avg win",         money(st.avg_win),  "pos"],
+      ["Avg loss",        money(st.avg_loss), "neg"],
+      ["Profit factor",   ratio(st.profit_factor)],
+      ["Realised",        signed(st.realised), cls(st.realised)],
+      ["Best",            signed(st.best),  "pos"],
+      ["Worst",           signed(st.worst), "neg"],
+      ["Loss streak",     st.max_consecutive_losses],
+      ["Avg hold",        (Number(st.avg_holding_hours) || 0).toFixed(1) + " h"]
+    ], false);
+
+    table($("tradeRegime"),
+      ["Regime at entry", "Fills", "Win rate", "Realised", "Avg win", "Avg loss"],
+      (d.by_regime || []).map(function (b) {
+        return [b.regime, b.n, pct(b.win_rate, 1),
+                { v: signed(b.realised), cls: cls(b.realised) },
+                money(b.avg_win), money(b.avg_loss)];
+      }));
+
+    table($("tradeTable"),
+      ["Time", "Symbol", "Kind", "Qty", "Price", "P&amp;L", "P&amp;L %", "Regime", "Held"],
+      (d.trades || []).slice(0, 40).map(function (t) {
+        return [clock(t.timestamp), t.symbol, t.kind,
+                (Number(t.qty) || 0).toFixed(3), money(t.price),
+                { v: signed(t.realised_pl), cls: cls(t.realised_pl) },
+                { v: (t.realised_pl_pct >= 0 ? "+" : "") + pct(t.realised_pl_pct, 2), cls: cls(t.realised_pl_pct) },
+                t.regime_at_entry || "—", held(t.holding_seconds)];
+      }));
+  }
+
+  function loadTrades() {
+    return api("/api/trades?limit=500").then(renderTrades).catch(function () {});
+  }
+
   // ── Header / banner ────────────────────────────────────────────────────
   function renderHeader(s) {
     var mode = s.mode || "—";
@@ -692,6 +1001,27 @@
     badge.textContent = mode;
     badge.className = "badge " + (mode === "LIVE" ? "live" : mode === "DRY-RUN" ? "dry" : "paper");
     $("paused").style.display = (s.trading && s.trading.signals_paused) ? "" : "none";
+
+    // Halt state comes from the lock FILE, which survives restarts, not from
+    // cb_level, which does not. Rendered before the staleness checks below so
+    // it stays on screen even when the trading loop is gone — "dead and still
+    // locked out" is the state a restart after a HALT_ALL leaves behind.
+    var halt = s.halt || {};
+    var hb = $("haltBanner");
+    $("haltBadge").style.display = halt.present ? "" : "none";
+    if (halt.present) {
+      hb.style.display = "";
+      hb.innerHTML =
+        "<b>TRADING HALTED — trading_halted.lock is on disk" +
+        (halt.written_at ? " since " + clock(halt.written_at) : "") + "</b>" +
+        "No new positions can be opened until the file is deleted by hand. " +
+        "Exits are not blocked: stops and trims still run." +
+        (halt.reason ? "<pre>" + halt.reason.replace(/[<&]/g, function (c) {
+          return c === "<" ? "&lt;" : "&amp;";
+        }) + "</pre>" : "");
+    } else {
+      hb.style.display = "none";
+    }
 
     var age = s.age_seconds;
     var dot = $("dot"), conn = $("conn");
@@ -710,25 +1040,36 @@
       b.style.display = "none";
     }
     text($("foot"), "auto-refresh every " + (REFRESH_MS / 1000) + " s · snapshot saved " + clock(s.saved_at) +
-      " UTC · read-only view of state_snapshot.json");
+      " UTC · read-only view of state_snapshot.json, state_history.jsonl, trade_log.jsonl " +
+      "and trading_halted.lock");
   }
 
   function blank() {
-    renderRegime({}); renderPortfolio({}); renderCurve([]);
-    renderRisk({}, { daily_trades: 0, max_daily_trades: 0 });
+    renderRegime({}); renderPortfolio({}); renderCurve([]); renderDrawdown([]);
+    renderRisk({}, { daily_trades: 0, max_daily_trades: 0 }, {});
     renderPositions([]); renderEvents([]);
   }
+
+  // POLL: state / history / bars every tick; performance and trades every
+  // PERF_EVERY ticks. /api/performance rebuilds a pandas series and runs the
+  // full analyzer, and /api/trades re-aggregates the whole log — neither
+  // changes meaningfully inside 5 seconds, and paying for both at that rate
+  // would put a recurring CPU load on a headless laptop for no new information.
+  var ticks = 0;
 
   function tick() {
     api("/api/state").then(function (s) {
       renderHeader(s);
+      var slow = (ticks++ % PERF_EVERY) === 0;
+
       if (!s.available) {
         blank();
+        if (slow) { loadPerformance(); loadTrades(); }
         return loadBars();          // bars may exist even with no snapshot
       }
       renderRegime(s.regime || {});
       renderPortfolio(s.portfolio || {});
-      renderRisk(s.risk || {}, s.trading || { daily_trades: 0, max_daily_trades: 0 });
+      renderRisk(s.risk || {}, s.trading || { daily_trades: 0, max_daily_trades: 0 }, s.halt || {});
       renderPositions(s.positions || []);
       renderEvents(s.events || []);
 
@@ -736,9 +1077,8 @@
       (s.positions || []).forEach(function (p) { POSITIONS[p.symbol] = p; });
       if (SELECTED === null && s.positions && s.positions.length) SELECTED = s.positions[0].symbol;
 
-      return api("/api/history?limit=2000")
-        .then(function (h) { renderCurve(h.points || []); })
-        .then(loadBars);
+      if (slow) { loadPerformance(); loadTrades(); }
+      return loadHistory().then(loadBars);
     }).catch(function (err) {
       var b = $("banner");
       b.className = "banner err"; b.style.display = "";
