@@ -89,11 +89,13 @@
   .pips i.on { background: var(--violet); border-color: var(--violet); }
 
   /* ── Table ──────────────────────────────────────────────────────────── */
-  /* 8 columns don't fit a phone width; scroll inside the card instead of
-     squeezing cells or breaking out of it (min-width keeps every column
-     readable, #positionsWrap — already the table's container — is what
-     actually scrolls). */
-  #positionsWrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  /* Eight columns don't fit a phone width, and the cells below are nowrap so
+     nothing can squeeze: something has to give, and it should be the table
+     rather than the card's own border.  Every div that receives a table wears
+     this class and scrolls it internally — leave it off and the table pushes
+     straight through the card, which is what the trades and per-regime panels
+     did until 2026-09-18. */
+  .tableWrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
   table { width: 100%; min-width: 560px; border-collapse: collapse; font-size: 13px; }
   th {
     text-align: right; font-weight: 600; color: var(--muted); font-size: 11px;
@@ -258,7 +260,7 @@
   <!-- Positions -->
   <section class="card c7">
     <h2>Open positions</h2>
-    <div id="positionsWrap"></div>
+    <div id="positionsWrap" class="tableWrap"></div>
   </section>
 
   <!-- Live performance -->
@@ -269,7 +271,7 @@
     </div>
     <div id="perfTiles" class="tiles"></div>
     <div id="perfNote" class="note"></div>
-    <div id="perfRegime" style="margin-top:12px"></div>
+    <div id="perfRegime" class="tableWrap" style="margin-top:12px"></div>
   </section>
 
   <!-- Closed trades -->
@@ -279,8 +281,8 @@
       <span id="tradesMeta" class="sub">—</span>
     </div>
     <div id="tradeTiles" class="tiles"></div>
-    <div id="tradeRegime" style="margin-top:12px"></div>
-    <div id="tradeTable" style="margin-top:12px"></div>
+    <div id="tradeRegime" class="tableWrap" style="margin-top:12px"></div>
+    <div id="tradeTable" class="tableWrap" style="margin-top:12px"></div>
   </section>
 
   <!-- OHLC candles -->
