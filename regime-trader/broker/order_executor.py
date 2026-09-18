@@ -104,6 +104,14 @@ _MIN_ORDER_USD      = 100.0  # floor: skip orders below this notional value
 _SHARE_RELEASE_TIMEOUT = 3.0   # seconds
 _SHARE_RELEASE_POLL    = 0.25  # seconds between qty_available re-checks
 
+# Order states in which a stop leg is still standing between the position and
+# a fall.  Anything else — filled, expired, cancelled, replaced — protects
+# nothing, however recently it was tracked.
+_LIVE_ORDER_STATES = frozenset({
+    "new", "accepted", "accepted_for_bidding", "held", "partially_filled",
+    "pending_new", "pending_replace", "calculated", "suspended",
+})
+
 _DRY_RUN_TRADES_PATH = Path("logs") / "dry_run_trades.jsonl"
 
 
@@ -637,6 +645,9 @@ class OrderExecutor:
         forbidden: legs whose current stop is already ≥ ``new_stop`` are
         left untouched.
 
+        Shares no live leg covers get a stop of their own, so this also
+        re-protects a position whose legs expired or were never placed.
+
         Parameters
         ----------
         symbol   : str
@@ -644,7 +655,7 @@ class OrderExecutor:
 
         Returns
         -------
-        bool   True if at least one leg was successfully tightened.
+        bool   True if at least one leg was tightened or created.
         """
         _require_alpaca_py()
 
@@ -652,10 +663,17 @@ class OrderExecutor:
             stop_ids = list(self._stop_order_ids.get(symbol) or [])
 
         if not stop_ids:
-            logger.warning("modify_stop: no tracked stop order for %s", symbol)
-            return False
+            # ``_stop_order_ids`` lives in memory only, so a restart forgets
+            # legs the broker is still holding.  Adopt those before concluding
+            # anything is unprotected, or the top-up below would duplicate
+            # stops the position already has.
+            self.sync_stop_orders([symbol])
+            with self._lock:
+                stop_ids = list(self._stop_order_ids.get(symbol) or [])
 
-        any_tightened = False
+        any_tightened  = False
+        covered        = 0.0
+        coverage_known = True
         for stop_order_id in stop_ids:
             # Fetch current stop price to enforce the "only tighten" rule
             try:
@@ -665,7 +683,18 @@ class OrderExecutor:
                     "modify_stop: cannot fetch stop order %s for %s: %s",
                     stop_order_id, symbol, exc,
                 )
+                # An unreadable leg may be protecting shares or may be long
+                # dead; topping up on a guess would either double the stop or
+                # leave the hole open, so leave the count to the next cycle.
+                coverage_known = False
                 continue
+
+            status = str(current_order.get("status") or "").lower()
+            if not status or status in _LIVE_ORDER_STATES:
+                try:
+                    covered += float(current_order.get("qty") or 0.0)
+                except (TypeError, ValueError):
+                    coverage_known = False
 
             current_stop = current_order.get("stop_price")
             if current_stop is not None:
@@ -700,7 +729,56 @@ class OrderExecutor:
                     symbol, stop_order_id, exc,
                 )
 
-        return any_tightened
+        created = coverage_known and self._cover_naked_shares(
+            symbol, new_stop, covered,
+        )
+        return any_tightened or created
+
+    def _cover_naked_shares(
+        self,
+        symbol:  str,
+        stop:    float,
+        covered: float,
+    ) -> bool:
+        """
+        Put a stop over the shares no live leg is standing in front of.
+
+        A bracket's stop leg inherits the parent order's ``time_in_force``,
+        and the parent is DAY so an unfilled entry cannot linger past the
+        session.  The protection therefore dies at the closing bell while the
+        shares live on, and Alpaca offers no per-leg TIF to fix it at source.
+        Every add-on buy leaves its own tranche naked overnight: QQQ ran a day
+        and a half unprotected after 2026-09-16, and the add-ons of 2026-09-17
+        left 19 GOOGL and 26 AMZN shares behind them the same way, while
+        ``modify_stop`` answered each cycle with a warning and nothing else.
+
+        Topping up here covers both holes with one rule — the leg that expired
+        overnight and the tranche that never had one — and it is driven by the
+        broker's own share count, so a leg that is merely untracked cannot
+        provoke a second stop.
+        """
+        try:
+            pos = self.client.get_position(symbol)
+        except Exception as exc:
+            logger.warning(
+                "_cover_naked_shares: position lookup failed for %s: %s",
+                symbol, exc,
+            )
+            return False
+        if not isinstance(pos, dict):
+            return False
+
+        held  = float(pos.get("qty") or 0.0)
+        naked = self._floor_shares(held - covered)
+        if naked <= 0:
+            return False
+
+        logger.warning(
+            "%s: %.4f of %.4f shares have no stop at the broker — "
+            "submitting one at %.2f",
+            symbol, naked, held, stop,
+        )
+        return self._submit_stop_order(symbol, naked, stop) is not None
 
     def cancel_order(self, order_id: str) -> bool:
         """

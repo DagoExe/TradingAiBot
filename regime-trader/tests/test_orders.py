@@ -653,6 +653,158 @@ class TestOrderExecutorModifyStop:
         assert result is False
 
 
+class TestModifyStopCoversNakedShares:
+    """
+    A bracket stop leg inherits the parent's DAY time-in-force, so it expires
+    at the bell while the shares live on, and Alpaca has no per-leg TIF to fix
+    that at source.  modify_stop() must therefore notice shares that no live
+    leg covers and put a stop over them — the gap that left QQQ unprotected
+    for a day and a half and clipped the 2026-09-17 GOOGL and AMZN add-ons.
+    """
+
+    def test_tops_up_the_tranche_no_leg_covers(
+        self, order_executor, mock_alpaca_client
+    ):
+        """42 shares held, one live leg over 23 → a stop for the other 19."""
+        order_executor._stop_order_ids["GOOGL"] = ["leg-23"]
+        mock_alpaca_client.get_order.return_value = {
+            "stop_price": "341.81", "qty": "23", "status": "new",
+        }
+        mock_alpaca_client.get_position.return_value = _make_alpaca_position(
+            symbol="GOOGL", qty=42, avg_entry=344.0, current_price=353.0,
+        )
+        mock_alpaca_client.submit_order.return_value = _make_order_dict(
+            order_id="new-stop", side="sell",
+        )
+        mock_alpaca_client._rest_client   = MagicMock()
+        mock_alpaca_client._ensure_connected = MagicMock()
+        mock_alpaca_client._with_retry    = MagicMock(return_value=None)
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.ReplaceOrderRequest", MagicMock()), \
+             patch("broker.order_executor.StopOrderRequest") as stop_req, \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            ok = order_executor.modify_stop("GOOGL", new_stop=345.0)
+
+        assert ok is True
+        assert stop_req.call_args.kwargs["qty"] == 19
+
+    def test_expired_leg_protects_nothing(
+        self, order_executor, mock_alpaca_client
+    ):
+        """A tracked but expired leg covers no shares: the whole lot is re-stopped."""
+        order_executor._stop_order_ids["QQQ"] = ["leg-expired"]
+        mock_alpaca_client.get_order.return_value = {
+            "stop_price": "699.90", "qty": "10", "status": "expired",
+        }
+        mock_alpaca_client.get_position.return_value = _make_alpaca_position(
+            symbol="QQQ", qty=10, avg_entry=703.96, current_price=721.09,
+        )
+        mock_alpaca_client.submit_order.return_value = _make_order_dict(
+            order_id="new-stop", side="sell",
+        )
+        mock_alpaca_client._rest_client   = MagicMock()
+        mock_alpaca_client._ensure_connected = MagicMock()
+        mock_alpaca_client._with_retry    = MagicMock(return_value=None)
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.ReplaceOrderRequest", MagicMock()), \
+             patch("broker.order_executor.StopOrderRequest") as stop_req, \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            ok = order_executor.modify_stop("QQQ", new_stop=702.77)
+
+        assert ok is True
+        assert stop_req.call_args.kwargs["qty"] == 10
+
+    def test_fully_covered_position_gets_no_second_stop(
+        self, order_executor, mock_alpaca_client
+    ):
+        """Every share already behind a live leg → nothing new is submitted."""
+        order_executor._stop_order_ids["SPY"] = ["leg-11"]
+        mock_alpaca_client.get_order.return_value = {
+            "stop_price": "754.99", "qty": "11", "status": "new",
+        }
+        mock_alpaca_client.get_position.return_value = _make_alpaca_position(
+            symbol="SPY", qty=11, avg_entry=753.0, current_price=763.0,
+        )
+        mock_alpaca_client._rest_client   = MagicMock()
+        mock_alpaca_client._ensure_connected = MagicMock()
+        mock_alpaca_client._with_retry    = MagicMock(return_value=None)
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.ReplaceOrderRequest", MagicMock()), \
+             patch("broker.order_executor.StopOrderRequest") as stop_req, \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            order_executor.modify_stop("SPY", new_stop=760.0)
+
+        stop_req.assert_not_called()
+
+    def test_untracked_broker_leg_is_adopted_not_duplicated(
+        self, order_executor, mock_alpaca_client
+    ):
+        """
+        A restart forgets the legs the broker still holds.  Those must be
+        adopted before counting coverage, or every restart would stack a
+        second stop on top of a position that already had one.
+        """
+        assert "NVDA" not in order_executor._stop_order_ids
+        mock_alpaca_client.get_order_history.return_value = [
+            {"id": "live-leg", "symbol": "NVDA", "side": "sell", "stop_price": "211.42"},
+        ]
+        mock_alpaca_client.get_order.return_value = {
+            "stop_price": "211.42", "qty": "32", "status": "new",
+        }
+        mock_alpaca_client.get_position.return_value = _make_alpaca_position(
+            symbol="NVDA", qty=32, avg_entry=214.22, current_price=221.59,
+        )
+        mock_alpaca_client._rest_client   = MagicMock()
+        mock_alpaca_client._ensure_connected = MagicMock()
+        mock_alpaca_client._with_retry    = MagicMock(return_value=None)
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.ReplaceOrderRequest", MagicMock()), \
+             patch("broker.order_executor.StopOrderRequest") as stop_req, \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            ok = order_executor.modify_stop("NVDA", new_stop=215.0)
+
+        assert ok is True
+        assert order_executor._stop_order_ids["NVDA"] == ["live-leg"]
+        stop_req.assert_not_called()
+
+    def test_unreadable_leg_defers_the_top_up(
+        self, order_executor, mock_alpaca_client
+    ):
+        """
+        A leg the broker won't describe may be protecting shares or may be
+        long dead.  Guessing either way is worse than waiting a cycle, so no
+        stop is submitted on an incomplete count.
+        """
+        order_executor._stop_order_ids["TSLA"] = ["leg-a", "leg-b"]
+        mock_alpaca_client.get_order.side_effect = [
+            RuntimeError("broker timeout"),
+            {"stop_price": "352.89", "qty": "8", "status": "new"},
+        ]
+        mock_alpaca_client.get_position.return_value = _make_alpaca_position(
+            symbol="TSLA", qty=15, avg_entry=363.58, current_price=368.70,
+        )
+        mock_alpaca_client._rest_client   = MagicMock()
+        mock_alpaca_client._ensure_connected = MagicMock()
+        mock_alpaca_client._with_retry    = MagicMock(return_value=None)
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.ReplaceOrderRequest", MagicMock()), \
+             patch("broker.order_executor.StopOrderRequest") as stop_req, \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            order_executor.modify_stop("TSLA", new_stop=355.0)
+
+        stop_req.assert_not_called()
+
+
 class TestOrderExecutorRefresh:
 
     def test_refresh_order_statuses_updates_records(
