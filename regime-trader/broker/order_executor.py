@@ -711,7 +711,7 @@ class OrderExecutor:
                 req = ReplaceOrderRequest(stop_price=round(new_stop, 2))
                 # Access the underlying rest_client via the AlpacaClient's internals
                 self.client._ensure_connected()
-                self.client._with_retry(
+                replaced = self.client._with_retry(
                     self.client._rest_client.replace_order_by_id,
                     stop_order_id,
                     req,
@@ -723,6 +723,24 @@ class OrderExecutor:
                     new_stop,
                 )
                 any_tightened = True
+                # Alpaca cancels the old leg and issues a new order id on
+                # replace; keep tracking the id that is actually still live,
+                # or the next cycle finds a dead one, undercounts coverage,
+                # and plants a redundant stop over shares this leg already
+                # protects (harmless — the broker rejects it — but noisy).
+                new_id = None
+                if replaced is not None:
+                    try:
+                        new_id = self.client._order_to_dict(replaced).get("id")
+                    except Exception:
+                        new_id = None
+                if new_id and new_id != stop_order_id:
+                    with self._lock:
+                        ids = self._stop_order_ids.setdefault(symbol, [])
+                        if stop_order_id in ids:
+                            ids[ids.index(stop_order_id)] = new_id
+                        elif new_id not in ids:
+                            ids.append(new_id)
             except Exception as exc:
                 logger.error(
                     "modify_stop: replace_order failed for %s (leg %s): %s",

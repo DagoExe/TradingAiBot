@@ -652,6 +652,34 @@ class TestOrderExecutorModifyStop:
             result = order_executor.modify_stop("NOSYMBOL", new_stop=50.0)
         assert result is False
 
+    def test_modify_stop_tracks_the_replacement_order_id(
+        self, order_executor, mock_alpaca_client
+    ):
+        """
+        Alpaca's replace_order_by_id cancels the old leg and issues a new
+        order id.  modify_stop() must start tracking it, or the next cycle
+        finds a dead id, undercounts coverage, and plants a redundant stop
+        over shares this leg already protects.
+        """
+        symbol  = "SPY"
+        old_oid = "stop-oid-old"
+        new_oid = "stop-oid-new"
+        order_executor._stop_order_ids[symbol] = [old_oid]
+
+        mock_alpaca_client.get_order.return_value = {"stop_price": "95.0"}
+        mock_alpaca_client._rest_client      = MagicMock()
+        mock_alpaca_client._ensure_connected = MagicMock()
+        mock_alpaca_client._with_retry       = MagicMock(return_value="raw-replaced-order")
+        mock_alpaca_client._order_to_dict.return_value = {"id": new_oid}
+        mock_alpaca_client.get_position.return_value   = None  # skip _cover_naked_shares
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.ReplaceOrderRequest", MagicMock()):
+            result = order_executor.modify_stop(symbol, new_stop=97.0)
+
+        assert result is True
+        assert order_executor._stop_order_ids[symbol] == [new_oid]
+
 
 class TestModifyStopCoversNakedShares:
     """
