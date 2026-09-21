@@ -920,12 +920,44 @@ class RiskManager:
                 return self._reject(signal, corr_rejection[0], corr_rejection[1])
             modifications.extend(corr_mods)
 
+            # ── Step 11b: Did the halving just turn this into a sell? ─────────
+            # Step 7 decided entry-or-sell against the pre-halving target, so
+            # a target the halving drops below what is already held arrives
+            # here still labelled an entry.  Measured 2026-09-21 on AMD: the
+            # halving for 0.79 correlation with QQQ cut the target from $1,983
+            # to $993 against $1,232 held, and the trim then died in
+            # _validate_order on BID_ASK_TOO_WIDE — a sell refused by a check
+            # that exists to protect buys.  Relabel it, and skip the one gate
+            # left ahead of it.
+            #
+            # Deliberately narrow: the size is NOT recomputed, so how much a
+            # reduction sells is unchanged.  Steps 8-10 still ran against the
+            # pre-halving label, so an order that only becomes a sell here can
+            # still be stopped by the trade budget, the halt lock or the
+            # exposure limits.  Moving the halving ahead of step 7 would close
+            # that too, at the cost of halving genuine reductions as well.
+            if not is_reduction and corr_mods:
+                held       = portfolio_state.positions.get(signal.symbol)
+                held_value = (
+                    float(held.current_value)
+                    if held is not None and held.shares > 0
+                    else 0.0
+                )
+                target_value = size_pct * portfolio_state.equity * leverage
+                if 0.0 < held_value and target_value < held_value:
+                    is_reduction = True
+                    modifications.append(
+                        "Correlation halving put the target below the position "
+                        "— reclassified as a sell, order validation skipped"
+                    )
+
             # ── Step 12: Order validation (buying power, spread, duplicate) ───
-            order_rejection = self._validate_order(
-                signal, portfolio_state, size_pct, leverage
-            )
-            if order_rejection:
-                return self._reject(signal, order_rejection[0], order_rejection[1])
+            if not is_reduction:
+                order_rejection = self._validate_order(
+                    signal, portfolio_state, size_pct, leverage
+                )
+                if order_rejection:
+                    return self._reject(signal, order_rejection[0], order_rejection[1])
 
         # ── Step 13: REDUCE scaling ───────────────────────────────────────────
         if self._circuit_breaker.is_reducing:

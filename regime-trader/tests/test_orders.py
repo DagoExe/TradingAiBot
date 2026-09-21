@@ -360,6 +360,93 @@ class TestOrderExecutorSignalExecution:
         assert records == []
         mock_alpaca_client.submit_order.assert_not_called()
 
+    def test_sub_share_trim_rounds_up_instead_of_vanishing(
+        self, mock_alpaca_client, risk_manager
+    ):
+        """A trim worth less than one share must sell one, not nothing.
+
+        Measured 2026-09-21: META held 4 shares at $742 and sat 17% above
+        target.  The trim asked for 0.69 shares, int() made it 0, and
+        execute_signal returned empty — silently, every five minutes, for
+        days, while the dashboard kept promising the sale.
+        """
+        config = {
+            "broker":   {"use_bracket_orders": False},
+            "strategy": {"rebalance_threshold": 0.10},
+            "risk":     {},
+        }
+        executor = OrderExecutor(mock_alpaca_client, risk_manager, config)
+        mock_alpaca_client.submit_order.return_value = _make_order_dict(side="sell")
+
+        # 4 shares at $750 = $3,000 held, target $2,550 → 15% drift, 0.6 shares
+        signal    = _make_signal(position_size_pct=0.0255, stop_loss=700.0)
+        limit_req = MagicMock()
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.LimitOrderRequest", limit_req), \
+             patch("broker.order_executor.StopOrderRequest", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()), \
+             patch("broker.order_executor.OrderSide", MagicMock()):
+            records = executor.execute_signal(
+                signal            = signal,
+                current_prices    = {"SPY": 750.0},
+                current_positions = {"SPY": 3_000.0},
+                portfolio_nav     = 100_000.0,
+            )
+
+        assert records, "a 15%-over-target position must not be left alone"
+        assert records[0].side == "sell"
+        # The record echoes the mocked broker reply, so read what was ASKED.
+        assert limit_req.call_args.kwargs["qty"] == 1.0
+
+    def test_sub_share_trim_never_flattens_a_one_share_position(
+        self, mock_alpaca_client, risk_manager
+    ):
+        """Rounding up stops short of selling the last share.
+
+        Trimming 1 share down to 0.8 is not a trim, it is a full exit the
+        strategy never asked for.  A genuine exit arrives as a target of
+        zero and clears the floor on its own.
+        """
+        config = {
+            "broker":   {"use_bracket_orders": False},
+            "strategy": {"rebalance_threshold": 0.10},
+            "risk":     {},
+        }
+        executor = OrderExecutor(mock_alpaca_client, risk_manager, config)
+
+        # 1 share at $750 held, target $600 → 20% drift, 0.2 shares
+        records = executor.execute_signal(
+            signal            = _make_signal(position_size_pct=0.006, stop_loss=700.0),
+            current_prices    = {"SPY": 750.0},
+            current_positions = {"SPY": 750.0},
+            portfolio_nav     = 100_000.0,
+        )
+
+        assert records == []
+        mock_alpaca_client.submit_order.assert_not_called()
+
+    def test_sub_share_top_up_is_not_rounded_up(
+        self, mock_alpaca_client, risk_manager
+    ):
+        """Only sells round up. Rounding a buy up adds risk nobody sized for."""
+        config = {
+            "broker":   {"use_bracket_orders": False},
+            "strategy": {"rebalance_threshold": 0.10},
+            "risk":     {},
+        }
+        executor = OrderExecutor(mock_alpaca_client, risk_manager, config)
+
+        # 4 shares at $750 = $3,000 held, target $3,450 → +0.6 shares
+        records = executor.execute_signal(
+            signal            = _make_signal(position_size_pct=0.0345, stop_loss=700.0),
+            current_prices    = {"SPY": 750.0},
+            current_positions = {"SPY": 3_000.0},
+            portfolio_nav     = 100_000.0,
+        )
+
+        assert records == []
+        mock_alpaca_client.submit_order.assert_not_called()
+
     def test_opening_from_flat_ignores_rebalance_threshold(
         self, mock_alpaca_client, risk_manager
     ):

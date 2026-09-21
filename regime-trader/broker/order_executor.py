@@ -321,6 +321,40 @@ class OrderExecutor:
 
         # Convert to shares (signed: positive=buy, negative=sell)
         qty_signed = self._notional_to_shares(sym, delta_notional, price)
+
+        # The whole-share floor against small positions: a trim worth less
+        # than one share truncates to zero and the position never comes down,
+        # however far past its target it drifts.  Measured 2026-09-21: META
+        # (4 shares) and AMD (2 shares) sat 17% and 19% above target and were
+        # approved as reductions every five minutes for days — each asked for
+        # 0.69 and 0.39 shares, got 0, and returned from here without so much
+        # as a log line.  They were the only two positions holding few enough
+        # shares for a 10%-plus drift to be worth less than one of them.
+        #
+        # So round a SELL up to one share rather than down to none, as long as
+        # the position keeps a share afterwards.  Sells only: rounding a buy
+        # up adds risk nobody sized for.  The sell lands below target instead
+        # of on it, which is the right direction to err in for a de-risking
+        # order, and it cannot oscillate — the buy-back it implies is itself
+        # worth under one share, so it truncates to zero on the next bar.
+        if (
+            qty_signed == 0
+            and delta_notional < 0
+            and has_position
+            and not self._fractional
+        ):
+            held_shares = abs(current_notional) / price
+            if held_shares >= 2.0 - 1e-6:
+                logger.info(
+                    "execute_signal: %s trim of %.3f shares is under the "
+                    "whole-share floor — rounded up to 1 (position is %.1f%% "
+                    "above target, %.0f shares held)",
+                    sym, abs(delta_notional) / price,
+                    abs(delta_notional) / abs(current_notional) * 100,
+                    held_shares,
+                )
+                qty_signed = -1.0
+
         if qty_signed == 0:
             return []
 

@@ -2051,3 +2051,105 @@ class TestDailyBudgetChargedPerOrder:
         assert sum(fills_per_order) == 25
         assert bot.daily_trades == 6
         assert bot.daily_trades < 20
+
+
+class TestCorrelationHalvingCanCreateASell:
+    """A target the correlation rule halves below what is held is a SELL.
+
+    Measured 2026-09-21 on AMD: the halving for 0.79 correlation with QQQ cut
+    the target from $1,983 to $993 against $1,232 held, but it runs at step
+    11, after the reduction test at step 7.  The trim was therefore still
+    labelled an entry and died in _validate_order on BID_ASK_TOO_WIDE — a sell
+    refused by a check that exists to protect buys.
+    """
+
+    def test_halved_target_below_holdings_is_reclassified_as_a_reduction(self, rm):
+        sym       = "AMD"
+        positions = {sym: _make_position(sym, shares=2.0, entry_price=484.0,
+                                         stop_loss=577.0, current_price=616.0)}
+        state = _make_portfolio_state(
+            positions       = positions,
+            buying_power    = 200_000.0,
+            # 1.64% — exactly what rejected the real AMD trim that day.
+            bid_ask_spreads = {sym: 0.0164},
+        )
+        sig = _make_signal(symbol=sym, entry_price=616.0, stop_loss=577.0)
+
+        halve = lambda _s, _p, size: (None, size * 0.5, ["Size halved (correlation)"])
+        with patch.object(rm, "_compute_position_size", return_value=(0.0196, [])), \
+             patch.object(rm, "_check_correlation", side_effect=halve):
+            dec = rm.validate_signal(sig, state)
+
+        # $1,960 target before the halving, $980 after, against $1,232 held.
+        assert dec.approved, dec.rejection_reason
+        assert dec.risk_metrics["is_reduction"] is True
+        assert dec.risk_metrics["size_pct"] * state.equity < 2.0 * 616.0
+
+    def test_reclassifying_does_not_change_how_much_is_sold(self, rm):
+        """The relabelling is all that happens — the size is left alone.
+
+        $1,960 halved is $980, and $980 is what the order must still ask for.
+        A reduction that also recomputed its size would be a different fix.
+        """
+        sym       = "AMD"
+        positions = {sym: _make_position(sym, shares=2.0, entry_price=484.0,
+                                         stop_loss=577.0, current_price=616.0)}
+        state = _make_portfolio_state(positions=positions, buying_power=200_000.0)
+        sig   = _make_signal(symbol=sym, entry_price=616.0, stop_loss=577.0)
+
+        halve = lambda _s, _p, size: (None, size * 0.5, ["Size halved (correlation)"])
+        with patch.object(rm, "_compute_position_size", return_value=(0.0196, [])), \
+             patch.object(rm, "_check_correlation", side_effect=halve):
+            dec = rm.validate_signal(sig, state)
+
+        assert dec.risk_metrics["size_pct"] == pytest.approx(0.0098)
+
+    def test_a_genuine_reduction_is_never_halved(self, rm):
+        """An order already labelled a sell at step 7 skips the halving.
+
+        This is what keeps the fix minimal: the correlation rule still never
+        touches the size of a reduction, exactly as before.
+        """
+        sym       = "AMD"
+        # $6,160 held against a target that is below it from the start.
+        positions = {sym: _make_position(sym, shares=10.0, entry_price=484.0,
+                                         stop_loss=577.0, current_price=616.0)}
+        state = _make_portfolio_state(positions=positions, buying_power=200_000.0)
+        sig   = _make_signal(symbol=sym, entry_price=616.0, stop_loss=577.0)
+
+        halve = lambda _s, _p, size: (None, size * 0.5, ["Size halved (correlation)"])
+        with patch.object(rm, "_compute_position_size", return_value=(0.0196, [])), \
+             patch.object(rm, "_check_correlation", side_effect=halve) as corr:
+            dec = rm.validate_signal(sig, state)
+
+        assert dec.risk_metrics["is_reduction"] is True
+        corr.assert_not_called()
+        assert dec.risk_metrics["size_pct"] == pytest.approx(0.0196)
+
+    def test_the_halving_still_applies_to_an_entry(self, rm):
+        """The rule itself is unchanged — an opening order is still halved."""
+        state = _make_portfolio_state(buying_power=200_000.0)
+        sig   = _make_signal(symbol="AMD", entry_price=616.0, stop_loss=577.0)
+
+        halve = lambda _s, _p, size: (None, size * 0.5, ["Size halved (correlation)"])
+        with patch.object(rm, "_compute_position_size", return_value=(0.0196, [])), \
+             patch.object(rm, "_check_correlation", side_effect=halve):
+            dec = rm.validate_signal(sig, state)
+
+        assert dec.approved, dec.rejection_reason
+        assert dec.risk_metrics["is_reduction"] is False
+        assert any("correlation" in m.lower() for m in dec.modifications)
+
+    def test_correlation_above_085_still_rejects_an_entry(self, rm):
+        """The hard refusal above 0.85 is untouched."""
+        state = _make_portfolio_state(buying_power=200_000.0)
+        sig   = _make_signal(symbol="AMD", entry_price=616.0, stop_loss=577.0)
+
+        reject = lambda _s, _p, size: (
+            (RejectionReason.CORRELATION_TOO_HIGH, "corr 0.99 with QQQ"), size, [],
+        )
+        with patch.object(rm, "_check_correlation", side_effect=reject):
+            dec = rm.validate_signal(sig, state)
+
+        assert not dec.approved
+        assert dec.rejection_code == RejectionReason.CORRELATION_TOO_HIGH
