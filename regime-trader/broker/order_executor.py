@@ -820,8 +820,9 @@ class OrderExecutor:
         if not isinstance(pos, dict):
             return False
 
-        held  = float(pos.get("qty") or 0.0)
-        naked = self._floor_shares(held - covered)
+        held      = float(pos.get("qty") or 0.0)
+        available = float(pos.get("qty_available", held) or 0.0)
+        naked     = self._stoppable_shares(symbol, held, available, covered)
         if naked <= 0:
             return False
 
@@ -1362,8 +1363,11 @@ class OrderExecutor:
             stop = float(stop_prices.get(sym) or 0.0)
             if not sym or stop <= 0:
                 continue
-            held  = float(pos.get("qty") or 0.0)
-            naked = self._floor_shares(held - covered.get(sym, 0.0))
+            held      = float(pos.get("qty") or 0.0)
+            available = float(pos.get("qty_available", held) or 0.0)
+            naked     = self._stoppable_shares(
+                sym, held, available, covered.get(sym, 0.0),
+            )
             if naked <= 0:
                 continue
             logger.warning(
@@ -1455,6 +1459,39 @@ class OrderExecutor:
             if best >= wanted or time.monotonic() >= deadline:
                 return best
             time.sleep(_SHARE_RELEASE_POLL)
+
+    def _stoppable_shares(
+        self,
+        symbol:    str,
+        held:      float,
+        available: float,
+        covered:   float,
+    ) -> float:
+        """
+        Shares that both need a stop of their own and can actually get one.
+
+        Needing one is ``held - covered``: the shares no live stop leg stands
+        in front of.  Getting one is capped by ``qty_available``, because
+        Alpaca holds shares against EVERY open sell order, not just the
+        protective ones.  A share already promised to a reduction sell or to a
+        take-profit leg cannot back a second order: the submission is rejected
+        outright ("insufficient qty available for order", which AMD and META
+        both hit once a minute through the night of 2026-09-21, a queued
+        after-hours trim holding one share and the stop holding the other).
+
+        Such a share also needs no stop — it is already on its way out — so
+        capping here is not protection given up, it is an order the broker was
+        never going to accept.
+        """
+        uncovered = held - covered
+        naked     = self._floor_shares(min(uncovered, available))
+        if naked <= 0 and uncovered > 0:
+            logger.debug(
+                "%s: %.4f of %.4f shares carry no stop, but the broker holds "
+                "them against another open sell — nothing to submit",
+                symbol, uncovered, held,
+            )
+        return naked
 
     def _floor_shares(self, qty: float) -> float:
         """

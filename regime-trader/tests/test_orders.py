@@ -28,6 +28,7 @@ from timeutils import utcnow
 import datetime
 import threading
 import uuid
+from typing import Optional
 from unittest.mock import MagicMock, patch, call
 
 import pandas as pd
@@ -114,8 +115,14 @@ def _make_alpaca_position(
     qty:         float = 10.0,
     avg_entry:   float = 95.0,
     current_price: float = 100.0,
+    qty_available: Optional[float] = None,
 ) -> dict:
-    """Return a minimal Alpaca position dict as produced by AlpacaClient."""
+    """
+    Return a minimal Alpaca position dict as produced by AlpacaClient.
+
+    ``qty_available`` defaults to the full quantity; pass it explicitly to
+    model shares the broker is holding against an open sell order.
+    """
     mv  = qty * current_price
     cb  = qty * avg_entry
     upl = mv - cb
@@ -128,7 +135,7 @@ def _make_alpaca_position(
         "unrealized_pl":   str(upl),
         "unrealized_plpc": str(upl / max(cb, 1)),
         "side":            "long",
-        "qty_available":   str(qty),
+        "qty_available":   str(qty if qty_available is None else qty_available),
     }
 
 
@@ -919,6 +926,68 @@ class TestModifyStopCoversNakedShares:
 
         stop_req.assert_not_called()
 
+    def test_shares_held_by_another_sell_get_no_second_stop(
+        self, order_executor, mock_alpaca_client
+    ):
+        """
+        The AMD case of 2026-09-21: 2 shares held, one behind a stop leg and
+        one behind a trim sell queued after the bell.  The uncovered share is
+        not free — Alpaca holds it against that sell and rejects any order
+        over it — so submitting a stop can only produce the "insufficient qty
+        available" error the bot then repeated every 60 seconds.
+        """
+        order_executor._stop_order_ids["AMD"] = ["leg-a"]
+        mock_alpaca_client.get_order.return_value = {
+            "stop_price": "537.04", "qty": "1", "status": "new",
+        }
+        mock_alpaca_client.get_position.return_value = _make_alpaca_position(
+            symbol="AMD", qty=2, avg_entry=559.82, current_price=576.29,
+            qty_available=0,
+        )
+        mock_alpaca_client._rest_client       = MagicMock()
+        mock_alpaca_client._ensure_connected  = MagicMock()
+        mock_alpaca_client._with_retry        = MagicMock(return_value=None)
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.ReplaceOrderRequest", MagicMock()), \
+             patch("broker.order_executor.StopOrderRequest") as stop_req, \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            order_executor.modify_stop("AMD", new_stop=576.29)
+
+        stop_req.assert_not_called()
+
+    def test_free_shares_are_still_topped_up(
+        self, order_executor, mock_alpaca_client
+    ):
+        """
+        The cap is qty_available, not "any hold at all": 4 held with a leg
+        over 1 and 3 free still get their stop.
+        """
+        order_executor._stop_order_ids["GOOGL"] = ["leg-a"]
+        mock_alpaca_client.get_order.return_value = {
+            "stop_price": "240.00", "qty": "1", "status": "new",
+        }
+        mock_alpaca_client.get_position.return_value = _make_alpaca_position(
+            symbol="GOOGL", qty=4, avg_entry=248.0, current_price=255.0,
+            qty_available=3,
+        )
+        mock_alpaca_client.submit_order.return_value = _make_order_dict(
+            order_id="new-stop", side="sell",
+        )
+        mock_alpaca_client._rest_client       = MagicMock()
+        mock_alpaca_client._ensure_connected  = MagicMock()
+        mock_alpaca_client._with_retry        = MagicMock(return_value=None)
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.ReplaceOrderRequest", MagicMock()), \
+             patch("broker.order_executor.StopOrderRequest") as stop_req, \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            order_executor.modify_stop("GOOGL", new_stop=241.0)
+
+        assert stop_req.call_args.kwargs["qty"] == 3
+
 
 class TestSweepStopCoverage:
     """
@@ -1043,6 +1112,59 @@ class TestSweepStopCoverage:
 
         assert repaired == []
         stop_req.assert_not_called()
+
+    def test_shares_held_by_a_queued_sell_are_not_swept(
+        self, order_executor, mock_alpaca_client
+    ):
+        """
+        The same hole as the modify_stop path, on the 60-second sweep: the
+        share the trim sell is holding is uncovered but unavailable, and the
+        sweep ran once a minute all night resubmitting a stop the broker had
+        already refused.
+        """
+        mock_alpaca_client.get_order_history.return_value = [
+            self._leg("AMD", 1, stop="537.04"),
+            {"id": "queued-trim", "symbol": "AMD", "side": "sell",
+             "qty": "1", "stop_price": None},
+        ]
+        mock_alpaca_client.get_positions.return_value = [
+            _make_alpaca_position(symbol="AMD", qty=2, avg_entry=559.82,
+                                  current_price=576.29, qty_available=0),
+        ]
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.StopOrderRequest") as stop_req, \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            repaired = order_executor.sweep_stop_coverage({"AMD": 537.04})
+
+        assert repaired == []
+        stop_req.assert_not_called()
+
+    def test_sweep_covers_only_the_shares_the_broker_will_release(
+        self, order_executor, mock_alpaca_client
+    ):
+        """
+        A partly-held position is repaired for the free part: 58 held, a leg
+        over 32, and 20 of the remaining 26 free → a stop for 20, not 26.
+        """
+        mock_alpaca_client.get_order_history.return_value = [self._leg("AMZN", 32)]
+        mock_alpaca_client.get_positions.return_value = [
+            _make_alpaca_position(symbol="AMZN", qty=58, avg_entry=248.08,
+                                  current_price=251.87, qty_available=20),
+        ]
+        mock_alpaca_client.submit_order.return_value = _make_order_dict(
+            order_id="new-stop", side="sell",
+        )
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.StopOrderRequest") as stop_req, \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            repaired = order_executor.sweep_stop_coverage({"AMZN": 249.34})
+
+        assert repaired == ["AMZN"]
+        assert stop_req.call_args.kwargs["qty"] == 20
 
     def test_unreachable_broker_submits_nothing(
         self, order_executor, mock_alpaca_client
