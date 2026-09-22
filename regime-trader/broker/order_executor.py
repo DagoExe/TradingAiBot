@@ -399,6 +399,9 @@ class OrderExecutor:
             # Alpaca holds shares against open stop legs and rejects sells
             # of held quantity — cancel every stop first, then sell, then
             # re-protect the remainder with a fresh stop.
+            # Read the ratchet BEFORE it is thrown away: the live stop is the
+            # only memory of how far the trail has climbed.
+            prev_stop = self._live_stop_price(sym)
             cancelled = self._cancel_stop_orders(sym)
             if cancelled:
                 logger.info(
@@ -450,12 +453,13 @@ class OrderExecutor:
                 retry_at_market = True,
                 trade_id        = trade_id,
             )
-            if rec is not None:
-                if remaining > 0 and signal.stop_loss and signal.stop_loss < price:
+            if rec is not None and remaining > 0:
+                stop_px = self._reprotect_stop(sym, signal.stop_loss, prev_stop, price)
+                if stop_px > 0:
                     self._submit_stop_order(
                         symbol     = sym,
                         qty        = remaining,
-                        stop_price = signal.stop_loss,
+                        stop_price = stop_px,
                     )
         else:
             # Simple limit buy (brackets disabled or stop invalid)
@@ -1391,6 +1395,17 @@ class OrderExecutor:
         cancels what it tracked locally and submits the sell anyway, which is
         the pre-existing behaviour, not a worse one.
         """
+        return [
+            str(o["id"]) for o in self._open_sell_orders(symbol) if o.get("id")
+        ]
+
+    def _open_sell_orders(self, symbol: str) -> List[dict]:
+        """
+        The broker's live SELL orders for ``symbol``, as raw dicts.
+
+        A broker that cannot be reached returns an empty list, so every caller
+        degrades to the behaviour it had before it could see these orders.
+        """
         try:
             open_orders = self.client.get_order_history(
                 status  = "open",
@@ -1398,16 +1413,92 @@ class OrderExecutor:
                 symbols = [symbol],
             )
             return [
-                str(o["id"])
-                for o in open_orders
-                if isinstance(o, dict) and o.get("side") == "sell" and o.get("id")
+                o for o in open_orders
+                if isinstance(o, dict) and o.get("side") == "sell"
             ]
         except Exception as exc:
             logger.warning(
-                "_broker_sell_order_ids: could not list open orders for %s: %s",
+                "_open_sell_orders: could not list open orders for %s: %s",
                 symbol, exc,
             )
             return []
+
+    def _reprotect_stop(
+        self,
+        symbol:        str,
+        signal_stop:   Optional[float],
+        prev_stop:     float,
+        price:         float,
+    ) -> float:
+        """
+        Stop price for the shares a reduction leaves behind.
+
+        The remainder used to be re-protected at ``signal.stop_loss`` alone,
+        which hands back every cent the trailing stop had ratcheted up: the
+        strategy stop is anchored to the EMA50 in two regimes out of three, so
+        it sits far below the trail.  Measured 2026-09-21, the day trims
+        started working again: META's stop fell 711.06 → 664.18 and AMD's
+        577.13 → 537.04 the moment each was trimmed.  Taking the higher of the
+        two keeps the trim a trim — selling some shares must not loosen the
+        protection on the ones kept.
+
+        A candidate at or above the current price is refused: a sell stop
+        there fires on submission, so a trim would turn itself into a full
+        exit.  That only happens if the price crossed the old stop inside the
+        cancel/sell window — rare, and the fallback is the strategy stop, the
+        behaviour this method replaces.
+
+        Returns
+        -------
+        float   Stop price to submit, or 0.0 when there is no valid one.
+        """
+        floor     = float(signal_stop) if signal_stop else 0.0
+        candidate = max(floor, prev_stop)
+
+        if candidate >= price:
+            if floor > 0 and floor < price:
+                logger.warning(
+                    "%s: ratcheted stop %.2f is at or above price %.2f — "
+                    "falling back to the strategy stop %.2f",
+                    symbol, candidate, price, floor,
+                )
+                return floor
+            logger.error(
+                "%s: no valid stop for the remainder (strategy=%.2f  "
+                "ratcheted=%.2f  price=%.2f) — shares left unprotected!",
+                symbol, floor, prev_stop, price,
+            )
+            return 0.0
+
+        if candidate > floor:
+            logger.info(
+                "%s: remainder re-protected at the ratcheted stop %.2f, "
+                "not the strategy stop %.2f (%.2f kept)",
+                symbol, candidate, floor, candidate - floor,
+            )
+        return candidate
+
+    def _live_stop_price(self, symbol: str) -> float:
+        """
+        The tightest stop price currently standing under ``symbol``.
+
+        This is where the trailing stop's ratchet actually lives.
+        :meth:`main._apply_profit_trail` is stateless — it recomputes
+        ``price - mult × ATR`` from scratch on every bar — so nothing in the
+        strategy remembers how high the stop has climbed.  What remembers is
+        the live order at the broker, because :meth:`modify_stop` refuses to
+        widen one.  Read it before cancelling, or the ratchet is gone.
+
+        Returns
+        -------
+        float   Highest live stop price, or 0.0 if there is none to read.
+        """
+        prices = [
+            float(o["stop_price"])
+            for o in self._open_sell_orders(symbol)
+            if o.get("stop_price")
+        ]
+        return max(prices) if prices else 0.0
 
     def _free_shares(
         self,

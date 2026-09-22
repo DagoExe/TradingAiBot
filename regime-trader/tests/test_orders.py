@@ -2138,6 +2138,116 @@ class TestMultiStopLegTracking:
         # cancel_all_open_orders on shutdown, like bracket legs)
         assert "new-stop-oid" not in order_executor._open_orders
 
+    # ── The trailing-stop ratchet across a trim ──────────────────────────
+    #
+    # `_apply_profit_trail` is stateless, so the live broker order IS the
+    # ratchet.  A reduction cancels that order; re-protecting at the strategy
+    # stop alone therefore hands the whole climbed trail back (2026-09-21:
+    # META 711.06 → 664.18, AMD 577.13 → 537.04).
+
+    def _trim_with_live_stop(
+        self, order_executor, mock_alpaca_client, live_stop, strategy_stop,
+        price=100.0,
+    ):
+        """Trim SPY 100 → 20 shares while ``live_stop`` stands at the broker."""
+        live = _make_order_dict(order_id="old-leg", side="sell")
+        live["stop_price"] = str(live_stop) if live_stop else None
+        mock_alpaca_client.get_order_history.return_value = [live]
+        mock_alpaca_client.cancel_order.return_value = True
+
+        sell_od = _make_order_dict(order_id="sell-oid",     side="sell")
+        stop_od = _make_order_dict(order_id="new-stop-oid", side="sell")
+        mock_alpaca_client.submit_order.side_effect = [sell_od, stop_od]
+
+        sig = _make_signal(
+            position_size_pct=0.20, entry_price=100.0, stop_loss=strategy_stop,
+        )
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.LimitOrderRequest", MagicMock()), \
+             patch("broker.order_executor.MarketOrderRequest", MagicMock()), \
+             patch("broker.order_executor.StopOrderRequest", MagicMock()), \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            order_executor.execute_signal(
+                signal            = sig,
+                current_prices    = {"SPY": price},
+                current_positions = {"SPY": 10_000.0},
+                portfolio_nav     = 10_000.0,
+            )
+
+        calls = mock_alpaca_client.submit_order.call_args_list
+        return calls[1] if len(calls) > 1 else None
+
+    def test_trim_keeps_the_ratcheted_stop(
+        self, order_executor, mock_alpaca_client
+    ):
+        """The climbed trail must survive the trim that cancels it."""
+        with patch.object(
+            order_executor, "_submit_stop_order", wraps=order_executor._submit_stop_order
+        ) as spy:
+            self._trim_with_live_stop(
+                order_executor, mock_alpaca_client,
+                live_stop=97.5,      # where the trail had ratcheted to
+                strategy_stop=95.0,  # EMA50-anchored, far below
+            )
+
+        assert spy.called, "Remainder was left without any stop"
+        assert spy.call_args.kwargs["stop_price"] == pytest.approx(97.5), (
+            "Trim handed back the trailing stop: re-protected at the strategy "
+            "stop instead of the ratcheted one"
+        )
+
+    def test_trim_uses_the_strategy_stop_when_it_is_the_tighter_one(
+        self, order_executor, mock_alpaca_client
+    ):
+        """The ratchet takes the higher stop — it does not always win."""
+        with patch.object(
+            order_executor, "_submit_stop_order", wraps=order_executor._submit_stop_order
+        ) as spy:
+            self._trim_with_live_stop(
+                order_executor, mock_alpaca_client,
+                live_stop=93.0, strategy_stop=96.0,
+            )
+
+        assert spy.call_args.kwargs["stop_price"] == pytest.approx(96.0)
+
+    def test_trim_reprotects_even_without_a_strategy_stop(
+        self, order_executor, mock_alpaca_client
+    ):
+        """No strategy stop used to mean no stop at all — shares left naked."""
+        with patch.object(
+            order_executor, "_submit_stop_order", wraps=order_executor._submit_stop_order
+        ) as spy:
+            self._trim_with_live_stop(
+                order_executor, mock_alpaca_client,
+                live_stop=97.5, strategy_stop=None,
+            )
+
+        assert spy.called, "Remainder left unprotected although a stop existed"
+        assert spy.call_args.kwargs["stop_price"] == pytest.approx(97.5)
+
+    def test_trim_refuses_a_stop_at_or_above_the_current_price(
+        self, order_executor, mock_alpaca_client
+    ):
+        """A sell stop above market fires on submission — a trim is not an exit."""
+        with patch.object(
+            order_executor, "_submit_stop_order", wraps=order_executor._submit_stop_order
+        ) as spy:
+            self._trim_with_live_stop(
+                order_executor, mock_alpaca_client,
+                live_stop=101.0, strategy_stop=95.0, price=100.0,
+            )
+
+        assert spy.call_args.kwargs["stop_price"] == pytest.approx(95.0), (
+            "Must fall back to the strategy stop, not submit one above market"
+        )
+
+    def test_reprotect_stop_reports_nothing_valid(self, order_executor):
+        """Neither stop usable → 0.0, and the caller submits nothing."""
+        assert order_executor._reprotect_stop(
+            "SPY", signal_stop=None, prev_stop=0.0, price=100.0,
+        ) == 0.0
+
     def test_full_close_does_not_reprotect(
         self, order_executor, mock_alpaca_client
     ):
