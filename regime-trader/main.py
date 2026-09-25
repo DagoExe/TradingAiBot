@@ -670,6 +670,9 @@ class LiveTrader:
         else:
             self._api_healthy    = True
             self._api_latency_ms = (time.monotonic() - started) * 1000.0
+            # The sync is where the tracker learns the account's equity, so
+            # it is also where the baselines it derives from it change.
+            self._sync_equity_baselines()
 
         self._check_fill_stream()
         self._sync_stop_prices()
@@ -1223,6 +1226,9 @@ class LiveTrader:
         for ev in (snap.get("recent_events") or []):
             if isinstance(ev, dict):
                 self._recent_events.append(ev)
+        # Baselines to work from until PositionTracker has asked the broker
+        # for the account's equity and seeded its own — see
+        # _sync_equity_baselines(), which takes over from the first sync on.
         self._daily_open_equity  = float(snap.get("daily_open_equity",  0.0))
         self._weekly_open_equity = float(snap.get("weekly_open_equity", 0.0))
         self._peak_equity        = float(snap.get("peak_equity",        0.0))
@@ -1980,6 +1986,8 @@ class LiveTrader:
             if new_week:
                 self.position_tracker.reset_weekly_pnl()
                 self.risk_manager.reset_weekly_counters(bar_ts)
+            # The rollover just moved the baselines the snapshot publishes.
+            self._sync_equity_baselines()
         except Exception as exc:
             logger.error("Session counter rollover failed: %s", exc)
         logger.info(
@@ -2453,6 +2461,37 @@ class LiveTrader:
             **limits,
         }
 
+    def _sync_equity_baselines(self) -> None:
+        """
+        Mirror PositionTracker's equity baselines into this object's copies.
+
+        The tracker owns these three numbers: it seeds them from the broker's
+        own account equity on the first sync, rolls the daily and weekly ones
+        at the session boundary, and build_portfolio_state() feeds the
+        CircuitBreaker from them.  LiveTrader kept its own copies, published
+        them in the snapshot and used them as the fallback in
+        _drawdown_block() — but nothing ever assigned them.  So the snapshot
+        reported ``0.0`` for all three (it still did after a 100k session with
+        a real peak), and the ``> 0`` guards in the fallback could never fire:
+        the drawdowns came back 0.0, which reads as "nothing wrong", at the
+        one moment it is certainly not true — build_portfolio_state() having
+        just raised is precisely why the fallback is being used.
+
+        Only a positive value overwrites, so a baseline restored from the
+        snapshot survives until the tracker has actually seeded its own on
+        the first sync.
+        """
+        tracker = getattr(self, "position_tracker", None)
+        if tracker is None:
+            return
+        for attr in ("_daily_open_equity", "_weekly_open_equity", "_peak_equity"):
+            try:
+                value = float(getattr(tracker, attr, 0.0) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                setattr(self, attr, value)
+
     def _positions_detail(self, metrics) -> List[dict]:
         """Per-position rows for the web dashboard (prices, stop, weight).
 
@@ -2538,6 +2577,10 @@ class LiveTrader:
         )
 
     def _save_snapshot_now(self) -> None:
+        # Publish the baselines as they are now, not as they were at startup:
+        # every other path that changes them is on a timer, and the snapshot
+        # is also written from the CLI, where no timer has ever run.
+        self._sync_equity_baselines()
         metrics = None
         try:
             metrics = self.position_tracker.get_metrics() if self.position_tracker else None

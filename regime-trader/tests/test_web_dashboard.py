@@ -1040,6 +1040,70 @@ class TestSnapshotRoundTrip:
         assert s.mode_label == "DRY-RUN"
         assert s.paper_mode is True
 
+    def test_the_snapshot_publishes_the_real_equity_baselines(self, trader):
+        """
+        WD-33: daily/weekly/peak open equity were 0.0 in every snapshot.
+
+        PositionTracker owns them — it seeds them from the broker's own
+        account equity and the CircuitBreaker is evaluated against them —
+        but LiveTrader's copies, which are what the snapshot publishes, were
+        assigned at startup and never again.
+        """
+        bot, snap_path = trader.bot, trader.snap
+        bot.position_tracker._daily_open_equity  = 100_500.0
+        bot.position_tracker._weekly_open_equity = 99_000.0
+        bot.position_tracker._peak_equity        = 103_250.0
+
+        bot._save_snapshot_now()
+        snap = json.loads(snap_path.read_text(encoding="utf-8"))
+
+        assert snap["daily_open_equity"]  == pytest.approx(100_500.0)
+        assert snap["weekly_open_equity"] == pytest.approx(99_000.0)
+        assert snap["peak_equity"]        == pytest.approx(103_250.0)
+
+    def test_a_tracker_with_no_baselines_yet_keeps_the_recovered_ones(self, trader):
+        """
+        WD-33b: before the first sync the tracker's baselines are all 0.0.
+
+        Mirroring them wholesale would throw away what the snapshot restored
+        and publish zeros again — the very state being fixed — so only a
+        positive value overwrites.
+        """
+        bot, snap_path = trader.bot, trader.snap
+        bot.position_tracker._daily_open_equity = 0.0   # not synced yet
+        bot._daily_open_equity = 101_000.0              # from the snapshot
+
+        bot._save_snapshot_now()
+        snap = json.loads(snap_path.read_text(encoding="utf-8"))
+        assert snap["daily_open_equity"] == pytest.approx(101_000.0)
+
+    def test_the_drawdown_fallback_can_finally_fire(self, trader):
+        """
+        WD-33c: the fallback in _drawdown_block() was unreachable.
+
+        Its guards are ``if self._daily_open_equity > 0``, and the baselines
+        were always 0.0, so a raising build_portfolio_state() produced three
+        0.0% drawdowns — "all fine" — exactly when the number the breaker
+        itself uses had just become unavailable.
+        """
+        bot = trader.bot
+        bot.position_tracker._daily_open_equity  = 100_000.0
+        bot.position_tracker._weekly_open_equity = 100_000.0
+        bot.position_tracker._peak_equity        = 100_000.0
+        bot._sync_equity_baselines()
+
+        def _boom(*_a, **_kw):
+            raise RuntimeError("broker connection lost")
+
+        bot.position_tracker.build_portfolio_state = _boom
+
+        dd = bot._drawdown_block(98_000.0)
+        assert dd["daily_pct"]  == pytest.approx(-0.02)
+        assert dd["weekly_pct"] == pytest.approx(-0.02)
+        assert dd["peak_pct"]   == pytest.approx(-0.02)
+        # Limits still come from config, not from the failed call.
+        assert dd["daily_limit_pct"] == pytest.approx(0.03)
+
     def test_snapshot_survives_a_broken_position_tracker(self, trader):
         """WD-26: monitoring must never be the thing that stops the bot."""
         bot, snap_path = trader.bot, trader.snap
