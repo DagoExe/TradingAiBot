@@ -88,6 +88,17 @@ _IDLE_DASHBOARD_REFRESH = 300.0  # seconds between panel repaints while no bar
                                  # into the log stream, so this trades frame
                                  # rate for readable logs: two repaints still
                                  # fall inside the 900 s staleness window.
+_BASELINE_HALT_MARGIN = 0.001    # how much room under a halt threshold a
+                                 # RESTORED equity baseline must leave.  Every
+                                 # HALT level closes all positions, and a
+                                 # baseline read from a snapshot has been
+                                 # verified against nothing: at startup it is
+                                 # the one number able to liquidate the book
+                                 # before a single bar is processed.  Clamped
+                                 # this far short, a restart can re-arm the
+                                 # breaker but never fire it by itself — a
+                                 # drawdown that goes on after the restart
+                                 # still does.
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1239,9 +1250,103 @@ class LiveTrader:
                 self._last_train_date = datetime.date.fromisoformat(rd)
             except ValueError:
                 pass
+        self._restore_tracker_baselines(snap)
         logger.info(
             "Recovered snapshot: regime=%s  daily_trades=%d  peak_equity=%.2f",
             self._last_regime_name, self._daily_trades, self._peak_equity,
+        )
+
+    def _restore_tracker_baselines(self, snap: dict) -> None:
+        """
+        Give PositionTracker back the equity baselines it had before the restart.
+
+        sync() seeds all three from the broker's account equity whenever they
+        are still 0.0 — which is every process start — so a restart silently
+        rebased the denominators the CircuitBreaker measures against: a
+        drawdown in progress read as 0 from the restart on, and the real peak
+        was forgotten.  The tell was in plain sight in every snapshot written
+        after a restart: all three baselines identical and equal to that
+        moment's equity.
+
+        Three rules decide what may come back:
+
+        * the daily baseline only for a restart on the same trading date —
+          yesterday's open is not today's;
+        * the weekly one only inside the same ISO week, for the same reason;
+        * the peak always, because that is what "drawdown from peak" means.
+
+        Each is then clamped to leave ``_BASELINE_HALT_MARGIN`` under its own
+        halt threshold.  Every HALT level closes all positions, so an
+        unverified number from a file must not be able to liquidate the book
+        at startup; it may bring the breaker right up to the line, and the
+        next bar that continues the drawdown fires it for real.
+        """
+        tracker = getattr(self, "position_tracker", None)
+        if tracker is None or not hasattr(tracker, "restore_baselines"):
+            return
+        equity = float(getattr(tracker, "_equity", 0.0) or 0.0)
+        if equity <= 0:
+            logger.warning(
+                "Equity baselines not restored: broker equity unknown "
+                "(the tracker has not synced)."
+            )
+            return
+
+        snap_date = None
+        try:
+            snap_date = datetime.date.fromisoformat(str(snap.get("trading_date")))
+        except (TypeError, ValueError):
+            pass
+        today = datetime.date.today()
+        risk  = self._risk_cfg if isinstance(getattr(self, "_risk_cfg", None), dict) else {}
+
+        plan = {
+            "daily": (
+                snap.get("daily_open_equity"),
+                snap_date == today,
+                float(risk.get("daily_dd_halt", 0.03)),
+            ),
+            "weekly": (
+                snap.get("weekly_open_equity"),
+                bool(snap_date) and snap_date.isocalendar()[:2] == today.isocalendar()[:2],
+                float(risk.get("weekly_dd_halt", 0.07)),
+            ),
+            "peak": (
+                snap.get("peak_equity"),
+                True,
+                float(risk.get("max_dd_from_peak", 0.10)),
+            ),
+        }
+
+        restored: Dict[str, float] = {}
+        for name, (raw, applies, halt) in plan.items():
+            try:
+                value = float(raw or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if value <= 0 or not applies:
+                continue
+            cap = equity / max(1e-9, 1.0 - max(0.0, halt - _BASELINE_HALT_MARGIN))
+            if value > cap:
+                logger.warning(
+                    "Restored %s baseline %.2f would put the breaker at or past "
+                    "its %.1f%% halt on a snapshot alone — clamped to %.2f.",
+                    name, value, halt * 100, cap,
+                )
+                value = cap
+            restored[name] = value
+
+        if not restored:
+            return
+        try:
+            tracker.restore_baselines(**restored)
+        except Exception as exc:
+            logger.error("Restoring equity baselines failed: %s", exc)
+            return
+        self._sync_equity_baselines()
+        logger.info(
+            "Equity baselines restored from snapshot: %s (broker equity %.2f).",
+            ", ".join(f"{k}={v:.2f}" for k, v in sorted(restored.items())), equity,
         )
 
     def _backfill_buffers(self) -> None:

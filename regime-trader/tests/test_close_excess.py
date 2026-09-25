@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import collections
 import datetime
+import types
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -443,6 +444,185 @@ class TestEventFeedSurvivesARestart:
         trader._recover_snapshot()
 
         assert len(trader._recent_events) == 1
+
+
+class TestEquityBaselinesSurviveARestart:
+    """The denominators the CircuitBreaker is measured against.
+
+    PositionTracker.sync() seeds daily/weekly/peak open equity from the
+    broker's account equity whenever they are still 0.0 — every process
+    start — so a restart used to rebase all three onto that moment's equity:
+    a drawdown in progress read as 0 from the restart on, and the peak the
+    HALT_ALL breaker measures from was forgotten.  The tell was in every
+    snapshot written after a restart: three identical baselines.
+
+    Restoring them makes a halt reachable at startup, and every HALT level
+    closes all positions, so what may come back is deliberately narrow.
+    """
+
+    RISK = {"daily_dd_halt": 0.03, "weekly_dd_halt": 0.07, "max_dd_from_peak": 0.10}
+
+    def _tracker(self, equity: float):
+        from broker.position_tracker import PositionTracker
+        pt = PositionTracker(MagicMock(), config={})
+        # What sync() leaves behind on a fresh process: everything rebased
+        # onto the equity it just read.
+        pt._equity = pt._cash = equity
+        pt._daily_open_equity = pt._weekly_open_equity = pt._peak_equity = equity
+        return pt
+
+    def _trader(self, equity: float = 100_000.0):
+        trader = object.__new__(main.LiveTrader)
+        trader.dry_run = False
+        trader._daily_trades = 0
+        trader._dry_realised_today = 0.0
+        trader._realised_before_restart = 0.0
+        trader._recent_events = collections.deque(maxlen=50)
+        trader._regime_history = []
+        trader._risk_cfg = dict(self.RISK)
+        trader.position_tracker = self._tracker(equity)
+        return trader
+
+    @staticmethod
+    def _snap(date_, **over):
+        snap = {
+            "trading_date":       str(date_),
+            "daily_open_equity":  101_000.0,
+            "weekly_open_equity": 102_000.0,
+            "peak_equity":        103_000.0,
+        }
+        snap.update(over)
+        return snap
+
+    def test_a_same_day_restart_gets_all_three_back(self, monkeypatch):
+        today = datetime.date.today()
+        monkeypatch.setattr(main, "_load_snapshot", lambda: self._snap(today))
+        trader = self._trader()
+
+        trader._recover_snapshot()
+
+        pt = trader.position_tracker
+        assert pt._daily_open_equity  == pytest.approx(101_000.0)
+        assert pt._weekly_open_equity == pytest.approx(102_000.0)
+        assert pt._peak_equity        == pytest.approx(103_000.0)
+        # …and LiveTrader's own copies, which the snapshot publishes.
+        assert trader._peak_equity    == pytest.approx(103_000.0)
+
+    def test_yesterdays_daily_open_is_not_todays(self, monkeypatch):
+        """A new session date opens at today's equity, not at yesterday's."""
+        today     = datetime.date.today()
+        yesterday = today - datetime.timedelta(days=1)
+        same_week = yesterday.isocalendar()[:2] == today.isocalendar()[:2]
+        monkeypatch.setattr(main, "_load_snapshot", lambda: self._snap(yesterday))
+        trader = self._trader()
+
+        trader._recover_snapshot()
+
+        pt = trader.position_tracker
+        assert pt._daily_open_equity == pytest.approx(100_000.0)   # left alone
+        assert pt._peak_equity       == pytest.approx(103_000.0)   # always carries
+        assert pt._weekly_open_equity == pytest.approx(
+            102_000.0 if same_week else 100_000.0
+        )
+
+    def test_a_snapshot_from_last_week_keeps_only_the_peak(self, monkeypatch):
+        today = datetime.date.today()
+        monkeypatch.setattr(
+            main, "_load_snapshot", lambda: self._snap(today - datetime.timedelta(days=9))
+        )
+        trader = self._trader()
+
+        trader._recover_snapshot()
+
+        pt = trader.position_tracker
+        assert pt._daily_open_equity  == pytest.approx(100_000.0)
+        assert pt._weekly_open_equity == pytest.approx(100_000.0)
+        assert pt._peak_equity        == pytest.approx(103_000.0)
+
+    def test_a_snapshot_alone_cannot_liquidate_the_book(self, monkeypatch, caplog):
+        """
+        The reason the clamp exists.
+
+        A peak of 120k against 100k of equity is a 16.7% drawdown — past the
+        10% HALT_ALL limit, which closes every position and writes the lock
+        file.  At startup that number has been verified against nothing, so
+        it is allowed to bring the breaker to the line and no further.
+        """
+        today = datetime.date.today()
+        monkeypatch.setattr(
+            main, "_load_snapshot",
+            lambda: self._snap(today, peak_equity=120_000.0),
+        )
+        trader = self._trader(equity=100_000.0)
+
+        with caplog.at_level("WARNING"):
+            trader._recover_snapshot()
+
+        peak = trader.position_tracker._peak_equity
+        assert peak < 120_000.0
+        assert "clamped" in caplog.text
+        # The implied drawdown stops just short of the 10% halt…
+        implied = (100_000.0 - peak) / peak
+        assert implied == pytest.approx(-(0.10 - main._BASELINE_HALT_MARGIN), abs=1e-9)
+        assert implied > -0.10
+        # …so a breaker fed this state does not halt on the restart alone.
+        from core.risk_manager import CircuitBreakerLevel, CircuitBreaker
+        cb = CircuitBreaker(dict(self.RISK))
+        assert cb.check(
+            types.SimpleNamespace(daily_pnl=0.0, weekly_pnl=0.0,
+                                  drawdown_from_peak=implied)
+        ) is not CircuitBreakerLevel.HALT_ALL
+
+    def test_the_drawdown_that_continues_still_halts(self, monkeypatch):
+        """Clamping arms the breaker; it does not disarm it."""
+        today = datetime.date.today()
+        monkeypatch.setattr(
+            main, "_load_snapshot",
+            lambda: self._snap(today, peak_equity=120_000.0),
+        )
+        trader = self._trader(equity=100_000.0)
+        trader._recover_snapshot()
+
+        peak = trader.position_tracker._peak_equity
+        from core.risk_manager import CircuitBreakerLevel, CircuitBreaker
+        cb = CircuitBreaker(dict(self.RISK))
+        # One more percent of equity after the restart, and it fires.
+        worse = (99_000.0 - peak) / peak
+        assert cb.check(
+            types.SimpleNamespace(daily_pnl=0.0, weekly_pnl=0.0,
+                                  drawdown_from_peak=worse)
+        ) is CircuitBreakerLevel.HALT_ALL
+
+    def test_zeros_from_an_older_snapshot_change_nothing(self, monkeypatch):
+        """Every snapshot written before 25/09 carries 0.0 for all three."""
+        today = datetime.date.today()
+        monkeypatch.setattr(
+            main, "_load_snapshot",
+            lambda: self._snap(today, daily_open_equity=0.0,
+                               weekly_open_equity=0.0, peak_equity=0.0),
+        )
+        trader = self._trader()
+
+        trader._recover_snapshot()
+
+        pt = trader.position_tracker
+        assert pt._daily_open_equity  == pytest.approx(100_000.0)
+        assert pt._weekly_open_equity == pytest.approx(100_000.0)
+        assert pt._peak_equity        == pytest.approx(100_000.0)
+
+    def test_nothing_is_restored_before_the_first_sync(self, monkeypatch, caplog):
+        """With no broker equity there is nothing to sanity-check against."""
+        today = datetime.date.today()
+        monkeypatch.setattr(main, "_load_snapshot", lambda: self._snap(today))
+        trader = self._trader()
+        trader.position_tracker._equity = 0.0
+        trader.position_tracker._daily_open_equity = 0.0
+
+        with caplog.at_level("WARNING"):
+            trader._recover_snapshot()
+
+        assert trader.position_tracker._daily_open_equity == 0.0
+        assert "equity unknown" in caplog.text
 
 
 class TestProfitLockingTrail:

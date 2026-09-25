@@ -465,6 +465,41 @@ class PositionTracker:
                 for pos in self._positions.values():
                     pos.holding_bars += 1
 
+    def restore_baselines(
+        self,
+        daily:  Optional[float] = None,
+        weekly: Optional[float] = None,
+        peak:   Optional[float] = None,
+    ) -> None:
+        """
+        Adopt equity baselines recovered from a previous run of this session.
+
+        sync() seeds all three from the broker's account equity whenever they
+        are still 0.0, which is every process start, so without this a restart
+        rebases the denominators the CircuitBreaker is evaluated against —
+        silently, because the drawdowns that come out are small and plausible.
+
+        This tracker does not decide *whether* a recovered baseline still
+        applies: a daily open from yesterday is not today's, and a number read
+        out of a file deserves a sanity check before it reaches a breaker that
+        closes positions.  Both judgements belong to the caller
+        (``LiveTrader._restore_tracker_baselines``); all that happens here is
+        the assignment, under the lock, ignoring anything not positive.
+
+        Parameters
+        ----------
+        daily  : float | None   NAV at today's open.
+        weekly : float | None   NAV at the start of this ISO week.
+        peak   : float | None   Highest broker-confirmed NAV of the session.
+        """
+        with self._lock:
+            if daily and daily > 0:
+                self._daily_open_equity  = float(daily)
+            if weekly and weekly > 0:
+                self._weekly_open_equity = float(weekly)
+            if peak and peak > 0:
+                self._peak_equity        = float(peak)
+
     def reset_daily_pnl(self) -> None:
         """Reset realised P&L and daily open equity at market open."""
         with self._lock:
