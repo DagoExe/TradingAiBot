@@ -494,6 +494,9 @@ class LiveTrader:
         # measured on this, not on the bar's own timestamp (a daily bar is
         # stamped at the start of its trading day).
         self._last_bar_received_at: Optional[pd.Timestamp] = None
+        # When the current regular session started, as observed by the feed
+        # watchdog.  Staleness is counted from this, never from before it.
+        self._market_open_since: Optional[pd.Timestamp] = None
 
         # Last time PositionTracker.sync() ran. Fills normally arrive via the
         # TradingStream WebSocket (subscribe_fills), updating state instantly —
@@ -2039,7 +2042,8 @@ class LiveTrader:
         unchanged daily bar and drops it as a duplicate), so the gap would grow
         overnight and latch the flag on a feed that is perfectly healthy.  This
         matches the web dashboard's ``/healthz``, which uses the same
-        market-hours gate.
+        market-hours gate.  For the same reason the gap is measured from the
+        later of the last bar and the start of the session being judged.
 
         The flag is informational: stop-losses live broker-side, and signal
         generation resumes automatically with the next processed bar.
@@ -2047,13 +2051,23 @@ class LiveTrader:
         if self._last_bar_received_at is None:
             return
         if not _is_market_hours():
+            self._market_open_since = None
             return
+        now = pd.Timestamp.now(tz="UTC")
+        if self._market_open_since is None:
+            self._market_open_since = now
         # 1Day bars arrive from the 5-minute REST poller → tolerate 3 missed
         # polls before declaring the feed stale; intraday keeps 5 minutes.
         stale_after = (
             900.0 if self._broker_cfg.get("timeframe", "1Day") == "1Day" else 300.0
         )
-        gap = (pd.Timestamp.now(tz="UTC") - self._last_bar_received_at).total_seconds()
+        # Count only the part of the gap that falls inside the session.  The
+        # hours the market was shut are the very hours this method already
+        # refuses to judge, so carrying them into the first seconds of the
+        # session produced one bogus warning every single morning ("no bar
+        # received for 62796 s", logged at 13:30:00 UTC on four consecutive
+        # days) — before the poller could possibly have delivered anything.
+        gap = (now - max(self._last_bar_received_at, self._market_open_since)).total_seconds()
         if gap > stale_after and self._feed_healthy:
             logger.warning(
                 "Bar feed stale — no bar received for %.0f s (threshold %.0f s); "

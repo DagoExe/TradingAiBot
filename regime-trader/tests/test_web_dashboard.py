@@ -1191,10 +1191,18 @@ class TestFeedHealth:
         )
 
     @staticmethod
-    def _age(bot, seconds):
+    def _age(bot, seconds, session_age=None):
+        """Last bar ``seconds`` ago, in a session open ``session_age`` ago.
+
+        ``session_age`` defaults to the same age as the bar, i.e. a session
+        that has been running at least as long as the silence — otherwise the
+        gap is clamped to the session and there is nothing to report yet.
+        """
         import pandas as pd
-        bot._last_bar_received_at = pd.Timestamp.now(tz="UTC") - pd.Timedelta(
-            seconds=seconds
+        now = pd.Timestamp.now(tz="UTC")
+        bot._last_bar_received_at = now - pd.Timedelta(seconds=seconds)
+        bot._market_open_since    = now - pd.Timedelta(
+            seconds=seconds if session_age is None else session_age
         )
 
     def test_stale_during_market_hours_warns(self, bot, monkeypatch, caplog):
@@ -1223,6 +1231,50 @@ class TestFeedHealth:
             bot._check_feed_health()
         assert bot._feed_healthy is True
         assert "Bar feed stale" not in caplog.text
+
+    def test_the_overnight_gap_is_not_the_feeds_fault(self, bot, monkeypatch, caplog):
+        """
+        WD-32b: the first seconds of a session must not report the night.
+
+        The gap out of hours is the one this check refuses to judge, but it
+        was carried into the session and compared against the threshold the
+        instant the market opened — one "no bar received for 62796 s" every
+        morning at 13:30:00 UTC, before the 5-minute poller could possibly
+        have delivered anything.
+        """
+        import main as main_mod
+        monkeypatch.setattr(main_mod, "_is_market_hours", lambda: True)
+        # 17 h since the last bar (yesterday's close), session 1 s old.
+        self._age(bot, 62_796, session_age=1)
+
+        with caplog.at_level("WARNING"):
+            bot._check_feed_health()
+        assert bot._feed_healthy is True
+        assert "Bar feed stale" not in caplog.text
+
+        # Still silent while it is merely warming up, and reporting again as
+        # soon as the silence is the session's own.
+        self._age(bot, 62_796, session_age=800)
+        bot._check_feed_health()
+        assert bot._feed_healthy is True
+
+        self._age(bot, 62_796, session_age=1000)
+        with caplog.at_level("WARNING"):
+            bot._check_feed_health()
+        assert bot._feed_healthy is False
+        assert "Bar feed stale" in caplog.text
+
+    def test_closing_bell_resets_the_session_clock(self, bot, monkeypatch):
+        """Out of hours the session marker is dropped, not carried to tomorrow."""
+        import main as main_mod
+        monkeypatch.setattr(main_mod, "_is_market_hours", lambda: True)
+        self._age(bot, 60, session_age=60)
+        bot._check_feed_health()
+        assert bot._market_open_since is not None
+
+        monkeypatch.setattr(main_mod, "_is_market_hours", lambda: False)
+        bot._check_feed_health()
+        assert bot._market_open_since is None
 
     def test_feed_recovers(self, bot, monkeypatch, caplog):
         """WD-33: a fresh bar inside market hours clears the flag."""
