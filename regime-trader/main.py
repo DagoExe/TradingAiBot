@@ -83,6 +83,11 @@ _DASHBOARD_POLL   = 3.0         # seconds between dashboard file-watch refreshes
 _POSITION_SYNC_INTERVAL = 60    # seconds between forced broker reconciliations
                                  # (backstop for a stalled fill WebSocket — see
                                  # PositionTracker's module docstring)
+_IDLE_DASHBOARD_REFRESH = 300.0  # seconds between panel repaints while no bar
+                                 # arrives.  Every repaint prints a full panel
+                                 # into the log stream, so this trades frame
+                                 # rate for readable logs: two repaints still
+                                 # fall inside the 900 s staleness window.
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -608,6 +613,13 @@ class LiveTrader:
             "dashboard_refresh_seconds", 5
         )
 
+        # Without a Rich Live context every refresh PRINTS a full panel into
+        # the log stream, so the idle repaint is deliberately slower than the
+        # configured refresh: it exists to keep the frame honest when no bar
+        # is arriving, not to animate it.
+        idle_refresh_secs = max(float(refresh_secs), _IDLE_DASHBOARD_REFRESH)
+        last_refresh      = 0.0
+
         while not self._shutdown.is_set():
             self._maybe_sync_positions()
 
@@ -616,6 +628,14 @@ class LiveTrader:
             except queue.Empty:
                 # No new bar — check feed health, update dashboard on timer
                 self._check_feed_health()
+                # The panel used to be redrawn from _process_bar() only, so a
+                # feed that went quiet froze it on its last frame: the one
+                # moment the "Data" indicator has something to say is the one
+                # moment nothing repainted it.
+                now = time.monotonic()
+                if now - last_refresh >= idle_refresh_secs:
+                    last_refresh = now
+                    self._refresh_dashboard()
                 continue
 
             try:
