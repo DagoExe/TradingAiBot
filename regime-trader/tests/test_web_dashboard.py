@@ -963,6 +963,22 @@ class TestSnapshotRoundTrip:
         assert [p.symbol for p in dash.state.positions] == \
             [p["symbol"] for p in payload["positions"]]
 
+        # …and the rest of the panel, not just the regime and the NAV: an
+        # attached terminal used to print 0.0% drawdowns and 0.00x leverage
+        # over a snapshot that carried real ones.
+        ds = dash.state
+        assert ds.regime_probability == pytest.approx(0.83)
+        assert ds.leverage           == pytest.approx(0.051)
+        assert ds.daily_pnl          == pytest.approx(100.0)
+        assert ds.cb_level           == payload["risk"]["cb_level"]
+        assert ds.mode_label         == payload["mode"]        # DRY-RUN, not LIVE
+        assert ds.paper_mode         is True
+        assert ds.daily_dd_pct       == pytest.approx(-0.012)
+        assert ds.weekly_dd_pct      == pytest.approx(-0.02)
+        assert ds.peak_dd_pct        == pytest.approx(-0.005)
+        assert ds.positions[0].price == pytest.approx(510.0)
+        assert ds.positions[0].stop  == pytest.approx(480.0)
+
         # One equity-curve point per save
         points = wd.read_history(hist_path)
         assert len(points) == 1
@@ -972,6 +988,57 @@ class TestSnapshotRoundTrip:
 
         bot._save_snapshot_now()
         assert len(wd.read_history(hist_path)) == 2
+
+    def test_console_panels_are_fed_the_same_numbers(self, trader, monkeypatch):
+        """
+        WD-27: the terminal panel's risk and system rows were never updated.
+
+        _refresh_dashboard() called update() and update_regime() only, so the
+        drawdown bars, the feed/API indicators, the model age and the leverage
+        stayed on their dataclass defaults for the life of the process: three
+        green "0.0%" drawdowns, a "Data: ✅" that survived a stale feed, and
+        "API: ✅ 0ms" for a latency nobody measured.  Worse, ``paper_mode`` was
+        fed ``dry_run``, so a paper session announced itself as "⚡ LIVE".
+        """
+        import pandas as pd
+        from monitoring.dashboard import Dashboard
+
+        bot = trader.bot
+        bot._feed_healthy    = False
+        bot._api_healthy     = True
+        bot._api_latency_ms  = 42.0
+        bot._last_train_date = datetime.date.today() - datetime.timedelta(days=3)
+        bot._last_bar_ts     = pd.Timestamp("2026-09-24 04:00:00+00:00")
+
+        dash = Dashboard(bot.config)
+        monkeypatch.setattr(dash, "render", lambda _state: None)
+        bot._dashboard = dash
+
+        bot._refresh_dashboard()
+        s = dash.state
+
+        # Portfolio row
+        assert s.daily_pnl     == pytest.approx(100.0)
+        assert s.daily_pnl_pct == pytest.approx(0.1)     # percent, not fraction
+        assert s.leverage      == pytest.approx(0.051)
+
+        # Risk row — the same numbers the snapshot publishes
+        assert s.daily_dd_pct       == pytest.approx(-0.012)
+        assert s.weekly_dd_pct      == pytest.approx(-0.02)
+        assert s.peak_dd_pct        == pytest.approx(-0.005)
+        assert s.daily_dd_limit_pct == pytest.approx(0.03)
+        assert s.cb_level           == "REDUCE_DAILY"
+
+        # System row
+        assert s.data_ok        is False
+        assert s.api_ok         is True
+        assert s.api_latency_ms == pytest.approx(42.0)
+        assert s.hmm_age_days   == pytest.approx(3.0)
+        assert s.last_bar_time  == "2026-09-24 04:00:00+00:00"
+
+        # Mode: a dry run is never announced as live money
+        assert s.mode_label == "DRY-RUN"
+        assert s.paper_mode is True
 
     def test_snapshot_survives_a_broken_position_tracker(self, trader):
         """WD-26: monitoring must never be the thing that stops the bot."""

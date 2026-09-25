@@ -130,6 +130,10 @@ class DashboardState:
     api_latency_ms:  float = 0.0
     hmm_age_days:    float = 0.0
     paper_mode:      bool  = True
+    # DRY-RUN / PAPER / LIVE as the trader itself labels it.  ``paper_mode``
+    # is a two-way flag and cannot tell a dry run from a paper account, which
+    # is how a paper session came to be announced as "⚡ LIVE".
+    mode_label:      Optional[str] = None
     session_start:   datetime.datetime = field(
         default_factory=utcnow
     )
@@ -240,12 +244,16 @@ class Dashboard:
 
     def update(
         self,
-        regime:    Optional[str]           = None,
-        nav:       Optional[float]         = None,
-        positions: Optional[dict]          = None,
-        cb_level:  Optional[str]           = None,
-        bar_count: int                     = 0,
-        dry_run:   bool                    = False,
+        regime:        Optional[str]   = None,
+        nav:           Optional[float] = None,
+        positions:     Optional[dict]  = None,
+        cb_level:      Optional[str]   = None,
+        bar_count:     int             = 0,
+        daily_pnl:     Optional[float] = None,
+        daily_pnl_pct: Optional[float] = None,
+        leverage:      Optional[float] = None,
+        mode_label:    Optional[str]   = None,
+        dry_run:       Optional[bool]  = None,
         **kwargs,
     ) -> None:
         """
@@ -255,15 +263,30 @@ class Dashboard:
         from them.  For richer updates pass a full ``DashboardState`` to
         :meth:`render`.
 
+        Every panel field the caller can fill is named here.  It used to
+        collect the rest in ``**kwargs`` and drop them, so a caller passing
+        ``leverage=`` got a silent no-op and the panel kept printing the
+        dataclass default; unknown kwargs are now logged instead of vanishing.
+
         Parameters
         ----------
-        regime    : str           Current HMM regime label.
-        nav       : float         Current portfolio NAV.
-        positions : dict[str, …]  position_tracker.Position objects keyed by symbol.
-        cb_level  : str           CircuitBreakerLevel value string.
-        bar_count : int           Bars processed this session.
-        dry_run   : bool          Paper / dry-run mode indicator.
+        regime        : str           Current HMM regime label.
+        nav           : float         Current portfolio NAV.
+        positions     : dict[str, …]  position_tracker.Position objects keyed by symbol.
+        cb_level      : str           CircuitBreakerLevel value string.
+        bar_count     : int           Bars processed this session.
+        daily_pnl     : float         P&L for the session, in currency.
+        daily_pnl_pct : float         The same as a PERCENTAGE (1.5 → 1.5%).
+        leverage      : float         Gross exposure / NAV.
+        mode_label    : str           "DRY-RUN" | "PAPER" | "LIVE".
+        dry_run       : bool          Legacy flag, kept for older callers.
         """
+        if kwargs:
+            logger.debug(
+                "Dashboard.update: ignoring unknown field(s) %s",
+                ", ".join(sorted(kwargs)),
+            )
+
         with self._lock:
             s = self._state
 
@@ -273,8 +296,18 @@ class Dashboard:
             s.equity = float(nav)
         if cb_level is not None:
             s.cb_level = str(cb_level)
-        s.bar_count  = bar_count
-        s.paper_mode = dry_run
+        if daily_pnl is not None:
+            s.daily_pnl = float(daily_pnl)
+        if daily_pnl_pct is not None:
+            s.daily_pnl_pct = float(daily_pnl_pct)
+        if leverage is not None:
+            s.leverage = float(leverage)
+        if mode_label:
+            s.mode_label = str(mode_label).upper()
+            s.paper_mode = s.mode_label != "LIVE"
+        elif dry_run is not None:
+            s.paper_mode = bool(dry_run)
+        s.bar_count = bar_count
 
         # Build PositionRow list from tracker Position objects
         if positions is not None:
@@ -366,17 +399,26 @@ class Dashboard:
         api_ok:         bool  = True,
         api_latency_ms: float = 0.0,
         hmm_age_days:   float = 0.0,
-        paper_mode:     bool  = True,
-        last_bar_time:  Optional[str] = None,
+        paper_mode:     Optional[bool] = None,
+        mode_label:     Optional[str]  = None,
+        last_bar_time:  Optional[str]  = None,
     ) -> None:
-        """Update SYSTEM panel fields."""
+        """Update SYSTEM panel fields.
+
+        ``mode_label`` is preferred over ``paper_mode``: it carries DRY-RUN as
+        its own state instead of collapsing it onto one of the other two.
+        """
         with self._lock:
             s = self._state
             s.data_ok        = data_ok
             s.api_ok         = api_ok
             s.api_latency_ms = api_latency_ms
             s.hmm_age_days   = hmm_age_days
-            s.paper_mode     = paper_mode
+            if mode_label:
+                s.mode_label = str(mode_label).upper()
+                s.paper_mode = s.mode_label != "LIVE"
+            elif paper_mode is not None:
+                s.paper_mode = bool(paper_mode)
             if last_bar_time:
                 s.last_bar_time = last_bar_time
 
@@ -384,21 +426,75 @@ class Dashboard:
         """
         Build a ``DashboardState`` from a ``state_snapshot.json`` dict and
         render.  Used by ``--dashboard`` polling mode.
-        """
-        # paper_mode: prefer config setting; fall back to NOT being a dry-run
-        # (dry_run=false means it was a live/paper session, not a test run)
-        cfg_paper = bool(self.config.get("broker", {}).get("paper_trading", True))
-        s = DashboardState(
-            regime_name  = snap.get("current_regime", "—") or "—",
-            equity       = float(snap.get("total_nav", 0.0) or 0.0),
-            paper_mode   = cfg_paper,
-            bar_count    = 0,
-            last_updated = utcnow(),
-        )
-        # Reconstruct positions from list of symbols (no price data in snapshot)
-        for sym in snap.get("open_positions", []):
-            s.positions.append(PositionRow(symbol=sym))
 
+        The snapshot carries every panel's numbers, so all of them are read
+        here.  Taking only the regime and the NAV left the attached terminal
+        showing three green 0.0% drawdowns and a zero leverage next to a book
+        that had neither — defaults are indistinguishable from measurements
+        once they are on screen.
+        """
+        def _f(key: str, default: float = 0.0) -> float:
+            try:
+                return float(snap.get(key, default) or default)
+            except (TypeError, ValueError):
+                return default
+
+        # mode: the trader's own label; older snapshots only have the
+        # config's paper_trading flag to go on.
+        cfg_paper = bool(self.config.get("broker", {}).get("paper_trading", True))
+        mode      = str(snap.get("mode") or "").upper() or None
+        dd        = snap.get("drawdowns") or {}
+        nav       = _f("total_nav")
+        pnl       = _f("pnl_today")
+
+        s = DashboardState(
+            regime_name           = snap.get("current_regime", "—") or "—",
+            regime_probability    = _f("regime_prob"),
+            regime_stability_bars = int(_f("regime_stability_bars")),
+            regime_flicker_count  = int(_f("regime_flicker_count")),
+            regime_flicker_window = int(_f("regime_flicker_window", 20)),
+            equity                = nav,
+            daily_pnl             = pnl,
+            daily_pnl_pct         = (pnl / nav * 100.0) if nav > 1 else 0.0,
+            leverage              = _f("leverage"),
+            cb_level              = str(snap.get("cb_level") or "NONE"),
+            paper_mode            = (mode != "LIVE") if mode else cfg_paper,
+            mode_label            = mode,
+            bar_count             = int(_f("bar_count")),
+            last_bar_time         = snap.get("last_bar_time") or None,
+            last_updated          = utcnow(),
+        )
+        if dd:
+            s.daily_dd_pct        = float(dd.get("daily_pct",        0.0) or 0.0)
+            s.daily_dd_limit_pct  = float(dd.get("daily_limit_pct",  0.03) or 0.03)
+            s.weekly_dd_pct       = float(dd.get("weekly_pct",       0.0) or 0.0)
+            s.weekly_dd_limit_pct = float(dd.get("weekly_limit_pct", 0.07) or 0.07)
+            s.peak_dd_pct         = float(dd.get("peak_pct",         0.0) or 0.0)
+            s.peak_dd_limit_pct   = float(dd.get("peak_limit_pct",   0.10) or 0.10)
+
+        # positions_detail carries prices and stops; open_positions is the
+        # older, name-only form kept for snapshots written before it existed.
+        detail = snap.get("positions_detail") or []
+        if detail:
+            for p in detail:
+                if not isinstance(p, dict):
+                    continue
+                stop = p.get("stop_price")
+                s.positions.append(PositionRow(
+                    symbol        = str(p.get("symbol") or ""),
+                    side          = "LONG",
+                    price         = float(p.get("current_price", 0.0) or 0.0),
+                    pnl_pct       = float(p.get("unrealised_pl_pct", 0.0) or 0.0) * 100.0,
+                    stop          = float(stop) if stop else None,
+                    hold_duration = _format_hold(int(p.get("holding_bars", 0) or 0)),
+                    weight_pct    = float(p.get("weight_pct", 0.0) or 0.0) * 100.0,
+                ))
+            s.allocation_pct = sum(r.weight_pct for r in s.positions)
+        else:
+            for sym in snap.get("open_positions", []):
+                s.positions.append(PositionRow(symbol=sym))
+
+        s.positions = s.positions[: self._MAX_POSITIONS]
         self.render(s)
 
     @property
@@ -435,7 +531,7 @@ class Dashboard:
         m, sc   = divmod(rem, 60)
         uptime  = f"{h:02d}:{m:02d}:{sc:02d}"
 
-        mode_str = "[bold green]PAPER[/bold green]" if s.paper_mode else "[bold red]⚡ LIVE[/bold red]"
+        mode_str = _mode_markup(s, live_prefix="⚡ ")
         title    = f"  [bold white]regime-trader[/bold white]  {mode_str}  [dim]up {uptime}[/dim]"
 
         return Panel(body, title=title, border_style="blue", padding=(0, 1))
@@ -620,7 +716,7 @@ class Dashboard:
         else:
             hmm_str = f"[red]{s.hmm_age_days:.0f}d ago[/red]"
 
-        mode_str = "[bold green]PAPER[/bold green]" if s.paper_mode else "[bold red]LIVE[/bold red]"
+        mode_str = _mode_markup(s)
 
         parts = [
             f" Data: {data_ic}",
@@ -645,7 +741,7 @@ class Dashboard:
             print(f"  {label:<18} {val}")
 
         print(sep)
-        mode = "PAPER" if s.paper_mode else "LIVE"
+        mode = s.mode_label or ("PAPER" if s.paper_mode else "LIVE")
         elapsed = utcnow() - s.session_start
         print(
             f"  regime-trader  |  {mode}  |  "
@@ -699,6 +795,19 @@ def _make_bar(used: float, total: float, width: int = 10) -> str:
 
     bar = "█" * filled + "░" * empty
     return f"[{colour}]{bar}[/{colour}]"
+
+
+def _mode_markup(s: DashboardState, live_prefix: str = "") -> str:
+    """
+    Trading mode as Rich markup — red for LIVE, green for anything simulated.
+
+    Falls back to the two-way ``paper_mode`` flag when no explicit label was
+    given, so a caller that never sets one keeps the old rendering.
+    """
+    label = (s.mode_label or ("PAPER" if s.paper_mode else "LIVE")).upper()
+    if label == "LIVE":
+        return f"[bold red]{live_prefix}LIVE[/bold red]"
+    return f"[bold green]{label}[/bold green]"
 
 
 def _format_hold(bars: int, bar_minutes: int = 5) -> str:

@@ -486,6 +486,11 @@ class LiveTrader:
 
         # Feed health
         self._feed_healthy = True
+        # Broker REST health, measured on the 60-second position sync: the
+        # only call that already runs on a timer, so the panel's API row costs
+        # no extra request.  Before this it showed a hard-coded "✅ 0ms".
+        self._api_healthy    = True
+        self._api_latency_ms = 0.0
         # Whether the fill stream was alive at the last check, so its going
         # down is logged once rather than every sync.
         self._fill_stream_alive = True
@@ -513,6 +518,7 @@ class LiveTrader:
         # it every refresh resets the session uptime to 00:00:00)
         self._bar_count = 0
         self._dashboard = None
+        self._dashboard_error_logged = False
 
         # Signal-generation pause flag (toggled by /pause and /resume commands)
         self._signals_paused = False
@@ -635,10 +641,15 @@ class LiveTrader:
         if now - self._last_position_sync < _POSITION_SYNC_INTERVAL:
             return
         self._last_position_sync = now
+        started = time.monotonic()
         try:
             self.position_tracker.sync()
         except Exception:
+            self._api_healthy = False
             logger.exception("Periodic position sync failed")
+        else:
+            self._api_healthy    = True
+            self._api_latency_ms = (time.monotonic() - started) * 1000.0
 
         self._check_fill_stream()
         self._sync_stop_prices()
@@ -2135,13 +2146,22 @@ class LiveTrader:
         return df
 
     def _refresh_dashboard(self) -> None:
-        """Write/update the dashboard; fall back gracefully if stub."""
+        """Write/update the dashboard; fall back gracefully if stub.
+
+        Every panel is fed from the same values the snapshot publishes, so the
+        console and the web dashboard cannot disagree.  They did: the risk and
+        system panels were never updated at all, leaving them on the
+        dataclass defaults — a permanent "0.0%/3% ✅" on all three drawdowns
+        and a permanent "Data: ✅" that stayed green through a stale feed.
+        """
         try:
             from monitoring.dashboard import Dashboard
             if self._dashboard is None:
                 self._dashboard = Dashboard(self.config)
             dash    = self._dashboard
             metrics = self.position_tracker.get_metrics()
+            nav     = float(getattr(metrics, "total_nav", 0.0) or 0.0)
+            unpl    = float(getattr(metrics, "unrealised_pl", 0.0) or 0.0)
 
             # Regime panel (probability / stability / flicker) — set BEFORE
             # update(), which renders the frame.
@@ -2150,24 +2170,50 @@ class LiveTrader:
                 name           = self._last_regime_name,
                 probability    = float(getattr(rs, "probability", 0.0) or 0.0),
                 stability_bars = int(getattr(rs, "consecutive_bars", 0) or 0),
-                flicker_count  = (
-                    int(self.hmm_engine.get_regime_flicker_rate())
-                    if self.hmm_engine is not None else 0
-                ),
+                flicker_count  = self._flicker_count(),
                 flicker_window = int(self._hmm_cfg.get("flicker_window", 20)),
             )
+            dd = self._drawdown_block(nav)
+            dash.update_risk(
+                daily_dd_pct        = float(dd["daily_pct"]),
+                daily_dd_limit_pct  = float(dd["daily_limit_pct"]),
+                weekly_dd_pct       = float(dd["weekly_pct"]),
+                weekly_dd_limit_pct = float(dd["weekly_limit_pct"]),
+                peak_dd_pct         = float(dd["peak_pct"]),
+                peak_dd_limit_pct   = float(dd["peak_limit_pct"]),
+                cb_level            = str(self.circuit_breaker.level.value),
+            )
+            dash.update_system(
+                data_ok        = bool(self._feed_healthy),
+                api_ok         = bool(self._api_healthy),
+                api_latency_ms = float(self._api_latency_ms),
+                hmm_age_days   = self._hmm_age_days(),
+                mode_label     = self._mode_label(),
+                last_bar_time  = (
+                    str(self._last_bar_ts) if self._last_bar_ts is not None else None
+                ),
+            )
             dash.update(
-                regime     = self._last_regime_name,
-                nav        = metrics.total_nav,
-                positions  = metrics.positions,
-                cb_level   = self.circuit_breaker.level.value,
-                bar_count  = self._bar_count,
-                dry_run    = self.dry_run,
+                regime        = self._last_regime_name,
+                nav           = nav,
+                positions     = metrics.positions,
+                cb_level      = self.circuit_breaker.level.value,
+                bar_count     = self._bar_count,
+                daily_pnl     = unpl,
+                daily_pnl_pct = (unpl / nav * 100.0) if nav > 1 else 0.0,
+                leverage      = float(getattr(metrics, "leverage", 0.0) or 0.0),
             )
         except (ImportError, NotImplementedError):
             pass   # dashboard not yet implemented — silent
         except Exception as exc:
-            logger.debug("Dashboard refresh error: %s", exc)
+            # First failure is worth saying out loud: a panel that quietly
+            # stops being updated still renders, and keeps showing numbers
+            # that look current.  The repeats stay at debug.
+            if self._dashboard_error_logged:
+                logger.debug("Dashboard refresh error: %s", exc)
+            else:
+                logger.warning("Dashboard refresh error: %s", exc)
+                self._dashboard_error_logged = True
 
     def _emit_dry_run_trade_event(self, rec, price: float) -> None:
         """
@@ -2574,6 +2620,18 @@ class LiveTrader:
             return int(self.hmm_engine.get_regime_flicker_rate()) if self.hmm_engine else 0
         except Exception:
             return 0
+
+    def _hmm_age_days(self) -> float:
+        """Days since the regime model was last fitted.
+
+        The panel colours this red past _HMM_MAX_AGE_DAYS, which only means
+        something if the number moves: it was hard-coded to 0.0, so a model
+        that had not been retrained in a fortnight still read "today".
+        An unknown training date reads as stale, not as fresh.
+        """
+        if self._last_train_date is None:
+            return float(_HMM_MAX_AGE_DAYS)
+        return float((datetime.date.today() - self._last_train_date).days)
 
     def _append_state_history(self, state: dict) -> None:
         """
