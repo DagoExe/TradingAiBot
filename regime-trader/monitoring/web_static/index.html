@@ -185,6 +185,25 @@
   #ddcurve { height: 74px; }
   .ddlabel { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-top: 2px; }
   #rangeTabs { margin-left: auto; }
+  /* ── Capital ─────────────────────────────────────────────────────────── */
+  /* The three numbers an owner asks first — how much is in shares, how much
+     is cash, and is it making or losing money — stated in words, before any
+     trading jargon further down the page. */
+  /* Keyed on the id: tiles() resets className, so a class here would vanish. */
+  #capTiles { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+  #capTiles .tile .v { font-size: 20px; white-space: normal; }
+  #capTiles .tile .v small { font-size: 13px; font-weight: 600; }
+  #capTiles .tile .s { color: var(--muted); font-size: 11px; line-height: 1.4; margin-top: 3px; }
+  .split { display: flex; height: 12px; border-radius: 6px; overflow: hidden; margin-top: 12px; border: 1px solid var(--line); }
+  .split i { display: block; height: 100%; transition: width .4s ease; }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 11px; color: var(--muted); margin-top: 6px; }
+  .legend b { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+  .chips { display: grid; gap: 6px; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); margin-top: 12px; }
+  .chip { display: flex; justify-content: space-between; gap: 8px; padding: 6px 9px; border-radius: 6px;
+          background: var(--panel-2); border: 1px solid var(--line); font-size: 12px; }
+  .chip.pos { border-color: rgba(53,208,127,.45); }
+  .chip.neg { border-color: rgba(242,85,90,.45); }
+  .chip .sym { color: var(--text); }
   footer { padding: 6px 20px 24px; color: var(--muted); font-size: 11px; }
   svg { display: block; width: 100%; height: 190px; }
 </style>
@@ -204,6 +223,18 @@
 <main id="root">
   <div id="haltBanner" class="banner halt" style="display:none"></div>
   <div id="banner" class="banner" style="display:none"></div>
+
+  <!-- Capital -->
+  <section class="card c12">
+    <div class="cardhead">
+      <h2>Il tuo capitale</h2>
+      <span id="capMeta" class="sub">—</span>
+    </div>
+    <div id="capTiles" class="tiles"></div>
+    <div id="capSplit" class="split"></div>
+    <div id="capLegend" class="legend"></div>
+    <div id="capChips" class="chips"></div>
+  </section>
 
   <!-- Regime -->
   <section class="card c4">
@@ -383,6 +414,61 @@
     realEl.className = "sub " + cls(p.realised_today);
     text(realEl, signed(p.realised_today) + "   realised today");
     text($("equityMeta"), money(p.peak_equity) + " / " + money(p.daily_open_equity));
+  }
+
+  // ── Capital ────────────────────────────────────────────────────────────
+  // Invested and open P&L are summed from the position rows rather than read
+  // from pnl_today: that field is the *total* unrealised P&L despite its name,
+  // and summing the rows keeps the tile and the per-share chips below it from
+  // ever disagreeing.
+  function renderCapital(p, rows) {
+    var nav = Number(p.nav) || 0, cash = Number(p.cash) || 0;
+    var invested = 0, cost = 0, pl = 0;
+    rows.forEach(function (r) {
+      invested += Number(r.market_value) || 0;
+      cost     += (Number(r.qty) || 0) * (Number(r.avg_entry_price) || 0);
+      pl       += Number(r.unrealised_pl) || 0;
+    });
+    if (!rows.length && p.gross_exposure) invested = Number(p.gross_exposure) || 0;
+    var share = function (v) { return nav > 0 ? pct(v / nav, 0) + " del totale" : ""; };
+    var plPct = cost > 0 ? pl / cost : 0;
+
+    tiles($("capTiles"), [
+      ["Capitale totale", money(nav)],
+      ["Investito in azioni", money(invested)],
+      ["Liquido", money(cash), cash < 0 ? "neg" : ""],
+      ["Guadagno / perdita azioni", signed(pl) + " <small>" + (plPct >= 0 ? "+" : "") + pct(plPct, 2) + "</small>", cls(pl)],
+      ["Incassato oggi", signed(p.realised_today), cls(p.realised_today)]
+    ], false);
+    var subs = [
+      "azioni + liquido",
+      "valore di oggi · pagate " + money(cost) + " · " + share(invested),
+      cash < 0 ? "negativo: stai usando denaro in prestito (margine)" : "non investito, pronto da usare · " + share(cash),
+      "sulle azioni ancora aperte, non ancora incassato",
+      "profitti o perdite delle vendite chiuse oggi"
+    ];
+    Array.prototype.forEach.call($("capTiles").children, function (t, i) {
+      var s = document.createElement("div"); s.className = "s"; s.textContent = subs[i]; t.appendChild(s);
+    });
+
+    var tot = Math.max(invested, 0) + Math.max(cash, 0);
+    var wInv = tot > 0 ? Math.max(invested, 0) / tot * 100 : 0;
+    $("capSplit").innerHTML =
+      '<i style="width:' + wInv.toFixed(1) + '%;background:var(--blue)"></i>' +
+      '<i style="width:' + (tot > 0 ? 100 - wInv : 0).toFixed(1) + '%;background:#3a4a5c"></i>';
+    $("capLegend").innerHTML =
+      '<span><b style="background:var(--blue)"></b>investito ' + money(invested) + '</span>' +
+      '<span><b style="background:#3a4a5c"></b>liquido ' + money(cash) + '</span>';
+
+    text($("capMeta"), rows.length ? rows.length + " titoli in portafoglio" : "nessun titolo in portafoglio");
+    $("capChips").innerHTML = rows.slice().sort(function (a, b) {
+      return (Number(b.unrealised_pl) || 0) - (Number(a.unrealised_pl) || 0);
+    }).map(function (r) {
+      var c = cls(r.unrealised_pl);
+      return '<div class="chip ' + c + '"><span class="sym">' + r.symbol + '</span>' +
+             '<span class="' + c + '">' + signed(r.unrealised_pl) + " (" +
+             (r.unrealised_pl_pct >= 0 ? "+" : "") + pct(r.unrealised_pl_pct, 1) + ")</span></div>";
+    }).join("");
   }
 
   // ── Equity curve ───────────────────────────────────────────────────────
@@ -1047,7 +1133,7 @@
   }
 
   function blank() {
-    renderRegime({}); renderPortfolio({}); renderCurve([]); renderDrawdown([]);
+    renderRegime({}); renderPortfolio({}); renderCapital({}, []); renderCurve([]); renderDrawdown([]);
     renderRisk({}, { daily_trades: 0, max_daily_trades: 0 }, {});
     renderPositions([]); renderEvents([]);
   }
@@ -1071,6 +1157,7 @@
       }
       renderRegime(s.regime || {});
       renderPortfolio(s.portfolio || {});
+      renderCapital(s.portfolio || {}, s.positions || []);
       renderRisk(s.risk || {}, s.trading || { daily_trades: 0, max_daily_trades: 0 }, s.halt || {});
       renderPositions(s.positions || []);
       renderEvents(s.events || []);
