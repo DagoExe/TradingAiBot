@@ -205,6 +205,7 @@ def _make_portfolio_state(
     price_history:      dict  | None = None,
     bid_ask_spreads:    dict  | None = None,
     regime_name:        str         = "BULL",
+    planned_slots:      int   | None = None,
 ) -> PortfolioState:
     return PortfolioState(
         equity                 = equity,
@@ -224,6 +225,7 @@ def _make_portfolio_state(
         price_history          = price_history,
         bid_ask_spreads        = bid_ask_spreads,
         regime_name            = regime_name,
+        planned_slots          = planned_slots,
     )
 
 
@@ -588,6 +590,37 @@ class TestPortfolioHeatCap:
 
         assert after == pytest.approx(before), (
             "a trim elsewhere must not raise this position's allowance"
+        )
+
+    def test_a_planned_session_keeps_the_share_as_positions_fill(self, risk_cfg):
+        """Measured 2026-10-01: GOOGL filling took the slots from 6 to 7, every
+        share fell 14%, and NVDA — bought ten minutes earlier — was trimmed.
+        With the day's plan known, the share must not move as the book fills."""
+        sig = _make_signal(symbol="SPY", entry_price=400.0, stop_loss=380.0)
+
+        sizes = []
+        for n_open in (5, 6, 8):
+            # A fresh manager each time: the same symbol twice inside 60 s
+            # would be turned away as a duplicate order.
+            rm    = RiskManager({"risk": {**risk_cfg, "max_concurrent": 10}})
+            state = self._state(n_open, risk_each_pct=0.0025, planned_slots=9)
+            dec   = rm.validate_signal(sig, state)
+            assert dec.approved, dec.rejection_reason
+            sizes.append(dec.modified_signal.position_size_pct)
+
+        assert sizes[0] == pytest.approx(sizes[1]) == pytest.approx(sizes[2])
+
+    def test_a_plan_never_shrinks_the_slots_below_the_book(self, risk_cfg):
+        """Holding more than planned must still divide by what is held."""
+        cfg     = {"risk": {**risk_cfg, "max_concurrent": 10}}
+        sig     = _make_signal(symbol="SPY", entry_price=400.0, stop_loss=380.0)
+        planned = RiskManager(cfg).validate_signal(
+            sig, self._state(8, risk_each_pct=0.0025, planned_slots=3))
+        plain   = RiskManager(cfg).validate_signal(
+            sig, self._state(8, risk_each_pct=0.0025))
+
+        assert planned.modified_signal.position_size_pct == pytest.approx(
+            plain.modified_signal.position_size_pct
         )
 
     def test_the_cap_never_blocks_a_trim(self, rm):

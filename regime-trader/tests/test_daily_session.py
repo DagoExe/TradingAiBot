@@ -47,6 +47,7 @@ def bot(monkeypatch):
     b._regime_asof          = None
     b._day_signals          = {}
     b._gap_logged           = set()
+    b._planned_slots        = None
     b._signals_paused       = False
     b._bar_count            = 0
     b.position_tracker = MagicMock()
@@ -71,7 +72,8 @@ def bot(monkeypatch):
     def _gen(symbols, bars_by_symbol, regime_state, is_flickering):
         df = bars_by_symbol[symbols[0]]
         b.signal_inputs.append((symbols[0], df.index[-1], float(df["close"].iloc[-1])))
-        return [SimpleNamespace(symbol=symbols[0], stop_loss=90.0)]
+        return [SimpleNamespace(symbol=symbols[0], stop_loss=90.0,
+                                direction="LONG", position_size_pct=0.10)]
     b.orchestrator = SimpleNamespace(generate_signals=_gen)
     b._execute_signals = MagicMock()
     return b
@@ -143,3 +145,11 @@ def test_yesterdays_cached_signals_are_not_replayed(bot):
     for s in SYMS:
         bot._process_bar(_bar(s, DAY2, 101.0))   # still yesterday's bar
     bot._execute_signals.assert_not_called()
+
+
+def test_session_plan_counts_every_symbol_before_the_first_order(bot):
+    """The first order of the day must already be sized against the full plan."""
+    seen = []
+    bot._execute_signals.side_effect = lambda sigs, rs: seen.append(bot._planned_slots)
+    bot._process_bar(_bar("SPY", DAY2, 101.0))         # GOOGL has no bar yet today
+    assert seen == [(DAY2, 2)]

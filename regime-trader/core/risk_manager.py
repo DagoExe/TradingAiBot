@@ -221,6 +221,9 @@ class PortfolioState:
     bid_ask_spreads    : dict[symbol → fractional bid-ask spread].
                          E.g. {"SPY": 0.0002}.  Optional.
     regime_name        : Current HMM regime label (for logging).
+    planned_slots      : Positions the session's plan intends to hold, fixed
+                         for the day.  When set, the portfolio-risk cap
+                         divides its budget by at least this many slots.
     """
     equity:                float
     cash:                  float
@@ -239,6 +242,7 @@ class PortfolioState:
     price_history:         Optional[Dict[str, pd.Series]] = None
     bid_ask_spreads:       Optional[Dict[str, float]]     = None
     regime_name:           Optional[str]                  = None
+    planned_slots:         Optional[int]                  = None
 
     @property
     def n_open_positions(self) -> int:
@@ -1388,6 +1392,12 @@ class RiskManager:
         slots   = portfolio_state.n_open_positions
         if held is None or held.shares <= 0:
             slots += 1                     # this order would open a new one
+        # With a session plan the share is fixed for the day: positions
+        # filling one after another must not shrink the ones already in.
+        # Never fewer slots than are actually held, so the book as a whole
+        # stays inside the budget even if it holds more than was planned.
+        if portfolio_state.planned_slots:
+            slots = max(slots, portfolio_state.planned_slots)
         allowed = budget / max(slots, 1)
 
         if candidate <= allowed:

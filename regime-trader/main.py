@@ -466,6 +466,7 @@ class LiveTrader:
         self._regime_asof: Optional[pd.Timestamp] = None   # session the regime was computed for
         self._day_signals: Dict[str, tuple] = {}           # symbol → (session key, [Signal])
         self._gap_logged: set = set()                      # (symbol, session) already warned
+        self._planned_slots: Optional[tuple] = None        # (session key, positions the day plans)
 
         # Recent operator-visible events (orders, regime changes, breakers).
         # Monitoring only — surfaced by the web dashboard via the snapshot.
@@ -1799,27 +1800,11 @@ class LiveTrader:
         if self._regime_asof is None or self._regime_asof < session:
             return []          # this session's regime not computed yet — retry next poll
 
+        if self._planned_slots is None or self._planned_slots[0] != session:
+            self._plan_session(session, regime_state, is_flickering)
         cached = self._day_signals.get(sym)
         if cached is None or cached[0] != session:
-            completed = self._completed_bars_df(sym, session)
-            if len(completed) < _FEATURE_MIN_BARS:
-                return []
-            try:
-                signals = self.orchestrator.generate_signals(
-                    symbols        = [sym],
-                    bars_by_symbol = {sym: completed},
-                    regime_state   = regime_state,
-                    is_flickering  = is_flickering,
-                )
-            except Exception as exc:
-                logger.warning("Signal generation failed for %s: %s", sym, exc)
-                return []
-            signals = list(signals or [])
-            self._day_signals[sym] = (session, signals)
-            logger.info(
-                "Daily signals for %s (session %s, bars through %s): %d",
-                sym, session.date(), completed.index[-1].date(), len(signals),
-            )
+            return []
 
         # A stop sized off yesterday's close can sit at or above today's
         # price after a gap down.  Buying there means a bracket whose stop is
@@ -1837,6 +1822,54 @@ class LiveTrader:
                 continue
             live.append(sig)
         return live
+
+    def _plan_session(self, session: pd.Timestamp, regime_state, is_flickering: bool) -> None:
+        """
+        Generate the session's signals for EVERY symbol at once, and fix how
+        many positions the day intends to hold.
+
+        That count is what the portfolio-risk cap divides its budget by.
+        Dividing by the positions open *right now* re-sized the book every
+        time one filled: measured 2026-10-01, GOOGL opening at 13:40 took the
+        slots from 6 to 7, every share fell from $418 to $358 (−14%, past the
+        10% rebalance threshold), and NVDA, bought at 13:35, was sold back at
+        13:45; AMZN and TSLA opening then did it again at 13:50.  Knowing the
+        whole plan before the first order goes out keeps the share fixed for
+        the day.  A symbol whose signals fail to generate here sits the
+        session out — no orders for it until the next session's plan.
+        """
+        planned = 0
+        for sym in self.symbols:
+            completed = self._completed_bars_df(sym, session)
+            if len(completed) < _FEATURE_MIN_BARS:
+                continue
+            try:
+                signals = self.orchestrator.generate_signals(
+                    symbols        = [sym],
+                    bars_by_symbol = {sym: completed},
+                    regime_state   = regime_state,
+                    is_flickering  = is_flickering,
+                )
+            except Exception as exc:
+                logger.warning("Signal generation failed for %s: %s", sym, exc)
+                continue
+            signals = list(signals or [])
+            self._day_signals[sym] = (session, signals)
+            if any(
+                str(getattr(sg.direction, "value", sg.direction)) == "LONG"
+                and float(sg.position_size_pct or 0) > 0
+                for sg in signals
+            ):
+                planned += 1
+            logger.info(
+                "Daily signals for %s (session %s, bars through %s): %d",
+                sym, session.date(), completed.index[-1].date(), len(signals),
+            )
+        self._planned_slots = (session, planned)
+        logger.info(
+            "Session %s plan: %d position(s) — each gets 1/%d of the risk budget "
+            "for the day", session.date(), planned, max(planned, 1),
+        )
 
     def _update_market_regime(
         self, primary: str, bars_df: Optional[pd.DataFrame] = None,
@@ -1942,6 +1975,8 @@ class LiveTrader:
             bid_ask_spreads = spreads,
             regime_name     = self._last_regime_name,
         )
+        if self._planned_slots is not None and self._planned_slots[0] == self._regime_asof:
+            port_state.planned_slots = self._planned_slots[1]
 
         # Current mid-prices for order sizing
         try:
