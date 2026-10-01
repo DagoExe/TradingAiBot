@@ -189,7 +189,7 @@ risk:
   close_excess_by_pnl: true
 
   # Maximum number of new orders allowed in a single calendar day
-  max_daily_trades: 20
+  max_daily_trades: 150
 
   # Intraday drawdown from the day's opening NAV that triggers a 50% position
   # size reduction

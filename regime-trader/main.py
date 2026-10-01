@@ -455,6 +455,13 @@ class LiveTrader:
         self._last_regime_name: str = "UNKNOWN"   # market regime of most recent bar
         self._regime_history: List[dict]  = []
 
+        # Daily timeframe: regime and signals are computed ONCE per session,
+        # from completed bars only — see _refresh_daily_regime() and
+        # _daily_signals().
+        self._regime_asof: Optional[pd.Timestamp] = None   # session the regime was computed for
+        self._day_signals: Dict[str, tuple] = {}           # symbol → (session key, [Signal])
+        self._gap_logged: set = set()                      # (symbol, session) already warned
+
         # Recent operator-visible events (orders, regime changes, breakers).
         # Monitoring only — surfaced by the web dashboard via the snapshot.
         self._recent_events: Deque[dict] = collections.deque(maxlen=50)
@@ -1617,21 +1624,26 @@ class LiveTrader:
         # Daily bars are keyed by DATE so a same-day bar from any source
         # (Alpaca poller, yfinance fallback, backfill) replaces the last
         # entry instead of duplicating the trading day.
-        if self._broker_cfg.get("timeframe", "1Day") == "1Day":
+        daily = self._broker_cfg.get("timeframe", "1Day") == "1Day"
+        if daily:
             ts_key = _daily_bar_key(ts)
             bar["timestamp"] = ts_key
         else:
             ts_key = pd.Timestamp(ts)
         buf = self._bar_buffers[sym]
-        if buf and pd.Timestamp(buf[-1].get("timestamp")) == ts_key:
-            buf[-1] = bar
-        else:
+        new_bar = not (buf and pd.Timestamp(buf[-1].get("timestamp")) == ts_key)
+        if new_bar:
             buf.append(bar)
+        else:
+            buf[-1] = bar
         buf_len = len(buf)
 
-        # Update price in PositionTracker
+        # Update price in PositionTracker.  An in-place update of today's
+        # daily bar is not a new bar: counting it made holding_bars tick
+        # ~78 times a session.
         self.position_tracker.update_prices({sym: close})
-        self.position_tracker.increment_holding_bars(sym)
+        if new_bar:
+            self.position_tracker.increment_holding_bars(sym)
 
         # Not enough bars yet for features
         if buf_len < _FEATURE_MIN_BARS:
@@ -1648,8 +1660,21 @@ class LiveTrader:
         # distributions.  The backtester likewise derives the regime from the
         # primary alone.  The market-level regime is cached here and applied
         # to every symbol's signals below.
+        #
+        # With daily bars the poller re-delivers today's UNFINISHED bar every
+        # time its close moves, i.e. every 5 minutes.  Running the regime and
+        # the signals on it re-sized every position ~78 times a session, and
+        # the portfolio-risk cap — size = budget ÷ (price − stop)/price, with
+        # the stop all but fixed — turned every 0.6% wiggle into a ~25% target
+        # change: measured 2026-09-30, GOOGL bought and sold back nine times
+        # between 349 and 352 and the 20-trade budget was gone by midday.  The
+        # HMM also scored half a day's volume as if it were a whole day's.
+        # The backtester decides on bar N's close and trades at N+1's open, so
+        # live now does the same: once per session, on completed bars only.
         primary = self.symbols[0]
-        if sym == primary:
+        if daily:
+            self._refresh_daily_regime(ts_key)
+        elif sym == primary:
             self._update_market_regime(sym)
 
         regime_state = self._current_regime_state
@@ -1670,6 +1695,10 @@ class LiveTrader:
             logger.debug("%s regime not yet confirmed — skipping signals.", sym)
         elif self._signals_paused:
             logger.debug("Signal generation paused (/pause command) — skipping.")
+        elif daily:
+            signals = self._daily_signals(sym, ts_key, close, regime_state, is_flickering)
+            if signals:
+                self._execute_signals(signals, regime_state)
         else:
             # ── 6. Signals ────────────────────────────────────────────────────
             bars_by_sym = {sym: self._buffer_to_df(sym)}
@@ -1707,24 +1736,120 @@ class LiveTrader:
         if self._should_retrain():
             self._retrain_weekly()
 
-    def _update_market_regime(self, primary: str) -> None:
+    def _completed_bars_df(self, symbol: str, session: pd.Timestamp) -> pd.DataFrame:
+        """The symbol's daily bars strictly BEFORE ``session`` — the finished ones."""
+        df = self._buffer_to_df(symbol)
+        if df.empty:
+            return df
+        return df[df.index < session]
+
+    def _refresh_daily_regime(self, session: pd.Timestamp) -> None:
+        """
+        Compute the market regime once per session, from the primary's
+        completed bars.
+
+        Only moves forward: a symbol whose latest bar is still yesterday's
+        (no print yet today) must not drag the regime back a session.  On
+        failure ``_regime_asof`` is left alone so the next poll retries.
+        """
+        if self._regime_asof is not None and session <= self._regime_asof:
+            return
+        primary   = self.symbols[0]
+        completed = self._completed_bars_df(primary, session)
+        if len(completed) < _FEATURE_MIN_BARS:
+            return
+        if self._update_market_regime(primary, completed):
+            self._regime_asof = session
+
+    def _daily_signals(
+        self,
+        sym:           str,
+        session:       pd.Timestamp,
+        price:         float,
+        regime_state,
+        is_flickering: bool,
+    ) -> list:
+        """
+        The session's signals for ``sym``: generated once, on completed bars,
+        then handed back on every poll of the session.
+
+        Handing them back is what keeps retries alive — an entry turned away
+        at the open (wide spread, exposure cap) gets another go five minutes
+        later — without the churn: the target was sized off yesterday's close
+        and stop, so it stays put while the price moves, and the executor's
+        rebalance threshold only fires on a real 10% drift.
+
+        No signals outside regular hours: the poller runs round the clock,
+        and the final bar landing after the bell is not a cue to trade.
+        """
+        if not _is_market_hours():
+            return []
+        if self._regime_asof is None or self._regime_asof < session:
+            return []          # this session's regime not computed yet — retry next poll
+
+        cached = self._day_signals.get(sym)
+        if cached is None or cached[0] != session:
+            completed = self._completed_bars_df(sym, session)
+            if len(completed) < _FEATURE_MIN_BARS:
+                return []
+            try:
+                signals = self.orchestrator.generate_signals(
+                    symbols        = [sym],
+                    bars_by_symbol = {sym: completed},
+                    regime_state   = regime_state,
+                    is_flickering  = is_flickering,
+                )
+            except Exception as exc:
+                logger.warning("Signal generation failed for %s: %s", sym, exc)
+                return []
+            signals = list(signals or [])
+            self._day_signals[sym] = (session, signals)
+            logger.info(
+                "Daily signals for %s (session %s, bars through %s): %d",
+                sym, session.date(), completed.index[-1].date(), len(signals),
+            )
+
+        # A stop sized off yesterday's close can sit at or above today's
+        # price after a gap down.  Buying there means a bracket whose stop is
+        # already through the market — skip until a new session re-sizes it.
+        live = []
+        for sig in self._day_signals[sym][1]:
+            stop = getattr(sig, "stop_loss", None)
+            if stop and price <= stop:
+                if (sym, session) not in self._gap_logged:
+                    self._gap_logged.add((sym, session))
+                    logger.info(
+                        "%s: price %.2f at or below today's signal stop %.2f — "
+                        "signal skipped for this session", sym, price, stop,
+                    )
+                continue
+            live.append(sig)
+        return live
+
+    def _update_market_regime(
+        self, primary: str, bars_df: Optional[pd.DataFrame] = None,
+    ) -> bool:
         """
         Recompute the market-level regime from the primary symbol's features
         and cache it in ``_current_regime_state`` / ``_last_regime_name``.
+
+        ``bars_df`` defaults to the whole buffer; the daily path passes the
+        completed bars only.  Returns True when the regime was updated.
 
         On feature or HMM errors the previous cached regime is retained
         (stops stay active; no regime flip on transient failures).
         """
         try:
-            bars_df = self._buffer_to_df(primary)
+            if bars_df is None:
+                bars_df = self._buffer_to_df(primary)
             fs      = self.feature_eng.build_features(bars_df, symbol=primary)
             feat_df = fs.df[self.feature_eng.HMM_FEATURES].dropna()
         except Exception as exc:
             logger.warning("Feature computation failed for %s: %s", primary, exc)
-            return
+            return False
 
         if len(feat_df) < 2:
-            return
+            return False
 
         # Forward algorithm — no lookahead.  reset_filter=True because the
         # full window is re-processed from scratch each bar; the stability
@@ -1739,7 +1864,7 @@ class LiveTrader:
                 "HMM prediction error for %s: %s — holding regime %s",
                 primary, exc, self._last_regime_name,
             )
-            return
+            return False
 
         regime_name = str(getattr(regime_state.label, "value", regime_state.label))
         prev_regime = self._last_regime_name
@@ -1773,6 +1898,7 @@ class LiveTrader:
 
         self._last_regime_name     = regime_name
         self._current_regime_state = regime_state
+        return True
 
     def _execute_signals(self, signals, regime_state) -> None:
         """
