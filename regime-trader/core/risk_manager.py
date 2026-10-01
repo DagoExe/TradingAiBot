@@ -93,7 +93,7 @@ import os
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -190,6 +190,46 @@ class Position:
     def risk_per_share(self) -> float:
         """Downside distance to stop."""
         return max(self.entry_price - self.stop_loss, 0.0)
+
+
+#: 60-day return correlation above which a new entry is refused outright.
+CORRELATION_REJECT = 0.85
+
+
+def max_correlation(
+    symbol:        str,
+    others:        Iterable[str],
+    price_history: Dict[str, pd.Series],
+) -> Tuple[float, str]:
+    """
+    Highest absolute 60-day return correlation between ``symbol`` and any of
+    ``others`` (itself excluded), with the symbol it was measured against.
+
+    Returns ``(0.0, "")`` when there is too little history (< 20 aligned
+    returns) to say.  Shared by the risk check and the session planner, so
+    the plan cannot count a position the check will then turn away.
+    """
+    ph = price_history or {}
+    if symbol not in ph or ph[symbol].empty:
+        return 0.0, ""
+    new_ret = ph[symbol].pct_change().dropna().tail(60)
+    if len(new_ret) < 20:
+        return 0.0, ""
+
+    best, best_sym = 0.0, ""
+    for other in others:
+        if other == symbol or other not in ph or ph[other].empty:
+            continue
+        exist_ret = ph[other].pct_change().dropna().tail(60)
+        if len(exist_ret) < 20:
+            continue
+        aligned = pd.concat([new_ret, exist_ret], axis=1).dropna()
+        if len(aligned) < 20:
+            continue
+        corr = float(aligned.iloc[:, 0].corr(aligned.iloc[:, 1]))
+        if abs(corr) > best:
+            best, best_sym = abs(corr), other
+    return best, best_sym
 
 
 @dataclass
@@ -1591,35 +1631,10 @@ class RiskManager:
         if new_sym not in ph or ph[new_sym].empty:
             return None, size_pct, modifications
 
-        new_ret = ph[new_sym].pct_change().dropna().tail(60)
-        if len(new_ret) < 20:
-            return None, size_pct, modifications
+        held = [s for s, pos in portfolio_state.positions.items() if pos.shares > 0]
+        max_corr, max_corr_sym = max_correlation(new_sym, held, ph)
 
-        max_corr = 0.0
-        max_corr_sym = ""
-
-        for existing_sym, pos in portfolio_state.positions.items():
-            if pos.shares <= 0:
-                continue
-            if existing_sym == new_sym:
-                continue
-            if existing_sym not in ph or ph[existing_sym].empty:
-                continue
-
-            exist_ret = ph[existing_sym].pct_change().dropna().tail(60)
-            if len(exist_ret) < 20:
-                continue
-
-            aligned = pd.concat([new_ret, exist_ret], axis=1).dropna()
-            if len(aligned) < 20:
-                continue
-
-            corr = float(aligned.iloc[:, 0].corr(aligned.iloc[:, 1]))
-            if abs(corr) > max_corr:
-                max_corr     = abs(corr)
-                max_corr_sym = existing_sym
-
-        if max_corr > 0.85:
+        if max_corr > CORRELATION_REJECT:
             return (
                 (
                     RejectionReason.CORRELATION_TOO_HIGH,

@@ -1837,8 +1837,20 @@ class LiveTrader:
         whole plan before the first order goes out keeps the share fixed for
         the day.  A symbol whose signals fail to generate here sits the
         session out — no orders for it until the next session's plan.
+
+        A symbol the risk check is bound to turn away for correlation is not
+        counted: SPY wants a position every day and is refused every day for
+        its 0.90 correlation with QQQ, and counting it shrank every other
+        share by a tenth for a slot nobody fills.  The planner walks the
+        symbols in the order the poller delivers them — the order the orders
+        go out — against what is held plus what it has already admitted,
+        with the same measure the check uses.  If the day goes differently
+        (an entry that never fills), the cap still never divides by fewer
+        slots than are held.
         """
-        planned = 0
+        from core.risk_manager import CORRELATION_REJECT, max_correlation
+
+        wanted: List[str] = []
         for sym in self.symbols:
             completed = self._completed_bars_df(sym, session)
             if len(completed) < _FEATURE_MIN_BARS:
@@ -1860,11 +1872,26 @@ class LiveTrader:
                 and float(sg.position_size_pct or 0) > 0
                 for sg in signals
             ):
-                planned += 1
+                wanted.append(sym)
             logger.info(
                 "Daily signals for %s (session %s, bars through %s): %d",
                 sym, session.date(), completed.index[-1].date(), len(signals),
             )
+        price_hist = self._build_price_history()
+        book = [s for s, v in self.position_tracker.get_notionals().items() if abs(v) > 0]
+        planned = 0
+        for sym in wanted:
+            if sym not in book:
+                corr, other = max_correlation(sym, book, price_hist)
+                if corr > CORRELATION_REJECT:
+                    logger.info(
+                        "Session %s plan: %s left out — correlation %.2f with %s "
+                        "will refuse it", session.date(), sym, corr, other,
+                    )
+                    continue
+                book.append(sym)
+            planned += 1
+
         self._planned_slots = (session, planned)
         logger.info(
             "Session %s plan: %d position(s) — each gets 1/%d of the risk budget "

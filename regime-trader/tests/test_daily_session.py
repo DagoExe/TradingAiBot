@@ -153,3 +153,36 @@ def test_session_plan_counts_every_symbol_before_the_first_order(bot):
     bot._execute_signals.side_effect = lambda sigs, rs: seen.append(bot._planned_slots)
     bot._process_bar(_bar("SPY", DAY2, 101.0))         # GOOGL has no bar yet today
     assert seen == [(DAY2, 2)]
+
+
+def _correlated_book(bot):
+    """SPY and QQQ moving together, GOOGL on its own."""
+    import numpy as np
+    rng   = np.random.default_rng(7)
+    days  = pd.bdate_range(end=DAY1, periods=main._FEATURE_MIN_BARS)
+    walk  = 100 * np.cumprod(1 + rng.normal(0, 0.01, len(days)))
+    other = 100 * np.cumprod(1 + rng.normal(0, 0.01, len(days)))
+    series = {"SPY": walk, "QQQ": walk * 1.5, "GOOGL": other}
+    bot.symbols = list(series)
+    bot._bar_buffers = {}
+    for sym, closes in series.items():
+        bot._bar_buffers[sym] = collections.deque(
+            ({**_bar(sym, d, float(c)), "timestamp": d} for d, c in zip(days, closes)),
+            maxlen=main._BAR_BUFFER_SIZE,
+        )
+
+
+def test_plan_leaves_out_a_symbol_correlation_will_refuse(bot):
+    _correlated_book(bot)
+    bot.position_tracker.get_notionals.return_value = {}
+    bot._process_bar(_bar("SPY", DAY2, 101.0))
+    # SPY goes out first and is admitted; QQQ would then be refused.
+    assert bot._planned_slots == (DAY2, 2)
+
+
+def test_plan_counts_the_held_one_not_the_newcomer(bot):
+    _correlated_book(bot)
+    bot.position_tracker.get_notionals.return_value = {"QQQ": 5_000.0}
+    bot._process_bar(_bar("SPY", DAY2, 101.0))
+    # QQQ is held, so SPY is the one refused: QQQ + GOOGL.
+    assert bot._planned_slots == (DAY2, 2)
