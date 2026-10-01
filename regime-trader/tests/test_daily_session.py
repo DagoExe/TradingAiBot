@@ -33,6 +33,8 @@ def _bar(sym, day, close):
 def bot(monkeypatch):
     monkeypatch.setattr(main, "_is_market_hours", lambda: True)
     b = object.__new__(main.LiveTrader)
+    b.today = DAY2
+    monkeypatch.setattr(main, "_ny_today", lambda: b.today)
     b.symbols        = SYMS
     b._broker_cfg    = {"timeframe": "1Day"}
     b._bar_buffers   = {s: collections.deque(maxlen=main._BAR_BUFFER_SIZE) for s in SYMS}
@@ -91,6 +93,7 @@ def test_new_session_recomputes(bot):
     for s in SYMS:
         bot._process_bar(_bar(s, DAY2, 101.0))
     day3 = pd.Timestamp("2026-10-01")
+    bot.today = day3
     for s in SYMS:
         bot._process_bar(_bar(s, day3, 104.0))
     assert bot.regime_calls == [DAY1, DAY2]
@@ -121,3 +124,22 @@ def test_intraday_update_does_not_count_as_holding_bar(bot):
     for close in (101.0, 102.0, 103.0):
         bot._process_bar(_bar("SPY", DAY2, close))
     assert bot.position_tracker.increment_holding_bars.call_count == 1
+
+
+def test_yesterdays_bar_at_the_open_is_not_this_session(bot):
+    """At 13:30 the poller still hands back yesterday's bar."""
+    bot.today = pd.Timestamp("2026-10-01")
+    for s in SYMS:
+        bot._process_bar(_bar(s, DAY2, 101.0))
+    assert bot.signal_inputs == []
+    bot._execute_signals.assert_not_called()
+
+
+def test_yesterdays_cached_signals_are_not_replayed(bot):
+    for s in SYMS:
+        bot._process_bar(_bar(s, DAY2, 101.0))
+    bot._execute_signals.reset_mock()
+    bot.today = pd.Timestamp("2026-10-01")
+    for s in SYMS:
+        bot._process_bar(_bar(s, DAY2, 101.0))   # still yesterday's bar
+    bot._execute_signals.assert_not_called()

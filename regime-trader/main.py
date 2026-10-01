@@ -350,6 +350,11 @@ def _daily_bar_key(ts) -> pd.Timestamp:
     return pd.Timestamp(pd.Timestamp(ts).date())
 
 
+def _ny_today() -> pd.Timestamp:
+    """Today's US-equities trading date, as a naive date key like _daily_bar_key."""
+    return pd.Timestamp(pd.Timestamp.now(tz="America/New_York").date())
+
+
 def _is_market_hours() -> bool:
     """
     True during the regular US-equities session (Mon–Fri 09:30–16:00 ET).
@@ -1783,6 +1788,13 @@ class LiveTrader:
         and the final bar landing after the bell is not a cue to trade.
         """
         if not _is_market_hours():
+            return []
+        # In the first minutes of the session the poller still returns
+        # YESTERDAY's bar — today's has no print yet.  Taking that as the
+        # session sized today's orders off bars a day stale: on 2026-10-01 at
+        # 13:30 six buys went out on data through 09-29 (none filled).  It
+        # would also replay yesterday's cached signals.  Wait for today's bar.
+        if session != _ny_today():
             return []
         if self._regime_asof is None or self._regime_asof < session:
             return []          # this session's regime not computed yet — retry next poll
