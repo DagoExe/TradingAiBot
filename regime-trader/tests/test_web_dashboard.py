@@ -76,6 +76,10 @@ Realised trades (logs/trade_log.jsonl → /api/trades)
   WD-43  Win rate / profit factor / streak over realised fills
   WD-44  Per-regime breakdown keyed on regime_at_entry
   WD-45  An all-winners set reports a capped, JSON-safe profit factor
+
+Banked since the start (portfolio.realised_total)
+  WD-46  NAV minus starting capital minus the open gain on the rows
+  WD-47  No starting capital, or a symbols-only snapshot → no figure at all
 """
 
 from __future__ import annotations
@@ -1816,3 +1820,54 @@ class TestNewEndpoints:
         assert client.get("/api/performance").status_code == 401
         assert client.get("/api/trades").status_code == 401
         assert client.get("/api/trades?token=s3cret").status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# WD-46 … WD-47  Banked since the start
+# ---------------------------------------------------------------------------
+
+class TestRealisedTotal:
+
+    _ROWS = [
+        {"symbol": "SPY", "qty": 10.0, "market_value": 7_000.0, "unrealised_pl": 300.0},
+        {"symbol": "QQQ", "qty": 5.0,  "market_value": 3_000.0, "unrealised_pl": -100.0},
+    ]
+
+    def test_nav_minus_start_minus_open_gain(self):
+        """WD-46: 101 500 NAV, 200 still open → 1 300 banked on 100 000."""
+        now  = wd.utcnow()
+        snap = _snapshot(now, total_nav=101_500.0, pnl_today=999.0,
+                         positions_detail=self._ROWS)
+        pf = wd.build_state_payload(snap, None, now=now, starting_capital=100_000)["portfolio"]
+        assert pf["starting_capital"] == 100_000.0
+        # pnl_today is ignored on purpose: it is not the open gain's source.
+        assert pf["realised_total"] == pytest.approx(1_300.0)
+
+    def test_flat_book_with_empty_rows_still_counts(self):
+        now  = wd.utcnow()
+        snap = _snapshot(now, total_nav=99_000.0, open_positions=[], positions_detail=[])
+        pf = wd.build_state_payload(snap, None, now=now, starting_capital=100_000)["portfolio"]
+        assert pf["realised_total"] == pytest.approx(-1_000.0)
+
+    def test_absent_without_start_or_rows(self):
+        """WD-47: guessing here would show an open gain as money banked."""
+        now = wd.utcnow()
+        detailed = _snapshot(now, positions_detail=self._ROWS)
+        assert "realised_total" not in wd.build_state_payload(detailed, None, now=now)["portfolio"]
+        legacy = wd.build_state_payload(_snapshot(now), None, now=now, starting_capital=100_000)
+        assert "realised_total" not in legacy["portfolio"]
+
+    def test_endpoint_reads_the_start_from_config(self, tmp_path):
+        pytest.importorskip("fastapi", reason="FastAPI not installed")
+        from fastapi.testclient import TestClient
+        now  = wd.utcnow()
+        snap = _write(tmp_path / "s.json",
+                      _snapshot(now, total_nav=101_500.0, positions_detail=self._ROWS))
+        app = wd.create_app(
+            {"monitoring": {"web_dashboard": {"starting_capital": 100_000}}},
+            web_config     = wd.WebDashboardConfig(host="127.0.0.1"),
+            snapshot_path  = snap,
+            halt_lock_path = tmp_path / "absent.lock",
+        )
+        body = TestClient(app).get("/api/state").json()
+        assert body["portfolio"]["realised_total"] == pytest.approx(1_300.0)

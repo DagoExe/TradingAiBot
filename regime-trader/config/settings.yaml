@@ -253,6 +253,11 @@ monitoring:
     host: "127.0.0.1"
     port: 8899
 
+    # What the broker account was opened with (Alpaca paper, 2026-05-27).
+    # The mini app's "Incassato in totale" is NAV minus this minus the open
+    # gain; 0 or absent hides that figure.
+    starting_capital: 100000
+
     # Shared secret for `Authorization: Bearer <token>` / `?token=<token>`.
     # NEVER commit a real token — set DASHBOARD_AUTH_TOKEN in .env instead;
     # the environment variable takes precedence over this value.

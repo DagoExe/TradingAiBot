@@ -439,13 +439,18 @@
       ["Liquido", money(cash), cash < 0 ? "neg" : ""],
       ["Guadagno / perdita azioni", signed(pl) + " <small>" + (plPct >= 0 ? "+" : "") + pct(plPct, 2) + "</small>", cls(pl)],
       ["Incassato oggi", signed(p.realised_today), cls(p.realised_today)]
-    ], false);
+    ].concat(p.realised_total == null ? [] : [
+      ["Incassato in totale", signed(p.realised_total) + " <small>" + (p.realised_total >= 0 ? "+" : "") +
+        pct(p.realised_total / p.starting_capital, 2) + "</small>", cls(p.realised_total)]
+    ]), false);
     var subs = [
       "azioni + liquido",
       "valore di oggi · pagate " + money(cost) + " · " + share(invested),
       cash < 0 ? "negativo: stai usando denaro in prestito (margine)" : "non investito, pronto da usare · " + share(cash),
       "sulle azioni ancora aperte, non ancora incassato",
-      "profitti o perdite delle vendite chiuse oggi"
+      "profitti o perdite delle vendite chiuse oggi",
+      "guadagno netto di tutte le vendite da quando hai iniziato con " + money(p.starting_capital) +
+        ", già tolte perdite e commissioni"
     ];
     Array.prototype.forEach.call($("capTiles").children, function (t, i) {
       var s = document.createElement("div"); s.className = "s"; s.textContent = subs[i]; t.appendChild(s);

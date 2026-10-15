@@ -352,9 +352,17 @@ def build_state_payload(
     error: Optional[str] = None,
     now: Optional[datetime.datetime] = None,
     halt_lock_path: Optional[Path] = HALT_LOCK_PATH,
+    starting_capital: float = 0.0,
 ) -> dict:
     """
     Turn a raw snapshot into the enriched JSON served by ``/api/state``.
+
+    *starting_capital* is what the account was opened with.  When given, the
+    portfolio block carries ``realised_total``: everything the account has
+    banked since then, net of losses, fees and dividends — NAV minus the
+    starting money minus the gain still open on the shares held.  It is
+    derived from the account rather than summed from ``trade_log.jsonl``
+    because that log only starts on 2026-09-16 and never sees broker fees.
 
     Tolerates snapshots written by older builds: every field is looked up with
     a default, so a pre-web-dashboard snapshot still renders (with zeros for
@@ -445,6 +453,17 @@ def build_state_payload(
 
         "events": list(snap.get("recent_events") or [])[-25:],
     })
+
+    # Open P&L summed from the rows, not read from pnl_today: that field is
+    # the total unrealised figure despite its name, and only detailed rows
+    # carry a per-position number — a legacy snapshot without them would
+    # count the whole open gain as banked, so it gets no figure at all.
+    start = _f(starting_capital)
+    has_detail = isinstance(snap.get("positions_detail"), list)
+    if start > 0 and nav > 0 and (has_detail or not snap.get("open_positions")):
+        unrealised = sum(_f(r.get("unrealised_pl")) for r in payload["positions"])
+        payload["portfolio"]["starting_capital"] = start
+        payload["portfolio"]["realised_total"]   = nav - start - unrealised
     return payload
 
 
@@ -1177,6 +1196,12 @@ def _trade_stats(rows: List[dict]) -> dict:
 # FastAPI application
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _starting_capital(config: Optional[dict]) -> float:
+    """``monitoring.web_dashboard.starting_capital``, or 0 when unset."""
+    section = ((config or {}).get("monitoring", {}) or {}).get("web_dashboard", {}) or {}
+    return _f(section.get("starting_capital"))
+
+
 def _read_index_html() -> str:
     try:
         return INDEX_PATH.read_text(encoding="utf-8")
@@ -1266,7 +1291,11 @@ def create_app(
     def api_state() -> JSONResponse:
         snap, err = load_snapshot(app.state.snapshot_path)
         return JSONResponse(
-            build_state_payload(snap, err, halt_lock_path=app.state.halt_lock_path)
+            build_state_payload(
+                snap, err,
+                halt_lock_path   = app.state.halt_lock_path,
+                starting_capital = _starting_capital(app.state.config),
+            )
         )
 
     @app.get("/api/history", dependencies=[Depends(require_token)])
