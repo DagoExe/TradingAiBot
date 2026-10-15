@@ -812,6 +812,28 @@ class TestModifyStopCoversNakedShares:
         assert ok is True
         assert stop_req.call_args.kwargs["qty"] == 19
 
+    def test_level_above_the_market_is_not_submitted(
+        self, order_executor, mock_alpaca_client
+    ):
+        """
+        The NVDA restart of 2026-10-15: a level from yesterday's close against
+        a lower pre-market price.  Alpaca refuses it, so send nothing and
+        report no change — the tracked stop stays as it was.
+        """
+        mock_alpaca_client.get_position.return_value = _make_alpaca_position(
+            symbol="NVDA", qty=30, avg_entry=220.17, current_price=217.30,
+        )
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.StopOrderRequest") as stop_req, \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            ok = order_executor.modify_stop("NVDA", new_stop=218.60)
+
+        assert ok is False
+        stop_req.assert_not_called()
+        mock_alpaca_client.submit_order.assert_not_called()
+
     def test_expired_leg_protects_nothing(
         self, order_executor, mock_alpaca_client
     ):
@@ -1165,6 +1187,114 @@ class TestSweepStopCoverage:
 
         assert repaired == ["AMZN"]
         assert stop_req.call_args.kwargs["qty"] == 20
+
+    def test_price_already_through_the_stop_exits_at_market(
+        self, order_executor, mock_alpaca_client
+    ):
+        """
+        The NVDA case of 2026-10-15: the leg was gone and the pre-market was
+        trading under its level.  Alpaca refuses that stop (42210000), so the
+        sweep retried it once a minute and the shares stayed unprotected.
+        A crossed stop has been hit — sell at market instead.
+        """
+        mock_alpaca_client.get_order_history.return_value = []
+        mock_alpaca_client.get_positions.return_value = [
+            _make_alpaca_position(symbol="NVDA", qty=30, avg_entry=220.16,
+                                  current_price=217.49),
+        ]
+        mock_alpaca_client.is_market_open.return_value = True
+        mock_alpaca_client.submit_order.return_value = _make_order_dict(
+            order_id="exit", side="sell",
+        )
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.StopOrderRequest") as stop_req, \
+             patch("broker.order_executor.MarketOrderRequest") as mkt_req, \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            repaired = order_executor.sweep_stop_coverage({"NVDA": 219.80})
+
+        assert repaired == ["NVDA"]
+        stop_req.assert_not_called()
+        assert mkt_req.call_args.kwargs["qty"] == 30
+
+    def test_breached_exit_sells_only_the_uncovered_shares(
+        self, order_executor, mock_alpaca_client
+    ):
+        """The AMZN case: a live leg still covers 30 of 36 — exit the other 6."""
+        mock_alpaca_client.get_order_history.return_value = [
+            self._leg("AMZN", 30, stop="251.92"),
+        ]
+        mock_alpaca_client.get_positions.return_value = [
+            _make_alpaca_position(symbol="AMZN", qty=36, avg_entry=260.70,
+                                  current_price=250.18, qty_available=6),
+        ]
+        mock_alpaca_client.is_market_open.return_value = True
+        mock_alpaca_client.submit_order.return_value = _make_order_dict(
+            order_id="exit", side="sell",
+        )
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.StopOrderRequest") as stop_req, \
+             patch("broker.order_executor.MarketOrderRequest") as mkt_req, \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            repaired = order_executor.sweep_stop_coverage({"AMZN": 251.92})
+
+        assert repaired == ["AMZN"]
+        stop_req.assert_not_called()
+        assert mkt_req.call_args.kwargs["qty"] == 6
+
+    def test_breach_outside_the_session_waits_for_the_open(
+        self, order_executor, mock_alpaca_client
+    ):
+        """
+        A pre-market print under the level is not a triggered stop: a broker
+        stop would not fire on it, and a market sell queued now would go out
+        at the open even if the open is back above.  Submit nothing yet.
+        """
+        mock_alpaca_client.get_order_history.return_value = []
+        mock_alpaca_client.get_positions.return_value = [
+            _make_alpaca_position(symbol="NVDA", qty=30, avg_entry=220.16,
+                                  current_price=217.49),
+        ]
+        mock_alpaca_client.is_market_open.return_value = False
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.StopOrderRequest") as stop_req, \
+             patch("broker.order_executor.MarketOrderRequest") as mkt_req, \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            repaired = order_executor.sweep_stop_coverage({"NVDA": 219.80})
+
+        assert repaired == []
+        stop_req.assert_not_called()
+        mkt_req.assert_not_called()
+        mock_alpaca_client.submit_order.assert_not_called()
+
+    def test_unknown_price_falls_back_to_the_stop(
+        self, order_executor, mock_alpaca_client
+    ):
+        """No price to compare against is not evidence of a breach."""
+        mock_alpaca_client.get_order_history.return_value = []
+        mock_alpaca_client.get_positions.return_value = [
+            _make_alpaca_position(symbol="QQQ", qty=10, avg_entry=703.96,
+                                  current_price=0.0),
+        ]
+        mock_alpaca_client.submit_order.return_value = _make_order_dict(
+            order_id="new-stop", side="sell",
+        )
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.StopOrderRequest") as stop_req, \
+             patch("broker.order_executor.MarketOrderRequest") as mkt_req, \
+             patch("broker.order_executor.OrderSide", MagicMock()), \
+             patch("broker.order_executor.AlpacaTIF", MagicMock()):
+            repaired = order_executor.sweep_stop_coverage({"QQQ": 705.95})
+
+        assert repaired == ["QQQ"]
+        mkt_req.assert_not_called()
+        assert stop_req.call_args.kwargs["qty"] == 10
 
     def test_unreachable_broker_submits_nothing(
         self, order_executor, mock_alpaca_client

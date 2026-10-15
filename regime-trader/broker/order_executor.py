@@ -235,6 +235,9 @@ class OrderExecutor:
         # its own quantity, and every leg must be tightened / cancelled
         # together or an orphaned leg can sell shares we no longer hold.
         self._stop_order_ids: Dict[str, List[str]]       = {}
+        # Symbols whose stop was crossed outside the session and whose exit
+        # waits for the open — remembered only so the sweep warns once.
+        self._breach_deferred: set = set()
         self._lock = threading.Lock()
 
         # Dry-run state: symbol → simulated notional ($). Stands in for the
@@ -830,6 +833,21 @@ class OrderExecutor:
         if naked <= 0:
             return False
 
+        # The level is computed from the last bar, which outside the session
+        # is yesterday's close: on 2026-10-15 a restart in the pre-market put
+        # NVDA at 218.60 against a 217.30 market, and Alpaca refuses a sell
+        # stop at or above the price (42210000).  Submitting it only buys an
+        # ERROR; returning False leaves the tracked stop unchanged, so the
+        # next bar recomputes the level against a live price.
+        price = float(pos.get("current_price") or 0.0)
+        if 0.0 < price <= stop:
+            logger.warning(
+                "%s: %.4f of %.4f shares have no stop at the broker, but "
+                "%.2f is not below the market (%.2f) — left to the next bar",
+                symbol, naked, held, stop, price,
+            )
+            return False
+
         logger.warning(
             "%s: %.4f of %.4f shares have no stop at the broker — "
             "submitting one at %.2f",
@@ -1330,7 +1348,8 @@ class OrderExecutor:
 
         Returns
         -------
-        list[str]   Symbols for which a replacement stop was submitted.
+        list[str]   Symbols for which a replacement stop — or, when the price
+                    is already through the level, a market exit — was submitted.
         """
         try:
             open_orders = self.client.get_order_history(status="open", limit=500)
@@ -1360,6 +1379,7 @@ class OrderExecutor:
                 covered[sym] = float("inf")
 
         repaired: List[str] = []
+        market_open: Optional[bool] = None   # asked only if a stop was crossed
         for pos in positions:
             if not isinstance(pos, dict):
                 continue
@@ -1374,6 +1394,53 @@ class OrderExecutor:
             )
             if naked <= 0:
                 continue
+
+            # A level the price has already gone through cannot be restored:
+            # Alpaca refuses a sell stop at or above the market (42210000).
+            # Measured 2026-10-15: the GTC stops put back over AMZN and NVDA
+            # at the close were gone by the 04:00 ET pre-market, both names
+            # were by then trading under them, and the sweep resubmitted
+            # 219.80 against a 217.49 market once a minute, logging an ERROR
+            # each time while 30 NVDA shares sat with no protection at all.
+            # A stop that has been crossed has, by definition, been hit, so
+            # do what the stop would have done: sell at market.  But only in
+            # the regular session: a broker stop never fires on an extended-
+            # hours print, and a market sell queued from the pre-market would
+            # go out at the open even if the open is back above the level.
+            # Outside the session wait — the 60-second sweep re-judges the
+            # breach on the session's own prices from the opening minute.
+            # The market sell holds the shares, so the next pass sees them as
+            # unavailable and submits nothing more.
+            price = float(pos.get("current_price") or 0.0)
+            if 0.0 < price <= stop:
+                if market_open is None:
+                    try:
+                        market_open = bool(self.client.is_market_open())
+                    except Exception as exc:
+                        logger.warning(
+                            "sweep_stop_coverage: market clock unreachable: %s", exc,
+                        )
+                        market_open = False
+                if not market_open:
+                    if sym not in self._breach_deferred:
+                        self._breach_deferred.add(sym)
+                        logger.warning(
+                            "%s: %.4f of %.4f shares lost their stop and the "
+                            "price %.2f is already through it (%.2f) — market "
+                            "closed, exit deferred to the session",
+                            sym, naked, held, price, stop,
+                        )
+                    continue
+                self._breach_deferred.discard(sym)
+                logger.warning(
+                    "%s: %.4f of %.4f shares lost their stop and the price "
+                    "%.2f is already through it (%.2f) — exiting at market",
+                    sym, naked, held, price, stop,
+                )
+                if self._submit_market_order(sym, naked, "sell") is not None:
+                    repaired.append(sym)
+                continue
+
             logger.warning(
                 "%s: %.4f of %.4f shares lost their stop — resubmitting at %.2f",
                 sym, naked, held, stop,
