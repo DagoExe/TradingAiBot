@@ -49,6 +49,7 @@ PortfolioState helper
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import tempfile
 from pathlib import Path
@@ -2186,3 +2187,133 @@ class TestCorrelationHalvingCanCreateASell:
 
         assert not dec.approved
         assert dec.rejection_code == RejectionReason.CORRELATION_TOO_HIGH
+
+
+class TestRegimeExposureMult:
+    """risk.regime_exposure_mult scales max_exposure by the signal's vol tier."""
+
+    MULT = {"low": 1.0, "mid": 0.6, "high": 0.3}
+
+    def _rm(self, full_config, mult="default") -> RiskManager:
+        risk = dict(full_config["risk"])
+        if mult == "default":
+            risk["regime_exposure_mult"] = self.MULT
+        elif mult is not None:
+            risk["regime_exposure_mult"] = mult
+        return RiskManager({**full_config, "risk": risk})
+
+    @staticmethod
+    def _sig(tier, **kw):
+        meta = {"sector": "Healthcare"}
+        if tier is not None:
+            meta["vol_tier"] = tier
+        return _make_signal(symbol="NEWSTOCK", entry_price=400.0, stop_loss=380.0,
+                            position_size_pct=0.15, metadata=meta, **kw)
+
+    def test_cap_follows_the_vol_tier(self, full_config):
+        rm = self._rm(full_config)
+        assert rm.exposure_cap(self._sig("LOW"))  == pytest.approx(0.80)
+        assert rm.exposure_cap(self._sig("MID"))  == pytest.approx(0.48)
+        assert rm.exposure_cap(self._sig("HIGH")) == pytest.approx(0.24)
+
+    def test_unknown_or_missing_tier_keeps_the_full_cap(self, full_config):
+        rm = self._rm(full_config)
+        assert rm.exposure_cap(self._sig(None))      == pytest.approx(0.80)
+        assert rm.exposure_cap(self._sig("BOGUS"))   == pytest.approx(0.80)
+
+    def test_no_config_means_no_regime_effect(self, full_config):
+        rm = self._rm(full_config, mult=None)
+        for tier in ("LOW", "MID", "HIGH"):
+            assert rm.exposure_cap(self._sig(tier)) == pytest.approx(0.80)
+
+    def test_multiplier_is_clamped_to_0_1(self, full_config):
+        rm = self._rm(full_config, mult={"low": 1.5, "high": -0.2})
+        assert rm.exposure_cap(self._sig("LOW"))  == pytest.approx(0.80)   # never above max_exposure
+        assert rm.exposure_cap(self._sig("HIGH")) == 0.0
+
+    def test_high_vol_rejects_an_entry_a_calm_regime_accepts(self, full_config):
+        rm = self._rm(full_config)
+        # 2 x 150 x $100 = 30% gross; the new ~13% entry brings it to ~43%
+        positions = {
+            f"SYM{i}": _make_position(f"SYM{i}", shares=150.0, current_price=100.0,
+                                       sector="Energy")
+            for i in range(2)
+        }
+
+        def decide(tier):
+            state = _make_portfolio_state(positions=dict(positions), equity=100_000.0,
+                                          buying_power=200_000.0)
+            return rm.validate_signal(self._sig(tier), state)
+
+        high = decide("HIGH")                      # cap 24% < 43%
+        assert not high.approved
+        assert high.rejection_code == RejectionReason.MAX_EXPOSURE_EXCEEDED
+        assert "24" in high.rejection_reason       # message quotes the regime cap, not 80%
+
+        low = decide("LOW")                        # cap 80% > 43%
+        assert low.rejection_code != RejectionReason.MAX_EXPOSURE_EXCEEDED
+
+    def test_book_over_the_regime_cap_is_trimmed_to_a_pro_rata_share(self, full_config):
+        rm = self._rm(full_config)
+        # 4 x 150 x $100 = 60% gross, all held: fine at 80%, well over the HIGH cap of 24%
+        positions = {
+            f"SYM{i}": _make_position(f"SYM{i}", shares=150.0, current_price=100.0,
+                                       sector="Energy")
+            for i in range(4)
+        }
+        state = _make_portfolio_state(positions=positions, equity=100_000.0)
+        sig   = _make_signal(symbol="SYM0", entry_price=100.0, stop_loss=95.0,
+                             position_size_pct=0.15, metadata={"sector": "Energy"})
+
+        def trimmed(tier):
+            s = dataclasses.replace(sig, metadata={**sig.metadata, "vol_tier": tier})
+            size, is_reduction, _ = rm._classify_reduction(s, state, 0.15, 1.0)
+            return size, is_reduction
+
+        calm_size, calm_reduction = trimmed("LOW")
+        assert calm_size == pytest.approx(0.15) and not calm_reduction   # 60% < 80%: untouched
+
+        hi_size, hi_reduction = trimmed("HIGH")
+        assert hi_size == pytest.approx(0.24 / 4)      # 24% / 4 open positions = 6%
+        assert hi_reduction                            # target < held value -> a sell
+
+
+class TestBacktesterRegimeExposure:
+    """The backtester must apply the same regime-scaled cap as the live RiskManager."""
+
+    def _alloc(self, full_config, tier):
+        from backtest.backtester import Backtester
+        cfg = {
+            **full_config,
+            "risk":     {**full_config["risk"],
+                         "regime_exposure_mult": {"low": 1.0, "mid": 0.6, "high": 0.3}},
+            "backtest": {"risk_free_rate": 0.045},
+            "broker":   {"timeframe": "1Day"},
+        }
+        symbols = [f"SYM{i}" for i in range(10)]
+        meta    = {"vol_tier": tier} if tier else {}
+        signals = [
+            _make_signal(symbol=s, entry_price=400.0, stop_loss=380.0,
+                         position_size_pct=0.95, leverage=1.25, metadata=dict(meta))
+            for s in symbols
+        ]
+        return Backtester(cfg, symbols)._risk_capped_allocation(signals)
+
+    def test_each_tier_caps_at_its_share(self, full_config):
+        assert self._alloc(full_config, "LOW")  == pytest.approx(0.80)
+        assert self._alloc(full_config, "MID")  == pytest.approx(0.48)
+        assert self._alloc(full_config, "HIGH") == pytest.approx(0.24)
+
+    def test_missing_tier_is_uncapped_beyond_max_exposure(self, full_config):
+        assert self._alloc(full_config, None) == pytest.approx(0.80)
+
+    def test_below_the_cap_nothing_is_scaled(self, full_config):
+        from backtest.backtester import Backtester
+        cfg = {**full_config,
+               "risk": {**full_config["risk"],
+                        "regime_exposure_mult": {"high": 0.3}},
+               "backtest": {"risk_free_rate": 0.045}, "broker": {"timeframe": "1Day"}}
+        sig = _make_signal(entry_price=400.0, stop_loss=380.0, position_size_pct=0.95,
+                           leverage=1.0, metadata={"vol_tier": "HIGH"})
+        expected = (0.02 * 400.0) / (3.0 * 20.0)       # one symbol, 13% < 24% cap
+        assert Backtester(cfg, ["SPY"])._risk_capped_allocation([sig]) == pytest.approx(expected)

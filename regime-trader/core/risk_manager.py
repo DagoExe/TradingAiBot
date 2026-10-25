@@ -765,8 +765,16 @@ class RiskManager:
         self._max_risk_per_trade    = float(risk_cfg.get("max_risk_per_trade",    0.01))
         self._max_portfolio_risk    = float(risk_cfg.get("max_portfolio_risk",    0.025))
         self._max_exposure          = float(risk_cfg.get("max_exposure",          0.80))
+        # Per-regime scaling of max_exposure, keyed by the signal's vol tier.
+        # Clamped to [0, 1]: a regime may tighten the cap, never lift it above
+        # the hard ceiling.  A missing tier means 1.0 (no regime effect).
+        mult_cfg = risk_cfg.get("regime_exposure_mult") or {}
+        self._regime_exposure_mult: Dict[str, float] = {
+            str(tier).lower(): min(1.0, max(0.0, float(m)))
+            for tier, m in mult_cfg.items()
+        }
         self._max_leverage          = float(risk_cfg.get("max_leverage",          1.25))
-        self._max_single_position   = float(risk_cfg.get("max_single_position",   0.15))
+        self._max_single_position  = float(risk_cfg.get("max_single_position",   0.15))
         self._max_concurrent        = int(  risk_cfg.get("max_concurrent",        5   ))
         self._max_daily_trades      = int(  risk_cfg.get("max_daily_trades",      20  ))
         self._max_dd_from_peak      = float(risk_cfg.get("max_dd_from_peak",      0.10))
@@ -1495,7 +1503,8 @@ class RiskManager:
 
         target_value = size_pct * equity * leverage
 
-        cap_value = self._max_exposure * equity
+        exposure_cap = self.exposure_cap(signal)
+        cap_value    = exposure_cap * equity
         if portfolio_state.gross_exposure > cap_value:
             n_open     = max(portfolio_state.n_open_positions, 1)
             fair_share = cap_value / n_open
@@ -1504,7 +1513,7 @@ class RiskManager:
                 size_pct     = fair_share / (equity * leverage)
                 mods.append(
                     f"Portfolio at {portfolio_state.gross_exposure / equity:.0%} gross "
-                    f"(cap {self._max_exposure:.0%}) — target trimmed to the "
+                    f"(cap {exposure_cap:.0%}) — target trimmed to the "
                     f"${fair_share:,.0f} pro-rata share so the excess is sold down"
                 )
 
@@ -1568,11 +1577,12 @@ class RiskManager:
             if signal.symbol in existing_pos else 0.0
         )
         new_gross_pct = (portfolio_state.gross_exposure - held_value + new_value) / equity
-        if new_gross_pct > self._max_exposure:
+        exposure_cap = self.exposure_cap(signal)
+        if new_gross_pct > exposure_cap:
             return (
                 RejectionReason.MAX_EXPOSURE_EXCEEDED,
                 f"Adding {signal.symbol} would bring gross exposure to "
-                f"{new_gross_pct:.2%} (max {self._max_exposure:.2%})",
+                f"{new_gross_pct:.2%} (max {exposure_cap:.2%})",
             )
 
         # Sector exposure
@@ -1760,6 +1770,20 @@ class RiskManager:
         )
 
     # ── Convenience: compute position size for external callers ───────────────
+
+    def exposure_cap(self, signal: "Signal") -> float:
+        """
+        Gross-exposure ceiling (fraction of NAV) for the regime behind ``signal``.
+
+        ``max_exposure`` scaled by ``risk.regime_exposure_mult`` for the
+        signal's vol tier (LOW / MID / HIGH).  The per-signal size limits
+        alone cannot differentiate regimes: every strategy's target sits well
+        above the 15 % single-position cap, so the gross cap is the one limit
+        that can make a volatile regime hold less than a calm one.
+        """
+        metadata = getattr(signal, "metadata", None) or {}
+        tier     = str(metadata.get("vol_tier", "")).lower()
+        return self._max_exposure * self._regime_exposure_mult.get(tier, 1.0)
 
     def compute_risk_capped_size(self, signal: "Signal") -> float:
         """

@@ -529,6 +529,10 @@ strategy:
 risk:
   max_risk_per_trade:   0.01   # 1 % equity per trade
   max_exposure:         0.80   # 80 % gross long exposure
+  regime_exposure_mult:         # share of max_exposure held per vol tier
+    low:  1.0                   #   → 80 % of NAV
+    mid:  0.6                   #   → 48 %
+    high: 0.3                   #   → 24 %
   max_leverage:         1.25
   max_single_position:  0.15   # 15 % per symbol
   max_concurrent:       10     # simultaneous open positions (= whole universe)

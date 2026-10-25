@@ -91,6 +91,10 @@ class BacktestConfig:
     train_window:    int   = 252
     test_window:     int   = 126
     step_size:       int   = 126
+    # Bars skipped before the first training window so its features have their
+    # indicator history behind them (SMA-200 + 252-bar z-score first go valid
+    # at bar ~162).  Without it every IS window loses ~160 of its 252 bars.
+    feature_warmup:  int   = 170
     risk_free_rate:  float = 0.045
     rebalance_threshold: float = 0.10
     commission:      float = 0.0         # Alpaca is commission-free
@@ -179,7 +183,8 @@ class Backtester:
             train_window         = raw_cfg.get("train_window",    252),
             test_window          = raw_cfg.get("test_window",     126),
             step_size            = raw_cfg.get("step_size",       126),
-            risk_free_rate       = raw_cfg.get("risk_free_rate",  0.045),
+            feature_warmup       = raw_cfg.get("feature_warmup",  170),
+            risk_free_rate      = raw_cfg.get("risk_free_rate",  0.045),
             rebalance_threshold  = config.get("strategy", {}).get(
                 "rebalance_threshold", 0.10
             ),
@@ -342,8 +347,7 @@ class Backtester:
         primary_bars = bars_by_sym[primary_sym]
 
         # ── IS: train HMM ────────────────────────────────────────────────────
-        is_bars    = primary_bars.iloc[fold_indices.train_start: fold_indices.train_end]
-        is_feats   = self._feature_engineer.build_hmm_features(is_bars)
+        is_feats   = self._is_features(primary_bars, fold_indices)
 
         engine = HMMEngine(self.config.get("hmm", {}))
 
@@ -385,6 +389,27 @@ class Backtester:
             n_states_selected = fit_result.n_states,
             bic               = fit_result.bic,
         )
+
+    def _is_features(
+        self,
+        primary_bars: pd.DataFrame,
+        fi:           FoldIndices,
+    ) -> pd.DataFrame:
+        """
+        HMM features for the IS window, built like the OOS ones.
+
+        The features are computed on the history up to ``train_end`` and only
+        then cut to the training window.  Computing them on the window alone
+        wastes its first ~160 bars on indicator warm-up (leaving ~91 of 252)
+        and trains the HMM on features scaled differently from the ones it
+        sees out of sample, where they are built from the whole history.
+        Every feature is causal, so row t never depends on a bar after t and
+        nothing after ``train_end`` is touched.
+        """
+        feats = self._feature_engineer.build_hmm_features(
+            primary_bars.iloc[: fi.train_end]
+        )
+        return feats.loc[feats.index >= primary_bars.index[fi.train_start]]
 
     # ─────────────────────────────────────────────────────────────────────────
     # OOS bar-by-bar simulation
@@ -555,7 +580,8 @@ class Backtester:
         Then the gross-exposure limit is applied the same way live does:
         gross exposure is measured on NOTIONALS (size × leverage, i.e. the
         market value the positions actually carry) and scaled down
-        proportionally when it exceeds ``risk.max_exposure``.
+        proportionally when it exceeds ``risk.max_exposure`` scaled by the
+        regime's ``risk.regime_exposure_mult`` (RiskManager.exposure_cap).
 
         NOT simulated (as live checks that depend on runtime state):
         max_concurrent, correlation, sector, buying power, spread, dedup.
@@ -568,16 +594,19 @@ class Backtester:
             return 0.0
 
         total_notional = 0.0
+        cap            = self._max_exposure
         for sig in signals:
             if sig.direction != Direction.LONG:
                 continue
             size = self._risk_manager.compute_risk_capped_size(sig)
             total_notional += size * sig.leverage
+            # All signals of a bar share one regime, hence one vol tier.
+            cap = min(cap, self._risk_manager.exposure_cap(sig))
 
         if total_notional <= 0:
             return 0.0
-        if total_notional > self._max_exposure > 0:
-            total_notional = self._max_exposure
+        if total_notional > cap > 0:
+            total_notional = cap
         return float(total_notional)
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -687,7 +716,9 @@ class Backtester:
         step    = self._bt_config.step_size
 
         folds: list[FoldIndices] = []
-        start = 0
+        # Leave room for indicator warm-up before the first training window,
+        # but never so much that the data no longer fits a single fold.
+        start = min(self._bt_config.feature_warmup, max(0, n - train_w - test_w))
         fold_id = 0
 
         while start + train_w + test_w <= n:

@@ -166,6 +166,20 @@ risk:
   # Maximum total gross market exposure as a fraction of NAV
   max_exposure: 0.80
 
+  # Share of max_exposure the book may hold in each volatility tier.
+  # Without this the regime has almost no say in how much is invested: every
+  # strategy asks for far more than max_single_position (15%) per symbol, so
+  # position sizes come out the same in every regime and, summed over the
+  # universe, always exceed max_exposure -> the book sat at 80% in calm and in
+  # crashing markets alike.  This is the limit that lets a regime hold less.
+  # low=1.0 -> 80%, mid=0.6 -> 48%, high=0.3 -> 24% of NAV.  Values are
+  # clamped to [0, 1]; a missing tier counts as 1.0.  Not tuned on results:
+  # change them only for a reason, then re-run the backtest.
+  regime_exposure_mult:
+    low:  1.0
+    mid:  0.6
+    high: 0.3
+
   # Hard leverage cap (NAV × max_leverage = maximum gross notional)
   max_leverage: 1.25
 
@@ -229,6 +243,10 @@ backtest:
 
   # Number of bars to step forward between successive train/test splits
   step_size: 126       # non-overlapping OOS windows
+
+  # Bars skipped before the first training window so its features (SMA-200,
+  # 252-bar z-score) are valid for the whole window; first valid bar is ~162
+  feature_warmup: 170
 
   # Annualised risk-free rate used for Sharpe / Sortino calculations
   risk_free_rate: 0.045
