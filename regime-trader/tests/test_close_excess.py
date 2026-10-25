@@ -739,7 +739,7 @@ class TestShippedTrailingConfig:
     def _cfg(self):
         import yaml, pathlib
         root = pathlib.Path(__file__).resolve().parent.parent
-        cfg = yaml.safe_load((root / "config" / "settings.yaml").read_text())
+        cfg = yaml.safe_load((root / "config" / "settings.yaml").read_text(encoding="utf-8"))
         return cfg["strategy"]["trailing_stop"]
 
     def test_arming_can_never_leave_the_stop_below_entry(self):

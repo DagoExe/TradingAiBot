@@ -51,3 +51,6 @@ docker-compose.override.yml
 .DS_Store
 Thumbs.db
 models/
+
+# Backtest exports (--export results_*)
+results*/

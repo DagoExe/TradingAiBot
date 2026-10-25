@@ -283,6 +283,10 @@ def _load_bars(
     """
     try:
         from data.market_data import MarketData
+        if end is None:
+            # Offline runs stop just short of "now" so the history comes from
+            # the complete SIP feed rather than the patchy free-plan IEX one.
+            end = (pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=30)).isoformat()
         md   = MarketData(config)
         bars = md.get_bars(
             symbols   = symbols,
@@ -3387,7 +3391,7 @@ def run_backtest(config: dict, args: argparse.Namespace) -> None:
     if args.export:
         out = Path(args.export)
         out.mkdir(parents=True, exist_ok=True)
-        perf.export_csv(perf_obj, result.all_trades, result.regime_history, str(out))
+        perf.export_csv(nav_s, result.all_trades, result.regime_history, str(out))
         logger.info("Results exported to %s", out.resolve())
 
     # NOTE: --backtest and --stress-test are mutually exclusive CLI modes;

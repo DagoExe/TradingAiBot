@@ -106,6 +106,26 @@ def _rest_data_feed():
     return DataFeed.SIP if name == "sip" else DataFeed.IEX
 
 
+# SIP data older than this is available on every plan, free included.
+_SIP_HISTORY_DELAY = pd.Timedelta(minutes=20)
+
+
+def _historical_data_feed(end: Optional[pd.Timestamp]):
+    """
+    DataFeed for a historical bar request ending at ``end``.
+
+    The free-plan IEX feed has an incomplete history (e.g. SPY starts in
+    2018-11 with a 634-day hole, QQQ in 2020-07), which silently starves the
+    back-test.  SIP is permitted for data older than 15 minutes on every
+    plan, so a range that ends well in the past uses SIP regardless of
+    ALPACA_DATA_FEED; anything reaching up to "now" keeps the configured feed.
+    """
+    from alpaca.data.enums import DataFeed
+    if end is not None and end <= pd.Timestamp.now(tz="UTC") - _SIP_HISTORY_DELAY:
+        return DataFeed.SIP
+    return _rest_data_feed()
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Configuration dataclass
 # ─────────────────────────────────────────────────────────────────────────────
@@ -372,7 +392,7 @@ class AlpacaClient:
         timeframe:  str,
         start:      str,
         end:        Optional[str] = None,
-        limit:      int  = 10_000,
+        limit:      Optional[int] = None,
         adjustment: str  = "all",
     ) -> pd.DataFrame:
         """
@@ -384,7 +404,10 @@ class AlpacaClient:
         timeframe  : str   e.g. "1Day", "1Hour", "5Min"
         start      : str   ISO-8601 date/datetime (UTC assumed if no tz).
         end        : str | None   Defaults to most-recent available bar.
-        limit      : int   Max bars per symbol (Alpaca max = 10 000).
+        limit      : int | None   Cap on the TOTAL bars across all symbols (Alpaca
+                     applies it to the whole response, not per symbol, and
+                     returns symbols alphabetically — a cap silently drops the
+                     last symbols).  None (default) pages through everything.
         adjustment : str   "raw" | "split" | "dividend" | "all"
 
         Returns
@@ -395,14 +418,16 @@ class AlpacaClient:
         """
         self._ensure_connected()
         tf = self._parse_timeframe(timeframe)
+        start_ts = pd.Timestamp(start, tz="UTC")
+        end_ts   = pd.Timestamp(end, tz="UTC") if end else None
         request = StockBarsRequest(
             symbol_or_symbols = symbols,
             timeframe         = tf,
-            start             = pd.Timestamp(start, tz="UTC"),
-            end               = pd.Timestamp(end, tz="UTC") if end else None,
+            start             = start_ts,
+            end               = end_ts,
             limit             = limit,
             adjustment        = adjustment,
-            feed              = _rest_data_feed(),
+            feed              = _historical_data_feed(end_ts),
         )
         response = self._with_retry(self._data_client.get_stock_bars, request)
         return self._bars_to_df(response, symbols)
