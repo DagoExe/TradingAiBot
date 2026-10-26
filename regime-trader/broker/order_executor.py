@@ -226,6 +226,12 @@ class OrderExecutor:
         self._default_tif   = str(_broker.get("time_in_force", "day"))
         self._rebalance_th  = float(_strategy.get("rebalance_threshold", 0.10))
         self._use_brackets  = bool(_broker.get("use_bracket_orders", True))
+        # Optional floor override (small accounts).  Left unset, the module
+        # constant applies — read at call time, not cached here.
+        _min_usd = _broker.get("min_order_usd")
+        self._min_order_override: Optional[float] = (
+            None if _min_usd is None else float(_min_usd)
+        )
 
         # Order state
         self._open_orders:    Dict[str, OrderRecord]    = {}  # order_id → record
@@ -311,7 +317,7 @@ class OrderExecutor:
         # ~9% of NAV each against a 10% threshold meant that selling one out
         # COMPLETELY scored 9.1% and was skipped as too small to bother
         # with, so no reduction could fire at all, in any market.
-        has_position = abs(current_notional) > _MIN_ORDER_USD
+        has_position = abs(current_notional) > self._min_order_usd()
         if has_position:
             drift = abs(delta_notional) / abs(current_notional)
             if drift < self._rebalance_th:
@@ -362,10 +368,11 @@ class OrderExecutor:
             return []
 
         # Minimum notional guard
-        if abs(qty_signed) * price < _MIN_ORDER_USD:
+        min_usd = self._min_order_usd()
+        if abs(qty_signed) * price < min_usd:
             logger.debug(
                 "execute_signal: %s notional=%.2f < min=%.0f — skipped",
-                sym, abs(qty_signed) * price, _MIN_ORDER_USD,
+                sym, abs(qty_signed) * price, min_usd,
             )
             return []
 
@@ -435,7 +442,7 @@ class OrderExecutor:
             remaining = self._remaining_shares(current_notional, price, abs_qty)
             # A remainder too small to trade is a remainder that can never be
             # sold later: fold it into this order and close the position out.
-            if 0 < remaining and remaining * price < _MIN_ORDER_USD:
+            if 0 < remaining and remaining * price < min_usd:
                 folded = abs_qty + remaining
                 if free is not None:
                     folded = min(folded, free)
@@ -443,7 +450,7 @@ class OrderExecutor:
                     logger.info(
                         "execute_signal: %s remainder %.4f shares (< $%.0f) folded "
                         "into the sell — closing the position out",
-                        sym, folded - abs_qty, _MIN_ORDER_USD,
+                        sym, folded - abs_qty, min_usd,
                     )
                     abs_qty   = folded
                     remaining = 0.0
@@ -1228,6 +1235,12 @@ class OrderExecutor:
             return round(raw, 3)   # Alpaca fractional precision = 3 dp
         else:
             return float(int(raw))  # truncate toward zero
+
+    def _min_order_usd(self) -> float:
+        """Smallest order worth sending: ``broker.min_order_usd`` if set, else the default."""
+        if self._min_order_override is not None:
+            return self._min_order_override
+        return _MIN_ORDER_USD
 
     def _cancel_stop_orders(self, symbol: str) -> List[str]:
         """

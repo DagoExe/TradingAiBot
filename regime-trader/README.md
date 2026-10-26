@@ -544,6 +544,17 @@ risk:
   max_dd_from_peak:     0.10   # -10 % from peak → HALT_ALL
 ```
 
+### Small accounts (`config/settings_small.yaml`)
+
+A profile for a few hundred dollars. It `extends: settings.yaml`, so it only lists
+what changes: three symbols (SPY first), fractional shares, no leverage, and the
+$100 order/position floors lowered to $5 (`broker.min_order_usd`,
+`risk.min_position_usd`). Run it with `--config config/settings_small.yaml`.
+
+Open point: the bot sends entry + stop as one OTO/bracket order, and Alpaca does
+not document that for fractional quantities. Try it on the paper account; if
+orders are rejected, set `broker.use_bracket_orders: false` (no broker-side stop).
+
 ### `backtest`
 
 ```yaml

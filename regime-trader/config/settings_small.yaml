@@ -1,0 +1,53 @@
+# Profile for a very small account (~200 EUR, roughly 230 USD).
+#
+#   python main.py --config config/settings_small.yaml --dry-run
+#   python main.py --config config/settings_small.yaml
+#   python main.py --config config/settings_small.yaml --backtest --start 2019-01-01 --end 2024-01-01 --compare
+#
+# Everything not listed here is inherited from settings.yaml; only the keys
+# below change.  Lists (broker.symbols) are replaced, not appended.
+#
+# Why each override exists
+# ------------------------
+# * Whole shares are useless at this size: SPY alone is ~760 USD.  Fractional
+#   shares let a few dollars buy a slice of each ETF.
+# * The default floors (100 USD per order / per position) would reject almost
+#   every order: the HIGH-volatility cap is 24% of NAV, ~55 USD in total.
+# * Margin needs a larger account than this, so leverage stays at 1.0x.
+# * Three symbols instead of ten: ten positions of ~10-20 USD each is noise.
+#   SPY stays first, because the HMM is fitted on the first symbol.
+#
+# OPEN QUESTION - protective stops
+# --------------------------------
+# The bot sends entry + stop-loss as one OTO/bracket order.  Alpaca documents
+# fractional DAY orders for market / limit / stop / stop-limit, but does not
+# say whether OTO/bracket works with a fractional quantity.  Test it on the
+# PAPER account first.  If orders are rejected ("submit_bracket_order failed"
+# in logs/main.log), set use_bracket_orders to false - the bot then enters
+# without a broker-side stop.
+#
+# Expect the exposure to stay low: with 3 symbols and max_single_position at
+# 15%, the book cannot reach the 80% calm-regime cap (3 x 15% = 45% at most).
+# That is deliberate - it keeps this profile no riskier than the default one.
+
+extends: settings.yaml
+
+broker:
+  symbols:
+    - SPY
+    - QQQ
+    - IWM
+  fractional_shares: true
+  use_bracket_orders: true
+  min_order_usd: 5
+
+strategy:
+  low_vol_leverage: 1.0
+
+risk:
+  min_position_usd: 5
+  max_leverage: 1.0
+  max_concurrent: 3
+
+backtest:
+  initial_capital: 230

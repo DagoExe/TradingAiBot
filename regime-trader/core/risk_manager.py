@@ -781,6 +781,11 @@ class RiskManager:
         self._max_bid_ask_spread    = float(risk_cfg.get("max_bid_ask_spread",
                                                          self.MAX_BID_ASK_SPREAD))
 
+        # Smallest entry worth taking.  The class default ($100) suits a normal
+        # account; a small one lowers it via risk.min_position_usd.
+        if "min_position_usd" in risk_cfg:
+            self.MIN_POSITION_DOLLARS = float(risk_cfg["min_position_usd"])
+
         # Max correlated sector exposure (hardcoded per spec, not in settings)
         self._max_sector_exposure   = 0.30
 
@@ -1770,6 +1775,11 @@ class RiskManager:
         )
 
     # ── Convenience: compute position size for external callers ───────────────
+
+    @property
+    def leverage_ceiling(self) -> float:
+        """Highest leverage any signal may get: min(low_vol_leverage, max_leverage)."""
+        return min(self._low_vol_leverage, self._max_leverage)
 
     def exposure_cap(self, signal: "Signal") -> float:
         """

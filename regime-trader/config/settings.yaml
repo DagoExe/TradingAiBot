@@ -251,6 +251,19 @@ backtest:
   # Annualised risk-free rate used for Sharpe / Sortino calculations
   risk_free_rate: 0.045
 
+  # Play the protective stops and the drawdown circuit breaker bar by bar, as
+  # the live bot would.  Off, the back-test only follows the allocation model
+  # and ignores both - so its drawdowns are not those of the running bot.
+  # On daily bars the intraday path is invisible: a stop fills at its price
+  # (or at the open on a gap), a breaker halt exits where the breaker fires,
+  # and the loss on that day is capped there.
+  simulate_stops: true
+  simulate_circuit_breaker: true
+
+  # Bars the book stays flat after a HALT_ALL (live: until the operator
+  # deletes trading_halted.lock).  It then restarts from a fresh equity peak.
+  halt_all_resume_bars: 21
+
 # ── Monitoring & Alerting ─────────────────────────────────────────────────────
 monitoring:
   # How often (seconds) the Rich terminal dashboard refreshes

@@ -169,7 +169,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
 # Configuration
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def load_config(config_path: str) -> dict:
+def _deep_merge(base: dict, override: dict) -> dict:
+    """Return ``base`` with ``override`` laid over it; nested dicts merge, anything else replaces."""
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _read_config_file(config_path: str, _seen: Optional[tuple] = None) -> dict:
+    """
+    Read one YAML config, resolving an optional top-level ``extends: other.yaml``.
+
+    The base path is relative to the file that names it.  The extending file
+    only needs the keys it changes; lists (e.g. broker.symbols) are replaced,
+    not appended.
+    """
     import yaml
     path = Path(config_path)
     if not path.exists():
@@ -179,10 +197,23 @@ def load_config(config_path: str) -> dict:
             f"Configuration file not found: {config_path}\n"
             f"Expected at: {path.resolve()}"
         )
+    resolved = path.resolve()
+    seen = (_seen or ()) + (resolved,)
+    if _seen and resolved in _seen:
+        raise ValueError(f"Circular 'extends' in configuration: {resolved}")
     with open(path, encoding="utf-8") as fh:
         config = yaml.safe_load(fh)
     if not isinstance(config, dict):
         raise ValueError(f"Invalid configuration file: {config_path}")
+    parent = config.pop("extends", None)
+    if parent:
+        base = _read_config_file(str(path.parent / parent), seen)
+        config = _deep_merge(base, config)
+    return config
+
+
+def load_config(config_path: str) -> dict:
+    config = _read_config_file(config_path)
     required = ["broker", "hmm", "strategy", "risk", "backtest"]
     missing  = [s for s in required if s not in config]
     if missing:
@@ -3352,6 +3383,20 @@ def run_web_dashboard_mode(config: dict, args: argparse.Namespace) -> None:
         pass
 
 
+def _print_risk_events(events: "pd.DataFrame") -> None:
+    """Summarise the stop-outs and circuit-breaker halts a back-test played."""
+    stops   = events[events["type"] == "stop"]
+    breaker = events[events["type"] == "breaker"]
+    print("\n── Simulated risk events ──")
+    if len(stops):
+        pnl = stops["pnl_pct"].dropna()
+        print(f"  Stop-outs        : {len(stops)}  (gap fills {int(stops['gap'].sum())})"
+              f"   avg P&L {pnl.mean():+.2%}   in profit {(pnl > 0).mean():.0%}")
+    if len(breaker):
+        by_level = breaker["level"].value_counts().to_dict()
+        print(f"  Breaker halts    : {len(breaker)}  {by_level}")
+
+
 def run_backtest(config: dict, args: argparse.Namespace) -> None:
     """Walk-forward backtester with optional benchmark comparison."""
     from backtest.backtester  import Backtester
@@ -3388,9 +3433,15 @@ def run_backtest(config: dict, args: argparse.Namespace) -> None:
     if args.compare and result.benchmark_results:
         perf.print_benchmark_comparison(result.benchmark_results)
 
+    events = result.metadata.get("events")
+    if events is not None and len(events):
+        _print_risk_events(events)
+
     if args.export:
         out = Path(args.export)
         out.mkdir(parents=True, exist_ok=True)
+        if events is not None and len(events):
+            events.to_csv(out / "events.csv", index=False)
         perf.export_csv(nav_s, result.all_trades, result.regime_history, str(out))
         logger.info("Results exported to %s", out.resolve())
 
