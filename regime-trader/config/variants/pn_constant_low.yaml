@@ -1,0 +1,5 @@
+# Null: one regime (LOW) on every bar, sized as live (per_symbol).
+extends: e_per_symbol.yaml
+hmm:
+  regime_source: constant
+  constant_tier: low

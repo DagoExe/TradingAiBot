@@ -1,0 +1,6 @@
+# Null: one regime (MID) on every bar, back-test sized as before (pooled).
+# Same symbols and signals as baseline, no regime: what the exposure alone is worth.
+extends: baseline.yaml
+hmm:
+  regime_source: constant
+  constant_tier: mid

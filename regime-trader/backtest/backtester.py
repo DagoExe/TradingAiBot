@@ -68,6 +68,16 @@ whose stop the open has already crossed is skipped, as live skips it.
 
 HMM is trained on the PRIMARY symbol (symbols[0] or configurable).
 The regime signal is applied uniformly to all symbols.
+
+Null regime sources
+-------------------
+``hmm.regime_source: constant | shuffled`` replace the regime with a null
+(see backtest/regime_nulls.py): one tier on every bar, or the model's own
+out-of-sample path with its runs in a seeded random order.  Everything else
+— symbols, signals, sizing, stops — is the same, so the difference to the
+``hmm`` run is what the regime's timing is worth.  The fitted paths are kept
+on the instance, so re-running with another ``set_shuffle_seed`` does not
+refit the HMM.
 """
 
 from __future__ import annotations
@@ -81,6 +91,13 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
+from backtest.regime_nulls import (
+    NULL_SOURCES,
+    RegimeStep,
+    ReplayEngine,
+    constant_regime,
+    shuffled_steps,
+)
 from core.hmm_engine import HMMEngine, build_regime_engine
 from core.regime_strategies import (
     Direction,
@@ -188,6 +205,8 @@ class FoldResult:
     n_states_selected: int
     bic:               float
     performance:       Optional[dict] = None
+    exposure_series:   Optional[pd.Series] = None      # gross exposure / NAV at each close
+    regime_detail:     Optional[pd.DataFrame] = None   # per bar: strategy tier, state, posterior
 
 
 @dataclass
@@ -302,10 +321,26 @@ class Backtester:
             self._live_risk = RiskManager(config)
             self._live_risk._circuit_breaker = _MirrorBreaker()
         self._sizing = self._bt_config.sizing      # this run's; see run()
+        # Regime source.  The null ones (constant / shuffled) are back-test only.
+        hmm_cfg = config.get("hmm", {}) or {}
+        self._regime_source = str(hmm_cfg.get("regime_source", "hmm")).lower()
+        self._shuffle_seed  = int(hmm_cfg.get("shuffle_seed", 0) or 0)
+        self._constant_tier = str(hmm_cfg.get("constant_tier", "mid")).lower()
+        if self._regime_source == "constant":
+            constant_regime(self._constant_tier)          # validates the tier
+        # shuffled: fold → (fit result, model path, tiers), reused by later runs on the same bars
+        self._paths: dict = {}
+        self._paths_key = None
+        self._oos_exposure: Optional[pd.Series] = None
+        self._oos_detail:   Optional[pd.DataFrame] = None
         self._sectors       = dict(config.get("broker", {}).get("sectors", {}) or {})
         self._min_order_usd = float(config.get("broker", {}).get("min_order_usd", 100.0))
         # Lazily import to avoid circular dependency at module level
         self._perf_analyzer = None
+
+    def set_shuffle_seed(self, seed: int) -> None:
+        """Seed of the run order for ``regime_source: shuffled`` (the fitted paths are kept)."""
+        self._shuffle_seed = int(seed)
 
     # ─────────────────────────────────────────────────────────────────────────
     # Main entry point
@@ -354,6 +389,18 @@ class Backtester:
             )
             self._sizing = "pooled"
 
+        primary  = bars_by_sym[self.symbols[0]]
+        data_key = (tuple(self.symbols), len(primary), primary.index[0], primary.index[-1],
+                    float(primary["close"].sum()))
+        if data_key != self._paths_key:          # other bars: the kept paths do not apply
+            self._paths, self._paths_key = {}, data_key
+        if self._live_risk is not None:
+            # A fresh one per run: its duplicate-order guard remembers the last
+            # order time per symbol, and a second run's bars start BEFORE the
+            # first run's last ones — every entry would read as a duplicate.
+            self._live_risk = RiskManager(self.config)
+            self._live_risk._circuit_breaker = _MirrorBreaker()
+
         fold_indices = self._build_folds(bars_by_sym)
         if not fold_indices:
             raise ValueError(
@@ -393,6 +440,10 @@ class Backtester:
             current_nav = float(result.nav_series.iloc[-1]) if not result.nav_series.empty else current_nav
 
         combined_nav   = self._stitch_nav_series(fold_results)
+        expo_parts     = [f.exposure_series for f in fold_results if f.exposure_series is not None]
+        exposure       = pd.concat(expo_parts).sort_index() if expo_parts else pd.Series(dtype=float)
+        detail_parts   = [f.regime_detail for f in fold_results if f.regime_detail is not None]
+        regime_detail  = pd.concat(detail_parts, ignore_index=True) if detail_parts else pd.DataFrame()
         all_trades     = self._concat_trade_logs(fold_results)
         regime_history = self._concat_regime_history(fold_results)
 
@@ -434,6 +485,9 @@ class Backtester:
                 "simulate_stops":           self._bt_config.simulate_stops,
                 "simulate_circuit_breaker": self._bt_config.simulate_circuit_breaker,
                 "events": pd.DataFrame(self._events),
+                "exposure": exposure,
+                "regimes":  regime_detail,
+                "regime_source": self._regime_source,
             },
         )
 
@@ -472,6 +526,9 @@ class Backtester:
         primary_sym  = self.symbols[0]
         primary_bars = bars_by_sym[primary_sym]
 
+        if self._regime_source in NULL_SOURCES:
+            return self._null_fold(bars_by_sym, fold_indices, fold_id, start_nav)
+
         # ── IS: train HMM ────────────────────────────────────────────────────
         is_feats   = self._is_features(primary_bars, fold_indices)
 
@@ -502,19 +559,107 @@ class Backtester:
             bars_by_sym, fold_indices, engine, orchestrator, start_nav
         )
 
-        te = fold_indices.test_end - 1
+        return self._fold_result(primary_bars, fold_indices, fold_id, nav_series,
+                                 regime_series, trade_log, fit_result.n_states, fit_result.bic)
+
+    def _fold_result(self, primary_bars, fi, fold_id, nav_series, regime_series, trade_log,
+                     n_states, bic) -> FoldResult:
+        te = fi.test_end - 1
         return FoldResult(
             fold_id           = fold_id,
-            train_start       = primary_bars.index[fold_indices.train_start],
-            train_end         = primary_bars.index[fold_indices.train_end - 1],
-            test_start        = primary_bars.index[fold_indices.test_start],
+            train_start       = primary_bars.index[fi.train_start],
+            train_end         = primary_bars.index[fi.train_end - 1],
+            test_start        = primary_bars.index[fi.test_start],
             test_end          = primary_bars.index[min(te, len(primary_bars) - 1)],
             nav_series        = nav_series,
             regime_series     = regime_series,
             trade_log         = trade_log,
-            n_states_selected = fit_result.n_states,
-            bic               = fit_result.bic,
+            n_states_selected = n_states,
+            bic               = bic,
+            exposure_series   = self._oos_exposure,
+            regime_detail     = self._oos_detail,
         )
+
+    def _null_fold(
+        self,
+        bars_by_sym:  dict[str, pd.DataFrame],
+        fi:           FoldIndices,
+        fold_id:      int,
+        start_nav:    float,
+    ) -> FoldResult:
+        """
+        One fold under a null regime source: the same simulation, fed a
+        prepared regime path through :class:`ReplayEngine`.
+
+        ``constant`` — every bar in ``hmm.constant_tier``.
+        ``shuffled`` — the HMM fitted exactly as for ``hmm``, its OOS path
+        computed bar by bar as the simulation would (kept for later seeds),
+        and the runs of that path permuted with ``(shuffle_seed, fold)``.
+        """
+        primary_bars = bars_by_sym[self.symbols[0]]
+        n_bars       = fi.test_end - fi.test_start
+        if self._regime_source == "constant":
+            infos, step   = constant_regime(self._constant_tier)
+            orchestrator  = StrategyOrchestrator(self.config, infos, self.symbols)
+            engine        = ReplayEngine([step] * n_bars)
+            n_states, bic = 1, float("nan")
+        else:
+            key = (fold_id, fi.train_start, fi.test_start, fi.test_end)
+            if key not in self._paths:
+                self._paths[key] = self._model_path(primary_bars, fi, fold_id)
+            fit_result, steps, tiers = self._paths[key]
+            if fit_result is None:
+                return self._empty_fold_result(fold_id, fi, primary_bars, start_nav)
+            orchestrator  = StrategyOrchestrator(self.config, fit_result.regime_infos, self.symbols)
+            engine        = ReplayEngine(shuffled_steps(steps, tiers, self._shuffle_seed, fold_id))
+            n_states, bic = fit_result.n_states, fit_result.bic
+
+        nav_series, regime_series, trade_log = self._run_oos_simulation(
+            bars_by_sym, fi, engine, orchestrator, start_nav
+        )
+        return self._fold_result(primary_bars, fi, fold_id, nav_series, regime_series,
+                                 trade_log, n_states, bic)
+
+    def _model_path(self, primary_bars: pd.DataFrame, fi: FoldIndices, fold_id: int):
+        """
+        Fit the HMM on the fold's IS window as :meth:`run_single_fold` does and
+        walk it over the OOS bars as :meth:`_run_oos_simulation` does (features
+        on all history up to the bar, forward update, flicker read after it).
+        Returns ``(fit_result, steps, tiers)``; ``fit_result`` None if the fit failed.
+        """
+        hmm_cfg  = {**self.config.get("hmm", {}), "regime_source": "hmm"}
+        is_feats = self._is_features(primary_bars, fi)
+        engine   = build_regime_engine(hmm_cfg)
+        try:
+            if len(is_feats) >= hmm_cfg.get("min_train_bars", 80):
+                fit_result = engine.fit(is_feats)
+            else:
+                engine = build_regime_engine({**hmm_cfg, "n_candidates": [3], "n_init": 3,
+                                              "min_train_bars": 20})
+                fit_result = engine.fit(is_feats)
+        except Exception as exc:
+            logger.error("Fold %d: HMM fit failed: %s", fold_id, exc)
+            return None, [], []
+        orchestrator = StrategyOrchestrator(self.config, fit_result.regime_infos, self.symbols)
+
+        engine._last_log_alpha = None
+        engine._stability_filter.reset()
+        steps: list[Optional[RegimeStep]] = []
+        for t in range(fi.test_start, fi.test_end):
+            feats = self._feature_engineer.build_hmm_features(primary_bars.iloc[: t + 1])
+            if feats.empty:
+                steps.append(None)
+                continue
+            try:
+                state = engine.update_regime_online(
+                    feats.iloc[-1].values.astype(np.float64), primary_bars.index[t])
+            except Exception:
+                steps.append(None)
+                continue
+            steps.append(RegimeStep(state=state, flickering=bool(engine.is_flickering()),
+                                    flicker_rate=float(engine.get_regime_flicker_rate() or 0.0)))
+        tiers = [orchestrator.strategy_for(s.state.state_id).vol_tier if s else None for s in steps]
+        return fit_result, steps, tiers
 
     def _is_features(
         self,
@@ -608,6 +753,7 @@ class Backtester:
         nav_records:    list[dict] = []
         regime_records: list[dict] = []
         trade_records:  list[dict] = []
+        replay = getattr(engine, "replays", False)
 
         risk_cfg   = self._risk_cfg
         breaker    = _SimCircuitBreaker(risk_cfg) if sim_cb else None
@@ -727,27 +873,37 @@ class Backtester:
             if sim_cb:
                 self._peak_equity = max(self._peak_equity, state.peak_equity)
             last_equity = equity
+            gross   = sum(state.positions[s] * close_prices[s] for s in self.symbols)
+            nav_rec = {"timestamp": ts, "nav": equity,
+                       "exposure": gross / equity if equity > 0 else 0.0}
 
             if halted:
-                nav_records.append({"timestamp": ts, "nav": equity})
+                nav_records.append(nav_rec)
                 continue
 
-            # ── Feature computation on ALL history up to bar t ────────────────
-            history = primary_bars.iloc[: t + 1]
-            hmm_feats = self._feature_engineer.build_hmm_features(history)
+            if replay:
+                # ── Null regime source: the prepared path, no features ────────
+                regime_state = engine.state_at(t - fi.test_start, ts)
+                if regime_state is None:
+                    nav_records.append(nav_rec)
+                    continue
+            else:
+                # ── Feature computation on ALL history up to bar t ────────────
+                history = primary_bars.iloc[: t + 1]
+                hmm_feats = self._feature_engineer.build_hmm_features(history)
 
-            if hmm_feats.empty:
-                nav_records.append({"timestamp": ts, "nav": equity})
-                continue
+                if hmm_feats.empty:
+                    nav_records.append(nav_rec)
+                    continue
 
-            # ── Online regime inference (forward algorithm) ───────────────────
-            try:
-                obs = hmm_feats.iloc[-1].values.astype(np.float64)
-                regime_state = engine.update_regime_online(obs, ts)
-            except Exception as exc:
-                logger.debug("Regime inference error at bar %d: %s", t, exc)
-                nav_records.append({"timestamp": ts, "nav": equity})
-                continue
+                # ── Online regime inference (forward algorithm) ───────────────
+                try:
+                    obs = hmm_feats.iloc[-1].values.astype(np.float64)
+                    regime_state = engine.update_regime_online(obs, ts)
+                except Exception as exc:
+                    logger.debug("Regime inference error at bar %d: %s", t, exc)
+                    nav_records.append(nav_rec)
+                    continue
 
             # ── Strategy signal ───────────────────────────────────────────────
             # Pass OHLCV slices (not full history — strategies only need recent bars)
@@ -803,7 +959,7 @@ class Backtester:
                         state.reentry[sym] = sig.stop_loss
                 state.reentry_alloc = target_alloc / len(self.symbols)
 
-            nav_records.append({"timestamp": ts, "nav": equity})
+            nav_records.append(nav_rec)
             regime_records.append({
                 "timestamp":  ts,
                 "regime":     str(getattr(regime_state.label, "value",
@@ -812,6 +968,10 @@ class Backtester:
                 "confirmed":  regime_state.is_confirmed,
                 "vol_tier":   str(getattr(regime_state.vol_regime, "value",
                                          regime_state.vol_regime)),
+                # the tier the strategy trades (the one that sizes the book)
+                "tier":       str((signals[0].metadata or {}).get("vol_tier", "")) if signals else "",
+                "state_id":   getattr(regime_state, "state_id", None),
+                "uncertain":  any((s.metadata or {}).get("uncertainty_mode", False) for s in signals),
             })
 
         self._halt_left = halt_left if sim_cb else 0
@@ -821,6 +981,14 @@ class Backtester:
             index=pd.DatetimeIndex([r["timestamp"] for r in nav_records]),
             name="nav",
         )
+        # Read by _fold_result (the return value stays a 3-tuple for callers).
+        self._oos_exposure = pd.Series(
+            [r.get("exposure", np.nan) for r in nav_records], index=nav_series.index, name="exposure",
+        )
+        self._oos_detail = pd.DataFrame(
+            [{k: r.get(k) for k in ("timestamp", "tier", "state_id", "probability", "uncertain")}
+             for r in regime_records]
+        ) if regime_records else None
         regime_series = pd.Series(
             [r["regime"] for r in regime_records],
             index=pd.DatetimeIndex([r["timestamp"] for r in regime_records]),

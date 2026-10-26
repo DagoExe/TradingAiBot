@@ -1,0 +1,5 @@
+# Null: one regime (LOW) on every bar, pooled sizing.
+extends: baseline.yaml
+hmm:
+  regime_source: constant
+  constant_tier: low

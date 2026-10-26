@@ -1,0 +1,5 @@
+# Null: the HMM's own path with its runs in a random order (one seed; tools/evaluate.py --null N runs many), pooled.
+extends: baseline.yaml
+hmm:
+  regime_source: shuffled
+  shuffle_seed: 0
