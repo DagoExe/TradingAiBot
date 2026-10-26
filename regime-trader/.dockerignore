@@ -33,3 +33,6 @@ env/
 # OS
 .DS_Store
 Thumbs.db
+
+# Web app toolchain — the image serves the committed build in monitoring/web_static/
+webapp/node_modules/

@@ -15,7 +15,10 @@ unaffected.
 
 Endpoints
 ---------
-GET /                Single self-contained HTML page (no build step, no CDN).
+GET /                Single self-contained HTML page (no CDN), gzip-compressed.
+                     Built from the React app in ``webapp/`` by
+                     ``npm run build``; the build is committed, so serving it
+                     needs no Node toolchain.
 GET /api/state       Enriched snapshot as JSON — also consumed by Telegram.
 GET /api/history     NAV / regime / circuit-breaker series plus the drawdown
                      from the running peak, over a selectable range.
@@ -1246,6 +1249,7 @@ def create_app(
     # into this function's local scope (e.g. Request) would not resolve and the
     # parameter would silently degrade into a required query parameter.
     from fastapi import Depends, FastAPI, Header, HTTPException, Query
+    from fastapi.middleware.gzip import GZipMiddleware
     from fastapi.responses import HTMLResponse, JSONResponse
 
     cfg = web_config or load_web_config(config)
@@ -1258,6 +1262,9 @@ def create_app(
         redoc_url   = None,
         openapi_url = None,
     )
+    # The page bundles React and every script it runs (~250 KB); compressed
+    # it is a third of that, which is what a phone on mobile data feels.
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
     app.state.web_config     = cfg
     app.state.snapshot_path  = snapshot_path
     app.state.history_path   = history_path

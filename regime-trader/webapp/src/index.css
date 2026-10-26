@@ -1,0 +1,42 @@
+@import "tailwindcss";
+
+/* One dark theme, deliberately: the page is a Telegram Mini App and an ops
+   screen, both of which are looked at in the dark. Colour carries exactly one
+   meaning here — gain is green, loss is red — so nothing else on the page may
+   use either. Warnings (paused, stale, halted) get amber instead. */
+@theme {
+  --color-ink:     #0a0a0a;   /* page */
+  --color-surface: #141414;   /* cards */
+  --color-raised:  #1d1d1d;   /* controls, hovered rows */
+  --color-line:    #262626;   /* hairlines */
+  --color-fg:      #f5f5f5;
+  --color-dim:     #a3a3a3;   /* labels — 8:1 on ink */
+  --color-faint:   #7a7a7a;   /* tertiary text — 4.5:1 on ink */
+  --color-gain:    #00d47e;
+  --color-loss:    #ff5a5f;
+  --color-warn:    #f5a524;
+
+  --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
+               Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+html, body {
+  background: var(--color-ink);
+  color: var(--color-fg);
+}
+
+/* Every figure on this page refreshes in place every few seconds; with
+   proportional digits each tick shifts the text beside it. Tabular figures
+   everywhere, rather than a class someone can forget. */
+body {
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior-y: none;
+}
+
+/* Bottom padding that clears the sticky tab bar plus the phone's home
+   indicator. Telegram publishes its own inset; a plain browser uses env(). */
+:root {
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--tg-safe-area-inset-bottom, 0px));
+}

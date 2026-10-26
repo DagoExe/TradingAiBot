@@ -131,7 +131,7 @@ regime-trader/
 │   ├── dashboard.py           — Rich terminal dashboard
 │   ├── web_dashboard.py       — browser dashboard + JSON API (FastAPI,
 │   │                            separate process, reads the snapshot only)
-│   ├── web_static/index.html  — the dashboard page (no build step, no CDN)
+│   ├── web_static/index.html  — the dashboard page, built from webapp/ (no CDN)
 │   ├── telegram_notifier.py   — Telegram alerts + commands + dashboard panel
 │   ├── telegram_charts.py     — equity / candle PNGs (matplotlib, optional)
 │   └── alerts.py              — multi-channel alert dispatcher
@@ -303,37 +303,53 @@ files, so neither can disturb trading.
 python main.py --web-dashboard          # http://127.0.0.1:8899
 ```
 
-Started without a running bot it serves the page anyway and shows
-*"Waiting for state snapshot"* until the trading loop writes one. The page
-auto-refreshes every 5 s and shows the current regime (probability, stability
-bars, flicker rate), the equity curve and NAV over a selectable range
-(session / 24 h / 7 d / 30 d / all) with a **drawdown-from-peak curve** under
-it, daily P&L, open positions (qty, entry, last, P&L %, stop, weight), the
-circuit-breaker level with the daily / weekly / from-peak drawdown bars
-against their 3 % / 7 % / 10 % limits, recent orders and regime changes, and a
-prominent DRY-RUN / PAPER / LIVE badge.
+Started without a running bot it serves the page anyway and says it is
+waiting for the bot until the trading loop writes a snapshot. The same page is
+the Telegram Mini App. It is dark-only, mobile-first, in Italian, and split
+into three tabs on a sticky bottom bar (the thumb zone):
+
+* **Portafoglio**: total value, what it did **today** (NAV against the day's
+  opening equity, not `pnl_today`, which is the total *open* P&L despite its
+  name), the gain or loss since `starting_capital`, the market regime in
+  words, the equity curve over a selectable range (session / 24 h / 7 d /
+  30 d / all), the positions by value, and the invested / cash split. Tap a
+  position for its detail sheet: value, P&L since purchase, prices, and *when
+  the bot sells it* (the stop and the trim, as prices and as the move needed).
+* **Attività**: what was banked today and in total, and every realised sale in
+  plain words, newest first.
+* **Pro**: everything else — regime internals (probability, stability,
+  flicker, last transitions), the circuit breaker with the daily / weekly /
+  from-peak drawdown bars against their limits, the drawdown-from-peak curve,
+  the full positions table, live performance, realised-trade statistics, OHLC
+  candles, the event feed and the system details.
+
+Colour carries one meaning: **green is a gain, red is a loss**. Warnings
+(paused, stale, halted) are amber, and every figure uses tabular digits so
+nothing shifts as it refreshes. One status pill in the header (Attivo / In
+pausa / Rischio ridotto / Dati non aggiornati / Bloccato / Non raggiungibile)
+replaces the old row of badges.
 
 **Halt state comes from the lock file, not from `cb_level`.** The breaker
 level is not persisted, so after a restart the snapshot reports `NONE` while
 `trading_halted.lock` is still on disk rejecting every entry. The page reads
-the file and shows a red `TRADING HALTED` badge plus the lock's contents; the
-risk card prints `HALTED (LOCK FILE)` instead of `NORMAL` and says so. Exits
-are never blocked — `is_reduction` skips the entry gates — so "halted" means
-"cannot open or add", never "cannot get out".
+the file and shows *Bloccato* plus the lock's contents on every tab — safety
+banners are never hidden behind Pro. Exits are never blocked —
+`is_reduction` skips the entry gates — so "halted" means "cannot open or add",
+never "cannot get out".
 
-Two cards report performance rather than state:
+Two Pro cards report performance rather than state:
 
-* **Live performance** runs the same `backtest.performance.PerformanceAnalyzer`
+* **Performance** runs the same `backtest.performance.PerformanceAnalyzer`
   the backtester uses over the equity log's **daily closes** — Sharpe,
   Sortino, Calmar, CAGR, annualised vol, max drawdown and its duration, the
   longest underwater run, and a per-regime cut. Below
   `MIN_DAYS_FOR_RATIOS` (20) daily closes the whole card is greyed and
   labelled provisional: annualising from a handful of returns produces a
   confident number with no information in it.
-* **Realised trades** aggregates `logs/trade_log.jsonl` into per-**trade** win
-  rate, average win/loss, profit factor, loss streak, average hold, and the
-  same cut by `regime_at_entry` — attribution to the regime that *chose* the
-  trade. These will not match the Live performance card, whose win rate and
+* **Operazioni realizzate** aggregates `logs/trade_log.jsonl` into per-**trade**
+  win rate, average win/loss, profit factor, loss streak, average hold, and
+  the same cut by `regime_at_entry` — attribution to the regime that *chose*
+  the trade. These will not match the Performance card, whose win rate and
   profit factor are per-**day**; both are labelled accordingly.
 
 Multi-day equity ranges are served as one point per day rather than as raw
@@ -343,14 +359,30 @@ mid-liquidation when NAV is transiently wrong — on 2026-09-14 it recorded
 throughout. A running-peak drawdown over those samples invented a -62 % crash;
 over daily closes the same window reads -1.3 %, which is what happened.
 
-It also plots **OHLC candles** per symbol — click a symbol tab to switch. The
-candles come from the same rolling bar buffers the HMM consumes, with a volume
-histogram underneath and dashed overlays for the entry price and stop of any
-open position on that symbol.
+Each endpoint is polled only while a tab shows it, and nothing is polled while
+the page is hidden (phone locked, Mini App minimised).
+
+#### Changing the page
+
+The page is a React + TypeScript + Tailwind app in `webapp/`. `npm run build`
+compiles it into **one self-contained file**, `monitoring/web_static/index.html`,
+with every script and style inlined — no CDN, no asset paths, so it works at
+`/` and under a tailscale-serve path prefix alike. The build is committed:
+running the dashboard needs Python only, never Node.
+
+```bash
+cd webapp
+npm ci                 # once
+npm run dev            # live-reloading page; proxies /api to python main.py --web-dashboard
+npm test               # unit tests for the status / P&L / exit-plan logic
+npm run build          # type-check, then rewrite monitoring/web_static/index.html
+```
+
+Commit the rebuilt `index.html` together with the source change.
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /` | the dashboard page (one static HTML file, no build step, no CDN) |
+| `GET /` | the dashboard page (one self-contained HTML file built from `webapp/`, gzip-compressed, no CDN) |
 | `GET /api/state` | enriched snapshot as JSON |
 | `GET /api/history?range=30d` | NAV / regime / circuit-breaker series plus `dd_pct` from the running peak; `range` is one of `session` `1d` `7d` `30d` `all` |
 | `GET /api/performance` | Sharpe / Sortino / Calmar / CAGR / drawdown over the equity log's daily closes, with a `sufficient` flag |

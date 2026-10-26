@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0a0a0a">
+<title>regime-trader</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+</head>
+<body>
+<div id="root"></div>
+<script>
+  // A Mini App that fails to boot is a blank white rectangle with no
+  // devtools to open. Put the error on screen instead.
+  window.addEventListener("error", function (e) {
+    var root = document.getElementById("root");
+    if (root && !root.childElementCount) {
+      root.textContent = "Errore di avvio della dashboard: " + (e.message || e);
+      root.style.cssText = "padding:24px;color:#f5a524;font:14px system-ui,sans-serif";
+    }
+  });
+</script>
+<script type="module" src="/src/main.tsx"></script>
+</body>
+</html>

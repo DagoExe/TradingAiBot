@@ -498,6 +498,17 @@ class TestHttpEndpoints:
         hosts = set(re.findall(r"(?:src|href)=\"https?://([^/\"]+)", html))
         assert hosts <= {"telegram.org"}
 
+    def test_index_page_is_the_built_app(self, client_factory):
+        """The committed page is the webapp/ build, not a missing-file fallback."""
+        html = client_factory().get("/").text
+        assert '<div id="root">' in html
+        assert "Dashboard page not found" not in html
+
+    def test_index_page_is_served_compressed(self, client_factory):
+        """The bundle is ~250 KB; a phone should receive a third of that."""
+        r = client_factory().get("/", headers={"Accept-Encoding": "gzip"})
+        assert r.headers.get("content-encoding") == "gzip"
+
     def test_missing_snapshot_returns_waiting_payload(self, tmp_path):
         """The dashboard starts with no trading bot running."""
         pytest.importorskip("fastapi", reason="FastAPI not installed")

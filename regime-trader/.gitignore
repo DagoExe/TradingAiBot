@@ -54,3 +54,6 @@ models/
 
 # Backtest exports (--export results_*)
 results*/
+
+# Web app (React source lives in webapp/, its build in monitoring/web_static/)
+webapp/node_modules/
