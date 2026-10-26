@@ -511,6 +511,7 @@ hmm:
   flicker_window:   20            # look-back window for flicker count
   flicker_threshold: 4            # flicker count that triggers uncertainty mode
   min_confidence:   0.55          # posterior below this → uncertainty mode
+  regime_source:    hmm           # hmm | vol_rank (realised-vol terciles, back-test only)
 ```
 
 ### `strategy`
@@ -521,7 +522,24 @@ strategy:
   rebalance_threshold:    0.10    # 10 % deviation before rebalancing
   uncertainty_size_mult:  0.50    # halve size when uncertain
   min_confidence:         0.55
+  stops:                          # one policy for the live loop AND the back-test
+    min_distance_atr:      0.5    # a stop never sits closer than k×ATR to the price
+    entry_grace_bars:      0      # bars after entry before the stop starts tightening
+    reentry_cooldown_bars: 0      # completed bars a stopped name waits before re-entry
+    reentry_rule:          none   # none | reclaim_ema50 | reclaim_stop
+    ratchet_on:            intraday   # live: intraday (every poll) | close (completed bars)
+  trend_filter:
+    below_sma200:      "off"      # off | scale | hold   (applied by the RiskManager)
+    below_sma200_mult: 1.0        # size multiplier under `scale`
 ```
+
+The stop formulas (`BaseStrategy.stop_from`), the tightening rule
+(`ratchet_stop`) and the re-entry rule (`StopPolicy.reentry_allowed`) live in
+`core/regime_strategies.py`; the live loop and the back-tester both call them,
+so the simulated stop cannot drift from the live one.  Every key defaults to
+the behaviour from before it existed: none of the variants measured beat the
+"market × same beta" benchmark out of sample, so none is switched on.  How
+each was measured is in [`docs/reports/stop_churn.md`](docs/reports/stop_churn.md).
 
 ### `risk`
 
@@ -542,6 +560,7 @@ risk:
   weekly_dd_reduce:     0.05
   weekly_dd_halt:       0.07
   max_dd_from_peak:     0.10   # -10 % from peak → HALT_ALL
+  exposure_split:       first_come   # first_come | equal_share (cap / planned slots each)
 ```
 
 ### Small accounts (`config/settings_small.yaml`)
@@ -566,7 +585,34 @@ backtest:
   step_size:        63         # fold step (quarterly)
   risk_free_rate:   0.045      # for Sharpe ratio
   fill_delay_bars:  1          # simulated execution delay
+  simulate_stops:   true       # play the protective stops bar by bar
+  simulate_circuit_breaker: true
+  sizing:           per_symbol # per_symbol (the live RiskManager, symbol by symbol) | pooled
 ```
+
+`sizing: per_symbol` runs every signal through the live
+`RiskManager.validate_signal` against the simulated book — risk per trade,
+the heat budget shared across the session's planned slots, exposure, sector
+and correlation limits, first come first served — and trades each position on
+its own 10 % drift like the live executor.  `pooled` (the code default, and
+what every back-test used before 2026-10) sums the per-signal sizes, caps
+them once and splits the total equally: a book the live bot never holds.  On
+2018-2023 it scored the allocation model at Sharpe 0.43 where the live book
+scores 0.02.  A single series copied to every symbol (the stress tests) is
+always sized pooled, since the copies are 100 % correlated.
+
+### Comparing variants (`tools/evaluate.py`)
+
+```bash
+python tools/evaluate.py config/variants/baseline.yaml config/variants/a_floor_2.0.yaml --stress both --out results_eval/mine
+```
+
+Runs each variant file (a settings file that `extends:` another) on five fixed
+walk-forward windows — 10 stocks 2018-19 / 2019-23 / 2023-26, 10 ETFs 2019-23 /
+2023-26 — as the full bot and as the allocation model alone, next to "the
+equal-weight universe scaled by the bot's beta", and optionally on the named
+stress scenarios.  Choose parameters on `--windows select` (2018-2023 stocks)
+and only then look at `--windows validate`.  Bars are cached in `data/cache/`.
 
 ---
 

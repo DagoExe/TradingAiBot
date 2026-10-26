@@ -71,6 +71,14 @@ hmm:
   # confidence; below this the position size is scaled by uncertainty_size_mult
   min_confidence: 0.55
 
+  # Where the regime comes from.
+  #   hmm      — the Gaussian HMM above (BIC picks 3-7 states per fit)
+  #   vol_rank — no hidden-state model: the tier is read off the realised-vol
+  #              feature, cut at its training-window terciles (always 3
+  #              states).  Back-test only for now: the live loop refuses to
+  #              start with anything but hmm.
+  regime_source: hmm
+
 # ── Volatility-Based Allocation Strategies ───────────────────────────────────
 strategy:
   # Equity allocation when regime = LOW volatility AND trend confirmed
@@ -148,6 +156,46 @@ strategy:
       mid:  1.5
       high: 1.5
 
+  # ── Protective stops and re-entry (one policy, live and back-test) ──────
+  # The stop formulas, the ratchet and these rules live in
+  # core/regime_strategies.py (StopPolicy, stop_from, ratchet_stop); the
+  # back-tester and the live loop both call them.  See
+  # docs/reports/stop_churn.md for how each value was measured.
+  stops:
+    # A stop never sits closer than this many ATRs below the price.  Under
+    # EMA50 the MidVol/HighVol formulas land ABOVE the price, so this floor
+    # IS the stop there — and it is ratcheted up to (close − k×ATR) at every
+    # higher close.
+    min_distance_atr: 0.5
+
+    # Bars after an entry during which the stop is not ratcheted up to the
+    # strategy formula (the profit trail still applies).  0 = off.
+    entry_grace_bars: 0
+
+    # After a stop-out, completed bars that must pass before the name may be
+    # bought again (0 = buy back at the next open if the signal is LONG).
+    reentry_cooldown_bars: 0
+
+    # Extra condition on the decision bar's close before a stopped name is
+    # bought back: none | reclaim_ema50 | reclaim_stop (close above the price
+    # the stop filled at).
+    reentry_rule: none
+
+    # Live only.  intraday: the ratchet re-computes on every poll from the
+    # session's unfinished bar.  close: from completed bars only — what the
+    # back-test (daily closes) simulates.
+    ratchet_on: intraday
+
+  # ── Trend filter on each symbol's own 200-day SMA ───────────────────────
+  # Applied by the RiskManager (so only back-tests with backtest.sizing:
+  # per_symbol see it).
+  #   off   — no filter
+  #   scale — below the SMA the final size is multiplied by below_sma200_mult
+  #   hold  — below the SMA no new entry and no add; held positions stay
+  trend_filter:
+    below_sma200: "off"
+    below_sma200_mult: 1.0
+
 # ── Risk Management ───────────────────────────────────────────────────────────
 risk:
   # Maximum fraction of portfolio equity risked on a single trade
@@ -179,6 +227,14 @@ risk:
     low:  1.0
     mid:  0.6
     high: 0.3
+
+  # How that gross-exposure cap is shared between symbols.
+  #   first_come  — each order is checked against what is already held and
+  #                 refused once the cap is full: whoever goes first takes it
+  #                 (with 15% positions under a 48% cap, the first three).
+  #   equal_share — each symbol the session plans to hold is capped at
+  #                 cap / planned slots: the same book whatever the order.
+  exposure_split: first_come
 
   # Hard leverage cap (NAV × max_leverage = maximum gross notional)
   max_leverage: 1.25
@@ -259,6 +315,21 @@ backtest:
   # and the loss on that day is capped there.
   simulate_stops: true
   simulate_circuit_breaker: true
+
+  # How the simulated book is sized.
+  #   per_symbol — every symbol goes through the live RiskManager in symbol
+  #                order (heat cap, exposure split, sector, correlation,
+  #                trend filter) and is traded on its own 10% drift, as the
+  #                live executor does.  Slower, but it is the live book.
+  #   pooled     — the per-signal sizes are summed, capped once at the
+  #                exposure limit and split EQUALLY across the symbols (the
+  #                default in code, and what every back-test used before
+  #                2026-10).  On the 2018-2023 windows it scored the
+  #                allocation model at Sharpe 0.43 where the book the bot
+  #                actually trades scores 0.02: see docs/reports/stop_churn.md.
+  # A single series copied to every symbol (the stress tests) is always sized
+  # pooled: the copies are 100% correlated and the live check admits one.
+  sizing: per_symbol
 
   # Bars the book stays flat after a HALT_ALL (live: until the operator
   # deletes trading_halted.lock).  It then restarts from a fresh equity peak.
