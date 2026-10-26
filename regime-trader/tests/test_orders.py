@@ -2824,3 +2824,122 @@ class TestTradeEventCarriesOrderId:
         event = pt._record_fill("SPY", 10.0, 490.0, "sell")
 
         assert event.order_id is None
+
+
+# ---------------------------------------------------------------------------
+# Fractional quantities — the small-account profile (2026-10-26)
+# ---------------------------------------------------------------------------
+
+class TestFractionalStops:
+    """
+    Alpaca refuses a fractional quantity in an OTO/bracket (42210000
+    "fractional orders must have order_class=simple") and takes fractional
+    stops as DAY only.  On the 200 USD paper account every entry is a
+    fraction of a share, so every bracket was rejected and nothing traded.
+    """
+
+    @pytest.fixture
+    def executor(self, mock_alpaca_client, risk_manager):
+        config = {
+            "broker": {
+                "timeframe": "1Day", "use_bracket_orders": True,
+                "fractional_shares": True, "min_order_usd": 5,
+            },
+            "strategy": {"rebalance_threshold": 0.01},
+        }
+        return OrderExecutor(mock_alpaca_client, risk_manager, config)
+
+    def test_fractional_entry_goes_out_as_a_simple_limit(
+        self, executor, mock_alpaca_client
+    ):
+        """0.15 × 200 USD at 763 → 0.039 SPY: no bracket, no order_class."""
+        mock_alpaca_client.submit_order.return_value = _make_order_dict(qty=0.0393)
+        signal = _make_signal(position_size_pct=0.15, entry_price=763.0,
+                              stop_loss=756.24)
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch("broker.order_executor.LimitOrderRequest") as limit_req, \
+             patch.object(executor, "submit_bracket_order") as bracket, \
+             patch.object(executor, "_schedule_cancel"):
+            records = executor.execute_signal(
+                signal            = signal,
+                current_prices    = {"SPY": 763.0},
+                current_positions = {},
+                portfolio_nav     = 200.0,
+            )
+
+        assert len(records) == 1
+        bracket.assert_not_called()
+        assert "order_class" not in limit_req.call_args.kwargs
+        assert 0 < limit_req.call_args.kwargs["qty"] < 1
+
+    def test_whole_share_entry_keeps_the_bracket(
+        self, executor, mock_alpaca_client
+    ):
+        signal = _make_signal(position_size_pct=0.15, entry_price=100.0,
+                              stop_loss=95.0)
+
+        with patch("broker.order_executor._ALPACA_AVAILABLE", True), \
+             patch.object(executor, "submit_bracket_order") as bracket:
+            executor.execute_signal(
+                signal            = signal,
+                current_prices    = {"SPY": 100.0},
+                current_positions = {},
+                portfolio_nav     = 2_000.0,     # 300 USD → exactly 3 shares
+            )
+
+        bracket.assert_called_once()
+
+    @pytest.mark.parametrize("qty, tif", [(0.039, "day"), (3.0, "gtc")])
+    def test_stop_tif_follows_the_quantity(
+        self, executor, mock_alpaca_client, qty, tif
+    ):
+        mock_alpaca_client.submit_order.return_value = _make_order_dict(side="sell")
+
+        with patch("broker.order_executor.StopOrderRequest") as stop_req:
+            executor._submit_stop_order("SPY", qty, 756.24)
+
+        assert stop_req.call_args.kwargs["time_in_force"].value == tif
+
+    def test_sweep_waits_for_the_session_and_says_so_once(
+        self, executor, mock_alpaca_client, caplog
+    ):
+        """After the bell the DAY stop has expired; resubmitting it each
+        minute would only collect rejections until the open."""
+        mock_alpaca_client.get_order_history.return_value = []
+        mock_alpaca_client.get_positions.return_value = [
+            _make_alpaca_position(symbol="SPY", qty=0.039,
+                                  avg_entry=763.0, current_price=765.0),
+        ]
+        mock_alpaca_client.is_market_open.return_value = False
+
+        with patch("broker.order_executor.StopOrderRequest") as stop_req, \
+             caplog.at_level("INFO", logger="broker.order_executor"):
+            assert executor.sweep_stop_coverage({"SPY": 756.24}) == []
+            assert executor.sweep_stop_coverage({"SPY": 756.24}) == []
+
+        stop_req.assert_not_called()
+        assert sum("placed when the session opens" in r.message
+                   for r in caplog.records) == 1
+
+        mock_alpaca_client.is_market_open.return_value = True
+        mock_alpaca_client.submit_order.return_value = _make_order_dict(side="sell")
+        with patch("broker.order_executor.StopOrderRequest") as stop_req:
+            assert executor.sweep_stop_coverage({"SPY": 756.24}) == ["SPY"]
+        assert stop_req.call_args.kwargs["time_in_force"].value == "day"
+
+    def test_crossed_fractional_stop_still_exits_at_the_open(
+        self, executor, mock_alpaca_client
+    ):
+        """The deferral must not swallow a gap through the stop."""
+        mock_alpaca_client.get_order_history.return_value = []
+        mock_alpaca_client.get_positions.return_value = [
+            _make_alpaca_position(symbol="SPY", qty=0.039,
+                                  avg_entry=763.0, current_price=750.0),
+        ]
+        mock_alpaca_client.is_market_open.return_value = True
+
+        with patch.object(executor, "_submit_market_order") as market:
+            executor.sweep_stop_coverage({"SPY": 756.24})
+
+        market.assert_called_once_with("SPY", pytest.approx(0.039), "sell")

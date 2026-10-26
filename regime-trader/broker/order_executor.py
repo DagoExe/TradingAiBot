@@ -97,6 +97,13 @@ _LIMIT_OFFSET       = 0.001   # ±0.1% from current price for limit orders
 _LIMIT_TIMEOUT_SECS = 30.0   # cancel limit after this many seconds if unfilled
 _MIN_ORDER_USD      = 100.0  # floor: skip orders below this notional value
 
+
+
+def _is_fractional(qty: float) -> bool:
+    """True when ``qty`` is not a whole number of shares."""
+    return abs(qty - round(qty)) > 1e-9
+
+
 # Alpaca releases the shares a cancelled stop was holding asynchronously:
 # cancel_order() returns while the order is still `pending_cancel`, and a sell
 # submitted in that window is rejected for insufficient quantity.  Poll the
@@ -244,6 +251,9 @@ class OrderExecutor:
         # Symbols whose stop was crossed outside the session and whose exit
         # waits for the open — remembered only so the sweep warns once.
         self._breach_deferred: set = set()
+        # Symbols whose fractional stop is waiting for the session (see
+        # _fractional_stop_deferred) — logged once, not once a minute.
+        self._fractional_deferred: set = set()
         self._lock = threading.Lock()
 
         # Dry-run state: symbol → simulated notional ($). Stands in for the
@@ -395,6 +405,7 @@ class OrderExecutor:
         if (
             side == "buy"
             and self._use_brackets
+            and not _is_fractional(abs_qty)
             and signal.stop_loss is not None
             and signal.stop_loss < price
         ):
@@ -472,7 +483,12 @@ class OrderExecutor:
                         stop_price = stop_px,
                     )
         else:
-            # Simple limit buy (brackets disabled or stop invalid)
+            # Simple limit buy (brackets disabled, stop invalid, or a
+            # fractional quantity: Alpaca rejects those in an OTO/bracket,
+            # 42210000 "fractional orders must have order_class=simple",
+            # measured 2026-10-26 on the small-account profile).  The stop
+            # follows on its own: the next bar's trailing pass finds the
+            # position with no stop and _cover_naked_shares places one.
             rec = self.submit_order(
                 signal          = signal,
                 current_price   = price,
@@ -853,6 +869,8 @@ class OrderExecutor:
                 "%.2f is not below the market (%.2f) — left to the next bar",
                 symbol, naked, held, stop, price,
             )
+            return False
+        if self._fractional_stop_deferred(symbol, naked):
             return False
 
         logger.warning(
@@ -1454,6 +1472,9 @@ class OrderExecutor:
                     repaired.append(sym)
                 continue
 
+            if self._fractional_stop_deferred(sym, naked):
+                continue
+
             logger.warning(
                 "%s: %.4f of %.4f shares lost their stop — resubmitting at %.2f",
                 sym, naked, held, stop,
@@ -1698,6 +1719,38 @@ class OrderExecutor:
         remaining = float(int(remaining))
         return remaining if remaining >= 1.0 else 0.0
 
+    def _fractional_stop_deferred(self, symbol: str, qty: float) -> bool:
+        """
+        True when a stop over ``qty`` must wait for the regular session.
+
+        A fractional stop can only be DAY, and one submitted after the bell
+        would be refused or queued into a session it was not priced for.
+        Waiting costs no protection: a broker stop never fires outside the
+        regular session anyway, and from the opening minute the sweep either
+        places the stop or, if the open is already through it, sells.
+        """
+        if not _is_fractional(qty):
+            return False
+        try:
+            market_open = bool(self.client.is_market_open())
+        except Exception as exc:
+            logger.warning(
+                "%s: market clock unreachable, fractional stop left to the "
+                "next pass: %s", symbol, exc,
+            )
+            return True
+        if market_open:
+            self._fractional_deferred.discard(symbol)
+            return False
+        if symbol not in self._fractional_deferred:
+            self._fractional_deferred.add(symbol)
+            logger.info(
+                "%s: %.4f fractional shares without a stop — Alpaca takes "
+                "fractional stops as DAY only, placed when the session opens",
+                symbol, qty,
+            )
+        return True
+
     def _submit_stop_order(
         self,
         symbol:     str,
@@ -1711,7 +1764,9 @@ class OrderExecutor:
 
         Used to re-protect the remaining shares after a reduction sell has
         cancelled the original bracket stop legs.  GTC so the protection
-        outlives the trading day.
+        outlives the trading day — except for a fractional quantity, which
+        Alpaca accepts only as DAY: that stop dies at the bell and the
+        sweep puts it back once the next session opens.
         """
         _require_alpaca_py()
         if StopOrderRequest is None:
@@ -1722,12 +1777,13 @@ class OrderExecutor:
             return None
 
         trade_id = trade_id or str(uuid.uuid4())
+        tif = AlpacaTIF.DAY if _is_fractional(qty) else AlpacaTIF.GTC
         try:
             request = StopOrderRequest(
                 symbol          = symbol,
                 qty             = qty,
                 side            = OrderSide.SELL,
-                time_in_force   = AlpacaTIF.GTC,
+                time_in_force   = tif,
                 stop_price      = round(stop_price, 2),
                 client_order_id = trade_id,
             )
@@ -1749,8 +1805,8 @@ class OrderExecutor:
             self._stop_order_ids.setdefault(symbol, []).append(record.order_id)
 
         logger.info(
-            "Protective stop re-established: %s qty=%.4f stop=%.2f (GTC)",
-            symbol, qty, stop_price,
+            "Protective stop re-established: %s qty=%.4f stop=%.2f (%s)",
+            symbol, qty, stop_price, tif.value.upper(),
         )
         return record
 
