@@ -1,0 +1,4 @@
+# Per-symbol back-test (live sizing) + c_cool3_rstop
+extends: c_cool3_rstop.yaml
+backtest:
+  sizing: per_symbol

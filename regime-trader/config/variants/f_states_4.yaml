@@ -1,0 +1,4 @@
+# F: HMM with a fixed 4 states (BIC picks among 3-7 today).
+extends: baseline.yaml
+hmm:
+  n_candidates: [4]

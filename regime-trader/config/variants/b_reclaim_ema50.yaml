@@ -1,0 +1,5 @@
+# B: a stopped name is bought back only on a close above its EMA50.
+extends: baseline.yaml
+strategy:
+  stops:
+    reentry_rule: reclaim_ema50

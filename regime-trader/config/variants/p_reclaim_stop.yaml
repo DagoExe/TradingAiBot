@@ -1,0 +1,4 @@
+# Per-symbol back-test (live sizing) + b_reclaim_stop
+extends: b_reclaim_stop.yaml
+backtest:
+  sizing: per_symbol

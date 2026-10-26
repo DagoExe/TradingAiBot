@@ -1,0 +1,5 @@
+# A: stop never closer than 2.0 ATR to the price (was 0.5).
+extends: baseline.yaml
+strategy:
+  stops:
+    min_distance_atr: 2.0

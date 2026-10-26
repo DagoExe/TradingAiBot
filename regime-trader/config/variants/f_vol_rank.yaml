@@ -1,0 +1,4 @@
+# F: regime from the realised-vol feature (training-window terciles), no HMM.
+extends: baseline.yaml
+hmm:
+  regime_source: vol_rank

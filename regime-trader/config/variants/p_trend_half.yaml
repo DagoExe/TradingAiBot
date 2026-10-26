@@ -1,0 +1,6 @@
+# C: per-symbol back-test; below its SMA200 a symbol is held at half size.
+extends: e_per_symbol.yaml
+strategy:
+  trend_filter:
+    below_sma200: scale
+    below_sma200_mult: 0.5

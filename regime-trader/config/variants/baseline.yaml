@@ -1,0 +1,19 @@
+# Behaviour before the stop-churn work, pinned explicitly so this reference
+# does not move if settings.yaml is later changed.
+extends: ../settings.yaml
+hmm:
+  regime_source: hmm
+strategy:
+  stops:
+    min_distance_atr: 0.5
+    entry_grace_bars: 0
+    reentry_cooldown_bars: 0
+    reentry_rule: none
+    ratchet_on: intraday
+  trend_filter:
+    below_sma200: "off"
+    below_sma200_mult: 1.0
+risk:
+  exposure_split: first_come
+backtest:
+  sizing: pooled

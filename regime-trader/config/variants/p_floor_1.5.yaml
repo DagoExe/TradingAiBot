@@ -1,0 +1,4 @@
+# Per-symbol back-test (live sizing) + a_floor_1.5
+extends: a_floor_1.5.yaml
+backtest:
+  sizing: per_symbol

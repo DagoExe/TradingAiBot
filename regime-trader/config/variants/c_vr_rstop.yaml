@@ -1,0 +1,7 @@
+# Combination: vol_rank regime source + re-entry only above the stop fill.
+extends: baseline.yaml
+hmm:
+  regime_source: vol_rank
+strategy:
+  stops:
+    reentry_rule: reclaim_stop

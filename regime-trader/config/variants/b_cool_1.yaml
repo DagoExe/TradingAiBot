@@ -1,0 +1,5 @@
+# B: a stopped name waits 1 completed bar before it may be bought back.
+extends: baseline.yaml
+strategy:
+  stops:
+    reentry_cooldown_bars: 1

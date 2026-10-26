@@ -1,0 +1,5 @@
+# Combination (per-symbol): re-entry only above the stop fill + no entry/add below SMA200.
+extends: p_reclaim_stop.yaml
+strategy:
+  trend_filter:
+    below_sma200: hold

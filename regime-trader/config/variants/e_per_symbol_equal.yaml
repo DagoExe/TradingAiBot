@@ -1,0 +1,6 @@
+# E: per-symbol back-test AND each planned slot gets an equal share of the exposure cap.
+extends: baseline.yaml
+backtest:
+  sizing: per_symbol
+risk:
+  exposure_split: equal_share

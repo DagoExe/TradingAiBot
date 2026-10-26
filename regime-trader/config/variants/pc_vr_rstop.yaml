@@ -1,0 +1,4 @@
+# Per-symbol back-test (live sizing) + c_vr_rstop
+extends: c_vr_rstop.yaml
+backtest:
+  sizing: per_symbol

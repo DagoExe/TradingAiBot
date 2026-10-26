@@ -1,0 +1,4 @@
+# Per-symbol back-test (live sizing) + f_vol_rank
+extends: f_vol_rank.yaml
+backtest:
+  sizing: per_symbol

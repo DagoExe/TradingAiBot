@@ -1,0 +1,5 @@
+# A: no ratchet to the strategy stop for the first 5 bars after an entry.
+extends: baseline.yaml
+strategy:
+  stops:
+    entry_grace_bars: 5

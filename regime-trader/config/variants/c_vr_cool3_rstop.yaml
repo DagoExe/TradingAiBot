@@ -1,0 +1,4 @@
+# Combination: vol_rank regime source + 3-bar cooldown + re-entry only above the stop fill.
+extends: c_cool3_rstop.yaml
+hmm:
+  regime_source: vol_rank

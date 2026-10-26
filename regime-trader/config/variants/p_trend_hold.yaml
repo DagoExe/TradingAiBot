@@ -1,0 +1,5 @@
+# C: per-symbol back-test; below its SMA200 a symbol may not be entered or added to.
+extends: e_per_symbol.yaml
+strategy:
+  trend_filter:
+    below_sma200: hold

@@ -1,0 +1,4 @@
+# E: back-test sizes every symbol through the live risk rules (first come, as live).
+extends: baseline.yaml
+backtest:
+  sizing: per_symbol

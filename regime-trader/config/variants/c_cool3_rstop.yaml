@@ -1,0 +1,6 @@
+# Combination: cooldown 3 bars AND a close above the stop fill before a stopped name is bought back.
+extends: baseline.yaml
+strategy:
+  stops:
+    reentry_cooldown_bars: 3
+    reentry_rule: reclaim_stop
