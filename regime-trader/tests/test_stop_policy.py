@@ -273,6 +273,21 @@ class TestPerSymbolSizing:
         assert trades.iloc[0]["n_symbols_traded"] == 3
         assert trades.iloc[0]["target_alloc"] == pytest.approx(0.90, rel=1e-6)
 
+    @pytest.mark.parametrize("multi, expected", [(False, "pooled"), (True, "per_symbol")])
+    def test_one_series_copied_to_every_symbol_is_sized_pooled(self, monkeypatch, multi, expected):
+        bt, seen = Backtester(_cfg(sizing="per_symbol"), ["AAA", "BBB"]), {}
+
+        def fold(*_a, **_k):
+            seen["sizing"] = bt._sizing
+            raise StopIteration
+        monkeypatch.setattr(bt, "run_single_fold", fold)
+        bars = _bars(400)
+        if multi:
+            bars = pd.concat({"AAA": bars, "BBB": _bars(400, seed=2)}, names=["symbol", "timestamp"])
+        with pytest.raises(StopIteration):
+            bt.run(bars, verbose=False)
+        assert seen["sizing"] == expected
+
     def test_a_buy_the_open_has_gapped_below_its_stop_is_skipped(self):
         bt = Backtester(_cfg(sizing="per_symbol"), ["SPY"])
         from backtest.backtester import SimulationState

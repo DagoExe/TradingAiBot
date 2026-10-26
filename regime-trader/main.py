@@ -1960,6 +1960,11 @@ class LiveTrader:
             signals = list(signals or [])
             self._day_signals[sym] = (session, signals)
             if self._reentry_blocked(sym, session):
+                logger.info(
+                    "Session %s plan: %s held back — stopped out on %s, re-entry "
+                    "rules (strategy.stops) not met yet", session.date(), sym,
+                    self._stop_outs[sym][0].date(),
+                )
                 continue                     # sits the session out — no slot for it
             if any(
                 str(getattr(sg.direction, "value", sg.direction)) == "LONG"
@@ -2711,6 +2716,7 @@ class LiveTrader:
                 self._stop_outs[symbol] = (
                     _ny_session(getattr(event, "timestamp", None) or utcnow()), price,
                 )
+                logger.info("Stop-out recorded: %s @ %.2f (stop %.2f)", symbol, price, stop)
             elif kind == "OPEN":
                 self._stop_outs.pop(symbol, None)
 

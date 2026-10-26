@@ -301,6 +301,7 @@ class Backtester:
         if self._bt_config.sizing == "per_symbol":
             self._live_risk = RiskManager(config)
             self._live_risk._circuit_breaker = _MirrorBreaker()
+        self._sizing = self._bt_config.sizing      # this run's; see run()
         self._sectors       = dict(config.get("broker", {}).get("sectors", {}) or {})
         self._min_order_usd = float(config.get("broker", {}).get("min_order_usd", 100.0))
         # Lazily import to avoid circular dependency at module level
@@ -340,6 +341,18 @@ class Backtester:
 
         bars_by_sym = self._normalize_bars(bars)
         self._validate_bars(bars_by_sym)
+
+        # One series copied to every symbol (the stress tests do this) cannot be
+        # sized per symbol: the copies are 100 % correlated and the live
+        # correlation check would admit exactly one of them.
+        self._sizing = self._bt_config.sizing
+        if (self._sizing == "per_symbol" and len(self.symbols) > 1
+                and not isinstance(bars.index, pd.MultiIndex)):
+            logger.warning(
+                "per_symbol sizing needs one series per symbol; this one is copied to "
+                "%d symbols — sizing pooled for this run", len(self.symbols),
+            )
+            self._sizing = "pooled"
 
         fold_indices = self._build_folds(bars_by_sym)
         if not fold_indices:
@@ -755,7 +768,7 @@ class Backtester:
             if sim_stops:
                 self._ratchet_stops(state, sig_by_sym, close_prices)
 
-            if cfg.sizing == "per_symbol":
+            if self._sizing == "per_symbol":
                 flicker = (engine.get_regime_flicker_rate()
                            if hasattr(engine, "get_regime_flicker_rate") else 0.0)
                 self._plan_per_symbol(
