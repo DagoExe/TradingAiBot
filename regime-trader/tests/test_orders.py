@@ -2270,7 +2270,7 @@ class TestMultiStopLegTracking:
 
     # ── The trailing-stop ratchet across a trim ──────────────────────────
     #
-    # `_apply_profit_trail` is stateless, so the live broker order IS the
+    # The profit trail is stateless, so the live broker order IS the
     # ratchet.  A reduction cancels that order; re-protecting at the strategy
     # stop alone therefore hands the whole climbed trail back (2026-09-21:
     # META 711.06 → 664.18, AMD 577.13 → 537.04).

@@ -16,6 +16,7 @@ import pandas as pd
 import pytest
 
 import main
+from core.regime_strategies import StopPolicy
 
 
 SYMS = ["SPY", "GOOGL"]
@@ -48,6 +49,8 @@ def bot(monkeypatch):
     b._day_signals          = {}
     b._gap_logged           = set()
     b._planned_slots        = None
+    b._stop_outs            = {}
+    b._stop_policy          = StopPolicy()
     b._signals_paused       = False
     b._bar_count            = 0
     b.position_tracker = MagicMock()

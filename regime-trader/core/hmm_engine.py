@@ -1178,3 +1178,145 @@ class HMMEngine:
     def is_fitted(self) -> bool:
         """True if the engine has a valid fitted model."""
         return self._model is not None and self._fit_result is not None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Volatility-rank regime source (hmm.regime_source: vol_rank)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class VolRankEngine:
+    """
+    A regime source without a hidden-state model: the tier is read straight
+    off the ``realized_vol_20`` feature (already a rolling z-score of 20-day
+    realised volatility against its own past year).
+
+    ``fit`` takes the training window's terciles of that feature as cut
+    points; out of sample a bar is LOW below the first, HIGH above the
+    second, MID in between.  Three fixed states, so the strategy map never
+    changes shape from fold to fold the way a BIC-selected HMM (3-7 states)
+    does.  The same stability filter as the HMM confirms a change only after
+    ``stability_bars`` bars, and the same flicker rate is reported.
+
+    Drop-in for :class:`HMMEngine` wherever the back-tester uses it
+    (``fit``, ``update_regime_online``, ``predict_regime_filtered``,
+    ``is_flickering``, ``get_regime_flicker_rate``).  The posterior is
+    reported as 1.0: there is no probability to be unsure about.
+    """
+
+    FEATURE = "realized_vol_20"
+
+    def __init__(self, config: dict) -> None:
+        self.config = config
+        self._stability_filter = _RegimeStabilityFilter(
+            stability_bars    = config.get("stability_bars",    3),
+            flicker_window    = config.get("flicker_window",   20),
+            flicker_threshold = config.get("flicker_threshold", 4),
+        )
+        self._last_log_alpha = None          # unused; kept for the back-tester's reset
+        self._cuts: Optional[tuple[float, float]] = None
+        self._feature_idx: int = 0
+        self._fit_result: Optional[HMMFitResult] = None
+
+    def fit(self, features: pd.DataFrame, feature_names: Optional[list[str]] = None) -> HMMFitResult:
+        if self.FEATURE not in features.columns:
+            raise ValueError(f"VolRankEngine needs the {self.FEATURE!r} feature")
+        vol = features[self.FEATURE].astype(float)
+        lo, hi = (float(q) for q in vol.quantile([1.0 / 3.0, 2.0 / 3.0]))
+        self._cuts        = (lo, hi)
+        self._feature_idx = list(features.columns).index(self.FEATURE)
+        states = np.array([self._state_for(v) for v in vol.to_numpy()])
+
+        tiers  = [VolRegime.LOW, VolRegime.MID, VolRegime.HIGH]
+        labels = [RegimeLabel.BULL, RegimeLabel.NEUTRAL, RegimeLabel.BEAR]
+        infos  = []
+        for s in range(3):
+            in_s = vol.to_numpy()[states == s]
+            infos.append(RegimeInfo(
+                regime_id                 = s,
+                regime_name               = labels[s],
+                expected_return           = 0.0,
+                # rank is all the strategy map reads: keep it strictly increasing
+                expected_volatility       = float(in_s.mean()) if len(in_s) else float(s),
+                vol_regime                = tiers[s],
+                recommended_strategy_type = ("FULL_EXPOSURE", "MODERATE", "DEFENSIVE")[s],
+                max_leverage_allowed      = (1.25, 1.0, 0.60)[s],
+                max_position_size_pct     = (0.15, 0.15, 0.10)[s],
+                min_confidence_to_act     = 0.0,
+            ))
+        for s in range(1, 3):                # empty buckets: keep the rank order
+            if infos[s].expected_volatility <= infos[s - 1].expected_volatility:
+                infos[s].expected_volatility = infos[s - 1].expected_volatility + 1e-9
+        self._fit_result = HMMFitResult(
+            n_states=3, bic=float("nan"), log_likelihood=float("nan"), all_bic_scores={},
+            state_sequence=states, regime_labels=labels, regime_infos=infos,
+            training_start=features.index[0] if len(features) else None,
+            training_end=features.index[-1] if len(features) else None,
+            n_features=features.shape[1], feature_names=list(features.columns),
+        )
+        logger.info("VolRankEngine fitted: %s cuts=(%.3f, %.3f)", self.FEATURE, lo, hi)
+        return self._fit_result
+
+    def _state_for(self, value: float) -> int:
+        lo, hi = self._cuts
+        return 0 if value <= lo else (2 if value >= hi else 1)
+
+    def _ensure_fitted(self) -> None:
+        if self._fit_result is None:
+            raise RuntimeError("VolRankEngine has not been fitted. Call fit() first.")
+
+    def _state(self, value: float, timestamp) -> RegimeState:
+        raw = self._state_for(float(value))
+        confirmed, just_confirmed, in_transition = self._stability_filter.update(raw)
+        state = confirmed if confirmed is not None else raw
+        ri    = self._fit_result.regime_infos[state]
+        probs = np.zeros(3)
+        probs[state] = 1.0
+        return RegimeState(
+            label=ri.regime_name, state_id=state, probability=1.0, state_probabilities=probs,
+            vol_regime=ri.vol_regime, timestamp=timestamp,
+            is_confirmed=just_confirmed or (
+                not in_transition
+                and self._stability_filter.consecutive_bars >= self.config.get("stability_bars", 3)
+            ),
+            consecutive_bars=self._stability_filter.consecutive_bars,
+            in_transition=in_transition, regime_info=ri,
+        )
+
+    def update_regime_online(self, new_obs: np.ndarray, timestamp: Optional[pd.Timestamp] = None) -> RegimeState:
+        self._ensure_fitted()
+        return self._state(np.asarray(new_obs, dtype=float)[self._feature_idx], timestamp)
+
+    def predict_regime_filtered(self, features: pd.DataFrame, reset_filter: bool = False) -> list[RegimeState]:
+        self._ensure_fitted()
+        if reset_filter:
+            self._stability_filter.reset()
+        return [self._state(v, pd.Timestamp(ts))
+                for ts, v in features[self.FEATURE].items()]
+
+    def get_regime_flicker_rate(self) -> int:
+        return self._stability_filter.get_flicker_rate()
+
+    def is_flickering(self) -> bool:
+        return self._stability_filter.is_flickering()
+
+    @property
+    def fit_result(self) -> Optional[HMMFitResult]:
+        return self._fit_result
+
+    @property
+    def is_fitted(self) -> bool:
+        return self._fit_result is not None
+
+
+REGIME_SOURCES = ("hmm", "vol_rank")
+
+
+def build_regime_engine(hmm_config: dict):
+    """
+    The regime source ``hmm.regime_source`` names: :class:`HMMEngine`
+    (``hmm``, the default) or :class:`VolRankEngine` (``vol_rank``).
+    """
+    source = str((hmm_config or {}).get("regime_source", "hmm")).lower()
+    if source not in REGIME_SOURCES:
+        raise ValueError(f"hmm.regime_source must be one of {REGIME_SOURCES}, got {source!r}")
+    return VolRankEngine(hmm_config) if source == "vol_rank" else HMMEngine(hmm_config)

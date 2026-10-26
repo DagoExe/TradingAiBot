@@ -647,14 +647,15 @@ class TestProfitLockingTrail:
         return trader
 
     def _call(self, trader, entry, price, atr=1.0, stop=None, regime=None):
+        # The live ratchet (and the back-tester's) applies the trail through
+        # core.regime_strategies.profit_trail_stop with the trader's config.
         from core.hmm_engine import VolRegime
-        return trader._apply_profit_trail(
-            symbol        = "SPY",
-            entry         = entry,
-            current_price = price,
-            atr           = atr,
-            vol_regime    = regime if regime is not None else VolRegime.MID,
-            strategy_stop = entry - 5.0 if stop is None else stop,
+        from core.regime_strategies import profit_trail_stop
+        regime = regime if regime is not None else VolRegime.MID
+        return profit_trail_stop(
+            entry, price, atr, regime.value.lower(),
+            entry - 5.0 if stop is None else stop,
+            trader._trailing_cfg,
         )
 
     # ── the trail stays out of the way until it has earned the right ────────

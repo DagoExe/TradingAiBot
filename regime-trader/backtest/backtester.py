@@ -55,7 +55,17 @@ For leverage > 1.0 (e.g., 1.25× LowVolBull):
 
 Multi-symbol portfolio
 ----------------------
-Per-symbol allocation = target_allocation / n_symbols.
+``backtest.sizing: pooled`` (default): per-symbol allocation =
+target_allocation / n_symbols — the per-signal sizes are summed, capped
+once at the exposure limit and split equally.
+
+``backtest.sizing: per_symbol``: each symbol's signal goes through the live
+``RiskManager.validate_signal`` in symbol order, against the simulated book
+(heat cap with the session's planned slots, exposure / sector / correlation
+limits, first come first served as live), and each position is traded on
+its own 10 % drift the way ``OrderExecutor.execute_signal`` does.  A buy
+whose stop the open has already crossed is skipped, as live skips it.
+
 HMM is trained on the PRIMARY symbol (symbols[0] or configurable).
 The regime signal is applied uniformly to all symbols.
 """
@@ -71,9 +81,22 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-from core.hmm_engine import HMMEngine
-from core.regime_strategies import Direction, StrategyOrchestrator
-from core.risk_manager import CircuitBreaker, RiskManager
+from core.hmm_engine import HMMEngine, build_regime_engine
+from core.regime_strategies import (
+    Direction,
+    StopPolicy,
+    StrategyOrchestrator,
+    profit_trail_stop,
+    ratchet_stop,
+)
+from core.risk_manager import (
+    CircuitBreaker,
+    CircuitBreakerLevel,
+    PortfolioState,
+    Position,
+    RiskManager,
+    plan_slots,
+)
 from data.feature_engineering import FeatureEngineer
 
 logger = logging.getLogger(__name__)
@@ -106,6 +129,9 @@ class BacktestConfig:
     # Bars the book stays flat after a HALT_ALL (live: until the operator
     # deletes the lock file after a manual review).
     halt_all_resume_bars:     int  = 21
+    # "pooled": one total allocation split equally across the symbols.
+    # "per_symbol": every symbol sized and traded through the live risk rules.
+    sizing:                   str  = "pooled"
 
 
 @dataclass
@@ -127,6 +153,11 @@ class SimulationState:
     pending_stops:    dict = field(default_factory=dict)   # symbol → stop for the pending rebalance
     reentry:          dict = field(default_factory=dict)   # symbol → stop for a pending single-name re-entry
     reentry_alloc:    float = 0.0                          # per-symbol allocation for those re-entries
+    bar:              int  = 0                             # index of the bar being simulated
+    entry_bars:       dict = field(default_factory=dict)   # symbol → bar the position was opened on
+    stop_outs:        dict = field(default_factory=dict)   # symbol → (bar, fill price) of its last stop-out
+    pending_blocked:  set  = field(default_factory=set)    # names the pending rebalance must not buy
+    pending_orders:   dict = field(default_factory=dict)   # per_symbol: symbol → (NAV fraction, stop)
 
 
 @dataclass
@@ -180,6 +211,33 @@ class _SimCircuitBreaker(CircuitBreaker):
         return None
 
 
+class _MirrorBreaker:
+    """
+    Stands in for the RiskManager's own breaker in ``per_symbol`` sizing.
+
+    The simulation runs the real breaker itself (halts, liquidation, resume);
+    validate_signal only needs to know the level so that REDUCE halves the
+    size and forces 1.0× leverage exactly as it does live.
+    """
+
+    def __init__(self) -> None:
+        self.level = CircuitBreakerLevel.NONE
+
+    @property
+    def is_halted(self) -> bool:
+        return False                 # the simulation never asks for orders while halted
+
+    @property
+    def is_reducing(self) -> bool:
+        return self.level in (CircuitBreakerLevel.REDUCE_DAILY, CircuitBreakerLevel.REDUCE_WEEKLY)
+
+    def update(self, portfolio_state):   # noqa: D401 - the simulation feeds the real one
+        return None
+
+    def is_lock_file_present(self) -> bool:
+        return False
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Backtester
 # ─────────────────────────────────────────────────────────────────────────────
@@ -213,8 +271,14 @@ class Backtester:
             simulate_stops           = bool(raw_cfg.get("simulate_stops", False)),
             simulate_circuit_breaker = bool(raw_cfg.get("simulate_circuit_breaker", False)),
             halt_all_resume_bars     = int(raw_cfg.get("halt_all_resume_bars", 21)),
+            sizing                   = str(raw_cfg.get("sizing", "pooled")).lower(),
         )
+        if self._bt_config.sizing not in ("pooled", "per_symbol"):
+            raise ValueError(
+                f"backtest.sizing must be 'pooled' or 'per_symbol', got {self._bt_config.sizing!r}"
+            )
         self._trailing_cfg = config.get("strategy", {}).get("trailing_stop", {}) or {}
+        self._stop_policy  = StopPolicy.from_config(config)
         self._risk_cfg     = config.get("risk", {}) or {}
         # Running state shared across folds: all-time equity peak and a log of
         # stop-outs / breaker events (exposed on BacktestResult.metadata).
@@ -231,6 +295,14 @@ class Backtester:
         # position, overnight gap cap) plus the gross-exposure limit.
         self._risk_manager  = RiskManager(config)
         self._max_exposure  = float(config.get("risk", {}).get("max_exposure", 0.80))
+        # per_symbol sizing: a second RiskManager that validates every signal
+        # the way live does; its breaker only mirrors the simulated one.
+        self._live_risk = None
+        if self._bt_config.sizing == "per_symbol":
+            self._live_risk = RiskManager(config)
+            self._live_risk._circuit_breaker = _MirrorBreaker()
+        self._sectors       = dict(config.get("broker", {}).get("sectors", {}) or {})
+        self._min_order_usd = float(config.get("broker", {}).get("min_order_usd", 100.0))
         # Lazily import to avoid circular dependency at module level
         self._perf_analyzer = None
 
@@ -390,7 +462,7 @@ class Backtester:
         # ── IS: train HMM ────────────────────────────────────────────────────
         is_feats   = self._is_features(primary_bars, fold_indices)
 
-        engine = HMMEngine(self.config.get("hmm", {}))
+        engine = build_regime_engine(self.config.get("hmm", {}))
 
         fit_result = None
         try:
@@ -401,7 +473,7 @@ class Backtester:
                                fold_id, len(is_feats))
                 fallback_cfg = {**self.config.get("hmm", {}),
                                 "n_candidates": [3], "n_init": 3, "min_train_bars": 20}
-                engine2 = HMMEngine(fallback_cfg)
+                engine2 = build_regime_engine(fallback_cfg)
                 fit_result = engine2.fit(is_feats)
                 engine = engine2
         except Exception as exc:
@@ -541,6 +613,7 @@ class Backtester:
 
         for t in range(fi.test_start, fi.test_end):
             ts = primary_bars.index[t]
+            state.bar = t
 
             # ── Session rollover: daily / weekly breaker resets ───────────────
             if sim_cb:
@@ -578,12 +651,17 @@ class Backtester:
                 if state.pending_rebalance:
                     trade_rec = self._execute_rebalance(
                         state, open_prices, state.pending_allocation, ts,
-                        stops=state.pending_stops,
+                        stops=state.pending_stops, skip=state.pending_blocked,
                     )
                     if trade_rec:
                         trade_records.append(trade_rec)
                     state.pending_rebalance = False
                     state.pending_stops = {}
+                    state.pending_blocked = set()
+                if state.pending_orders:
+                    trade_rec = self._execute_orders(state, open_prices, ts)
+                    if trade_rec:
+                        trade_records.append(trade_rec)
                 if state.reentry:
                     trade_rec = self._execute_reentries(state, open_prices, ts)
                     if trade_rec:
@@ -670,29 +748,45 @@ class Backtester:
                 self.symbols, current_bars, regime_state,
                 engine.is_flickering(),
             )
-            target_alloc = self._risk_capped_allocation(signals) * reduce_mult
             sig_by_sym   = {sig.symbol: sig for sig in signals}
+            # Flat names a recent stop-out still keeps out (strategy.stops).
+            blocked      = self._reentry_blocked(state, sig_by_sym, close_prices) if sim_stops else set()
 
             if sim_stops:
                 self._ratchet_stops(state, sig_by_sym, close_prices)
 
+            if cfg.sizing == "per_symbol":
+                flicker = (engine.get_regime_flicker_rate()
+                           if hasattr(engine, "get_regime_flicker_rate") else 0.0)
+                self._plan_per_symbol(
+                    state, signals, close_prices, bars_by_sym, ts,
+                    breaker.level if sim_cb else CircuitBreakerLevel.NONE,
+                    float(flicker or 0.0), blocked,
+                )
+                target_alloc = None
+            else:
+                target_alloc = self._risk_capped_allocation(signals) * reduce_mult
+
             # ── Rebalance check (10 % threshold) ─────────────────────────────
-            drift = abs(target_alloc - state.current_allocation)
-            if drift > self._bt_config.rebalance_threshold:
+            if target_alloc is None:
+                pass                                   # per_symbol: orders already queued
+            elif abs(target_alloc - state.current_allocation) > self._bt_config.rebalance_threshold:
                 state.pending_rebalance  = True
                 state.pending_allocation = target_alloc
                 state.current_allocation = target_alloc
                 state.pending_stops = {
                     sym: sig.stop_loss for sym, sig in sig_by_sym.items()
                 }
+                state.pending_blocked = blocked
             elif sim_stops and state.stopped and target_alloc > 0:
                 # A stopped name is flat while its signal still says LONG: the
                 # live executor buys it back at the next open (no drift gate
-                # applies to a position that no longer exists).
+                # applies to a position that no longer exists) — unless the
+                # re-entry rules still hold it back.
                 for sym in list(state.stopped):
                     sig = sig_by_sym.get(sym)
                     if (sig is not None and sig.direction == Direction.LONG
-                            and state.positions[sym] <= 1e-9):
+                            and state.positions[sym] <= 1e-9 and sym not in blocked):
                         state.reentry[sym] = sig.stop_loss
                 state.reentry_alloc = target_alloc / len(self.symbols)
 
@@ -726,6 +820,151 @@ class Backtester:
         )
 
         return nav_series, regime_series, trade_df
+
+    def _reentry_blocked(
+        self,
+        state:      SimulationState,
+        sig_by_sym: dict,
+        closes:     dict,
+    ) -> set:
+        """
+        Flat names whose last stop-out still keeps them out, judged on this
+        close by :meth:`StopPolicy.reentry_allowed` — the rule the live loop
+        applies before buying a stopped name back.
+        """
+        policy = self._stop_policy
+        if not policy.gates_reentry:
+            return set()
+        blocked = set()
+        for sym, (bar, fill) in state.stop_outs.items():
+            if state.positions.get(sym, 0.0) > 1e-9:
+                continue
+            sig   = sig_by_sym.get(sym)
+            ema50 = float((sig.metadata or {}).get("ema50", float("nan"))) if sig else float("nan")
+            if not policy.reentry_allowed(state.bar - bar, closes[sym], ema50, fill):
+                blocked.add(sym)
+        return blocked
+
+    def _plan_per_symbol(
+        self,
+        state:       SimulationState,
+        signals:     list,
+        closes:      dict,
+        bars_by_sym: dict,
+        ts:          pd.Timestamp,
+        cb_level:    CircuitBreakerLevel,
+        flicker:     float,
+        blocked:     set,
+    ) -> None:
+        """
+        ``per_symbol`` sizing: queue tomorrow's orders the way the live loop
+        would place them today.
+
+        The session plan fixes the slots the heat cap divides its budget by
+        (correlation-refused names left out, as ``LiveTrader._plan_session``
+        does).  Each signal then goes through ``RiskManager.validate_signal``
+        in symbol order against the simulated book, which is updated with
+        every approval so the next symbol sees the exposure already taken —
+        live's first-come order.  An approved target is queued only if it
+        moves the position by the rebalance threshold (opening from flat
+        always does), as ``OrderExecutor.execute_signal`` gates it.
+        """
+        rm      = self._live_risk
+        rm._circuit_breaker.level = cb_level
+        equity  = state.equity
+        t       = state.bar
+        hist    = {s: bars_by_sym[s]["close"].iloc[max(0, t - 80): t + 1] for s in self.symbols}
+        book    = {
+            s: Position(symbol=s, shares=q, entry_price=state.entry_prices.get(s, closes[s]),
+                        stop_loss=state.stops.get(s, 0.0), current_price=closes[s],
+                        entry_time=ts, sector=self._sectors.get(s))
+            for s, q in state.positions.items() if q > 1e-9
+        }
+        wanted  = [sg.symbol for sg in signals
+                   if sg.direction == Direction.LONG and float(sg.position_size_pct or 0) > 0
+                   and not (sg.symbol in blocked and sg.symbol not in book)]
+        planned, _ = plan_slots(wanted, list(book), hist)
+
+        gross = sum(p.current_value for p in book.values())
+        port  = PortfolioState(
+            equity=equity, cash=state.cash, buying_power=max(0.0, 2.0 * equity - gross),
+            positions=book, daily_pnl=0.0, weekly_pnl=0.0, peak_equity=state.peak_equity,
+            daily_open_equity=equity, weekly_open_equity=equity, drawdown_from_peak=0.0,
+            circuit_breaker_status=cb_level, flicker_rate=flicker, daily_trades_count=0,
+            timestamp=ts, price_history=hist, planned_slots=len(planned),
+        )
+        thr = self._bt_config.rebalance_threshold
+        rm_log = logging.getLogger("core.risk_manager")
+        prev_level = rm_log.level
+        rm_log.setLevel(logging.WARNING)        # one approval line per symbol per bar is noise here
+        try:
+            for sig in signals:
+                sym  = sig.symbol
+                held = state.positions.get(sym, 0.0)
+                if sym in blocked and held <= 1e-9:
+                    continue
+                sig.metadata.setdefault("sector", self._sectors.get(sym))
+                decision = rm.validate_signal(sig, port)
+                if not decision.approved:
+                    continue
+                final = decision.modified_signal or sig
+                frac  = (float(final.position_size_pct) * float(final.leverage)
+                         if final.direction == Direction.LONG else 0.0)
+                current = held * closes[sym]
+                if current > self._min_order_usd and abs(frac * equity - current) / current < thr:
+                    continue
+                state.pending_orders[sym] = (frac, final.stop_loss)
+                shares = frac * equity / closes[sym] if closes[sym] > 0 else 0.0
+                if shares > 1e-9:
+                    book[sym] = Position(symbol=sym, shares=shares,
+                                         entry_price=state.entry_prices.get(sym, closes[sym]),
+                                         stop_loss=final.stop_loss, current_price=closes[sym],
+                                         entry_time=ts, sector=self._sectors.get(sym))
+                else:
+                    book.pop(sym, None)
+                gross = sum(p.current_value for p in book.values())
+                port.buying_power = max(0.0, 2.0 * equity - gross)
+        finally:
+            rm_log.setLevel(prev_level)
+
+    def _execute_orders(
+        self,
+        state:       SimulationState,
+        open_prices: dict,
+        ts:          pd.Timestamp,
+    ) -> Optional[dict]:
+        """
+        ``per_symbol`` sizing: fill the queued per-symbol targets at the open.
+        A buy whose stop the open already sits at or below is skipped — live
+        drops a signal whose stop the market has gapped through.
+        """
+        slip   = self._bt_config.slippage_pct
+        equity = state.cash + sum(state.positions[s] * open_prices[s] for s in self.symbols)
+        total, n, alloc = 0.0, 0, 0.0
+        for sym, (frac, stop) in state.pending_orders.items():
+            price = open_prices.get(sym, 0.0)
+            if price <= 0:
+                continue
+            held   = state.positions[sym]
+            target = self._shares_for(equity * frac, price)
+            delta  = target - (held if self._fractional else int(held))
+            if delta > 0 and stop is not None and price <= stop:
+                continue
+            if abs(delta) < 1e-9:
+                continue
+            fill = price * (1.0 + slip) if delta > 0 else price * (1.0 - slip)
+            state.cash -= delta * fill
+            state.positions[sym] = target
+            total += abs(delta * fill)
+            alloc += frac
+            n     += 1
+            if self._bt_config.simulate_stops:
+                self._track_entry(state, sym, held, target, fill, stop)
+        state.pending_orders.clear()
+        if n == 0:
+            return None
+        return {"timestamp": ts, "target_alloc": alloc, "n_symbols_traded": n,
+                "total_cost": total, "equity_before": equity}
 
     def _execute_reentries(
         self,
@@ -826,19 +1065,21 @@ class Backtester:
     ) -> None:
         """Keep entry price and stop in step with a position change."""
         if new_shares <= 1e-9:
-            for book in (state.entry_prices, state.stops):
+            for book in (state.entry_prices, state.stops, state.entry_bars):
                 book.pop(sym, None)
             return
         if new_shares > old_shares:
             prev = state.entry_prices.get(sym)
             if prev is None or old_shares <= 1e-9:
                 state.entry_prices[sym] = fill
+                state.entry_bars[sym]   = state.bar
             else:   # add-on: volume-weighted average entry
                 state.entry_prices[sym] = (
                     prev * old_shares + fill * (new_shares - old_shares)
                 ) / new_shares
             if stop is not None:
                 state.stops[sym] = max(state.stops.get(sym, 0.0), stop)
+            state.stop_outs.pop(sym, None)
         state.stopped.discard(sym)
 
     def _profit_trail(
@@ -849,20 +1090,8 @@ class Backtester:
         tier:          str,
         strategy_stop: float,
     ) -> float:
-        """Same profit trail as LiveTrader._apply_profit_trail (price-anchored, tighter stop wins)."""
-        cfg = self._trailing_cfg
-        if not cfg.get("enabled", False) or entry <= 0 or atr <= 0:
-            return strategy_stop
-        activation = float(cfg.get("activation_atr", 1.0) or 0.0)
-        if price - entry < activation * atr:
-            return strategy_stop
-        key = tier if tier in ("high", "low") else "mid"
-        try:
-            mult = float((cfg.get("distance_atr", {}) or {}).get(key, 2.0))
-        except (TypeError, ValueError):
-            mult = 2.0
-        trail = price - mult * atr
-        return trail if trail > strategy_stop else strategy_stop
+        """The profit trail the live ratchet applies (price-anchored, tighter stop wins)."""
+        return profit_trail_stop(entry, price, atr, tier, strategy_stop, self._trailing_cfg)
 
     def _ratchet_stops(
         self,
@@ -872,8 +1101,10 @@ class Backtester:
     ) -> None:
         """
         At the bar close, tighten each held position's stop to the active
-        strategy's stop (plus profit trail), exactly as the live loop does.
-        A stop only ever moves up; it applies from the next bar.
+        strategy's stop (plus profit trail) through the same
+        :func:`ratchet_stop` the live loop calls.  The signal was generated
+        on this close, so ``sig.stop_loss`` is the strategy's ``stop_from``
+        at this price.  A stop only ever moves up; it applies from the next bar.
         """
         for sym, qty in state.positions.items():
             if qty <= 1e-9:
@@ -881,15 +1112,18 @@ class Backtester:
             sig = sig_by_sym.get(sym)
             if sig is None:
                 continue
-            price = closes[sym]
-            atr   = float((sig.metadata or {}).get("atr", 0.0) or 0.0)
-            tier  = str((sig.metadata or {}).get("vol_tier", "")).lower()
-            proposed = self._profit_trail(
-                state.entry_prices.get(sym, 0.0), price, atr, tier, sig.stop_loss
+            current  = state.stops.get(sym, 0.0)
+            proposed = ratchet_stop(
+                current, sig.stop_loss,
+                entry        = state.entry_prices.get(sym, 0.0),
+                price        = closes[sym],
+                atr          = float((sig.metadata or {}).get("atr", 0.0) or 0.0),
+                tier         = str((sig.metadata or {}).get("vol_tier", "")),
+                trailing_cfg = self._trailing_cfg,
+                policy       = self._stop_policy,
+                bars_held    = state.bar - state.entry_bars.get(sym, state.bar),
             )
-            if atr > 0:
-                proposed = min(proposed, price - 0.5 * atr)   # a LONG stop sits below the price
-            if proposed > state.stops.get(sym, 0.0):
+            if proposed > current:
                 state.stops[sym] = proposed
 
     def _check_stops(
@@ -918,7 +1152,9 @@ class Backtester:
             state.positions[sym] = 0.0
             state.entry_prices.pop(sym, None)
             state.stops.pop(sym, None)
+            state.entry_bars.pop(sym, None)
             state.stopped.add(sym)
+            state.stop_outs[sym] = (state.bar, fill)
             self._events.append({
                 "timestamp": ts, "fold": fold_id, "type": "stop", "symbol": sym,
                 "level": "", "price": px, "entry": entry,
@@ -943,9 +1179,11 @@ class Backtester:
         state.cash = exit_equity - market * slip
         for s in self.symbols:
             state.positions[s] = 0.0
-        for book in (state.entry_prices, state.stops, state.pending_stops, state.reentry):
+        for book in (state.entry_prices, state.stops, state.pending_stops, state.reentry,
+                     state.entry_bars):
             book.clear()
         state.stopped.clear()
+        state.pending_orders.clear()
         state.pending_rebalance  = False
         state.current_allocation = 0.0
         self._events.append({
@@ -969,6 +1207,7 @@ class Backtester:
         target_allocation: float,
         timestamp:        pd.Timestamp,
         stops:            Optional[dict] = None,
+        skip:             Optional[set]  = None,
     ) -> Optional[dict]:
         """
         Execute a portfolio rebalance at ``open_prices``.
@@ -1008,6 +1247,8 @@ class Backtester:
             price = open_prices.get(sym, 1.0)
             if price <= 0:
                 continue
+            if skip and sym in skip and state.positions[sym] <= 1e-9:
+                continue                     # still held back after its stop-out
 
             target_value  = equity_snapshot * per_sym_alloc
             target_shares = self._shares_for(target_value, price)

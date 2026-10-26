@@ -52,11 +52,17 @@ HighVolDefensiveStrategy: 60 % alloc, 1.0× leverage  (LONG — never short)
 
 STOP CLAMP (all three strategies)
 ---------------------------------
-Every stop is additionally clamped to ≤ price − 0.5×ATR: a LONG stop must
-never sit at or above the entry price, which the EMA50-based formulas can
+Every stop is additionally clamped to ≤ price − k×ATR, k =
+``strategy.stops.min_distance_atr`` (0.5 by default): a LONG stop must never
+sit at or above the entry price, which the EMA50-based formulas can
 otherwise produce when price dips below EMA50.  Note that for
 HighVolDefensive this clamp can make the effective stop TIGHTER than the
 nominal EMA50 − 1.0×ATR when price is under EMA50.
+
+The formulas live in each strategy's :meth:`BaseStrategy.stop_from` and the
+bar-to-bar tightening in :func:`ratchet_stop`.  The back-tester and the live
+loop both call those, so the simulated stop and the live one cannot drift
+apart.  :class:`StopPolicy` also carries the re-entry rules after a stop-out.
 
 UNCERTAINTY MODE
 ----------------
@@ -188,6 +194,174 @@ class AllocationResult:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Stop policy — shared by the strategies, the back-tester and the live loop
+# ─────────────────────────────────────────────────────────────────────────────
+
+REENTRY_RULES = ("none", "reclaim_ema50", "reclaim_stop")
+RATCHET_ON    = ("intraday", "close")
+
+
+@dataclass(frozen=True)
+class StopPolicy:
+    """
+    How close a protective stop may sit to the price, how soon after an entry
+    it may start tightening, and when a stopped-out name may be bought back.
+
+    Read from ``strategy.stops``.  The defaults are the behaviour from before
+    these settings existed: a 0.5×ATR floor, tightening from the first bar,
+    and a buy-back as soon as the signal is LONG again.
+
+    Attributes
+    ----------
+    min_distance_atr      : A stop never sits closer than this many ATRs
+                            below the price.
+    entry_grace_bars      : For this many bars after an entry the stop is not
+                            ratcheted up to the strategy formula (the profit
+                            trail still applies).  0 = off.
+    reentry_cooldown_bars : After a stop-out, completed bars that must pass
+                            before the name may be bought again.  0 = off.
+    reentry_rule          : Extra condition on the decision bar's close
+                            before a stopped name is bought back:
+                            ``none``, ``reclaim_ema50`` (close above EMA50)
+                            or ``reclaim_stop`` (close above the price the
+                            stop filled at).
+    ratchet_on            : Live only.  ``intraday`` re-computes the stop on
+                            every poll from the session's unfinished bar;
+                            ``close`` only from completed bars — what the
+                            back-test (daily closes) can actually simulate.
+    """
+
+    min_distance_atr:      float = 0.5
+    entry_grace_bars:      int   = 0
+    reentry_cooldown_bars: int   = 0
+    reentry_rule:          str   = "none"
+    ratchet_on:            str   = "intraday"
+
+    @classmethod
+    def from_config(cls, config: dict) -> "StopPolicy":
+        """Build from the full settings dict or its ``strategy`` section."""
+        strat = config.get("strategy", config) if isinstance(config, dict) else {}
+        raw   = (strat or {}).get("stops") or {}
+        rule  = str(raw.get("reentry_rule", "none") or "none").lower()
+        if rule not in REENTRY_RULES:
+            raise ValueError(
+                f"strategy.stops.reentry_rule must be one of {REENTRY_RULES}, got {rule!r}"
+            )
+        ratchet_on = str(raw.get("ratchet_on", "intraday") or "intraday").lower()
+        if ratchet_on not in RATCHET_ON:
+            raise ValueError(
+                f"strategy.stops.ratchet_on must be one of {RATCHET_ON}, got {ratchet_on!r}"
+            )
+        return cls(
+            min_distance_atr      = max(0.0, float(raw.get("min_distance_atr", 0.5))),
+            entry_grace_bars      = max(0, int(raw.get("entry_grace_bars", 0))),
+            reentry_cooldown_bars = max(0, int(raw.get("reentry_cooldown_bars", 0))),
+            reentry_rule          = rule,
+            ratchet_on            = ratchet_on,
+        )
+
+    def clamp(self, stop: float, price: float, atr: float) -> float:
+        """Keep a LONG stop at least ``min_distance_atr`` ATRs below ``price``."""
+        return min(stop, price - self.min_distance_atr * atr)
+
+    @property
+    def gates_reentry(self) -> bool:
+        """True when a stop-out holds back the next entry in that name at all."""
+        return self.reentry_cooldown_bars > 0 or self.reentry_rule != "none"
+
+    def reentry_allowed(
+        self,
+        bars_since_stop: Optional[int],
+        close:           float,
+        ema50:           float,
+        stop_fill:       float,
+    ) -> bool:
+        """
+        May a name stopped out ``bars_since_stop`` completed bars ago be
+        bought again on a decision taken at this ``close``?
+
+        ``bars_since_stop`` counts the decision bar against the bar the stop
+        filled in: 0 when deciding on the stop bar's own close (an entry at
+        the next open), negative while still inside the stop's own session
+        (live only — the back-test cannot trade inside a bar).  None means no
+        stop-out on record.
+        """
+        if bars_since_stop is None or not self.gates_reentry:
+            return True
+        if bars_since_stop < 0 or bars_since_stop < self.reentry_cooldown_bars:
+            return False
+        if self.reentry_rule == "reclaim_ema50":
+            return close > ema50
+        if self.reentry_rule == "reclaim_stop":
+            return close > stop_fill
+        return True
+
+
+def profit_trail_stop(
+    entry:         float,
+    price:         float,
+    atr:           float,
+    tier:          str,
+    strategy_stop: float,
+    trailing_cfg:  Optional[dict],
+) -> float:
+    """
+    The price-anchored profit trail (``strategy.trailing_stop``) laid over
+    ``strategy_stop``: once the position is ``activation_atr`` ahead, the
+    stop may follow the price at ``distance_atr[tier]``.
+
+    The strategy stops are anchored to EMA50 in two regimes out of three, so
+    a rising price leaves them following a slow average and they rarely climb
+    above the entry: without this trail almost no exit was ever in profit.
+    It returns whichever of the two stops is TIGHTER, so it never loosens
+    what the strategy asked for, and it stays off until the trade is far
+    enough ahead — position size was computed from ``entry − strategy_stop``,
+    and arming at entry would quietly make the real risk smaller than sized.
+    """
+    cfg = trailing_cfg or {}
+    if not cfg.get("enabled", False) or entry <= 0 or atr <= 0:
+        return strategy_stop
+    activation = float(cfg.get("activation_atr", 1.0) or 0.0)
+    if price - entry < activation * atr:
+        return strategy_stop
+    key = str(tier).lower()
+    key = key if key in ("high", "low") else "mid"
+    try:
+        mult = float((cfg.get("distance_atr", {}) or {}).get(key, 2.0))
+    except (TypeError, ValueError):
+        mult = 2.0
+    trail = price - mult * atr
+    return trail if trail > strategy_stop else strategy_stop
+
+
+def ratchet_stop(
+    current_stop:  float,
+    strategy_stop: float,
+    *,
+    entry:         float,
+    price:         float,
+    atr:           float,
+    tier:          str,
+    trailing_cfg:  Optional[dict],
+    policy:        StopPolicy,
+    bars_held:     int,
+) -> float:
+    """
+    The stop to hold after this bar — never below ``current_stop``.
+
+    ``strategy_stop`` is the active strategy's :meth:`BaseStrategy.stop_from`
+    at this price.  Within ``policy.entry_grace_bars`` of the entry it is set
+    aside and only the profit trail may lift the stop.  The result also stays
+    at least 0.5×ATR under the price: a stop at the price is an exit.
+    """
+    base = strategy_stop if bars_held >= policy.entry_grace_bars else current_stop
+    proposed = profit_trail_stop(entry, price, atr, tier, base, trailing_cfg)
+    if atr > 0:
+        proposed = min(proposed, price - 0.5 * atr)
+    return max(current_stop, proposed)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Base strategy (ABC)
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -205,6 +379,7 @@ class BaseStrategy(ABC):
     """
 
     strategy_name: str = "BaseStrategy"
+    vol_tier:      str = "MID"          # LOW / MID / HIGH — keys the profit-trail distance
 
     def __init__(self, config: dict) -> None:
         self.config     = config
@@ -213,8 +388,17 @@ class BaseStrategy(ABC):
         self._min_confidence:     float = self._strat_cfg.get("min_confidence",    0.55)
         self._rebalance_threshold: float = self._strat_cfg.get("rebalance_threshold", 0.10)
         self._uncertainty_mult:   float = self._strat_cfg.get("uncertainty_size_mult", 0.50)
+        self.stop_policy:         StopPolicy = StopPolicy.from_config(config)
 
     # ── Public API ────────────────────────────────────────────────────────────
+
+    @abstractmethod
+    def stop_from(self, price: float, ema50: float, atr: float) -> float:
+        """
+        This strategy's protective stop at ``price`` — the one formula behind
+        the entry stop, the live trailing ratchet and the back-test, already
+        clamped by :meth:`StopPolicy.clamp`.
+        """
 
     @abstractmethod
     def generate_signal(
@@ -342,6 +526,18 @@ class BaseStrategy(ABC):
         return float(atr_series.iloc[-1])
 
     @staticmethod
+    def _trend_metadata(close: pd.Series, price: float) -> dict:
+        """
+        The symbol's 200-day SMA and whether the price sits below it — read
+        by the RiskManager's trend filter (``strategy.trend_filter``).  With
+        fewer than 200 bars there is no SMA and no filter.
+        """
+        if len(close) < 200:
+            return {"sma200": float("nan"), "below_sma200": False}
+        sma200 = float(close.iloc[-200:].mean())
+        return {"sma200": sma200, "below_sma200": bool(price < sma200)}
+
+    @staticmethod
     def _validate_bars(bars: pd.DataFrame, min_bars: int = 55) -> bool:
         """
         Return True if ``bars`` has enough rows and required columns.
@@ -372,11 +568,19 @@ class LowVolBullStrategy(BaseStrategy):
     """
 
     strategy_name  = "LowVolBull"
+    vol_tier       = "LOW"
     _allocation    = 0.95
     _leverage      = 1.25
     _atr_stop_mult = 3.0
     _ema_stop_mult = 0.5
     _ema_period    = 50
+
+    def stop_from(self, price: float, ema50: float, atr: float) -> float:
+        """The higher (tighter) of price − 3×ATR and EMA50 − 0.5×ATR, clamped."""
+        stop = max(price - self._atr_stop_mult * atr, ema50 - self._ema_stop_mult * atr)
+        # A dip below EMA50 can push the EMA-based stop above the current
+        # price — a LONG stop must always sit below entry.
+        return self.stop_policy.clamp(stop, price, atr)
 
     def generate_signal(
         self,
@@ -405,10 +609,7 @@ class LowVolBullStrategy(BaseStrategy):
 
         stop_atr  = price  - self._atr_stop_mult * atr
         stop_ema  = ema50  - self._ema_stop_mult  * atr
-        stop_loss = max(stop_atr, stop_ema)    # tighter stop (higher price)
-        # A dip below EMA50 can push the EMA-based stop above the current
-        # price — a LONG stop must always sit below entry.
-        stop_loss = min(stop_loss, price - 0.5 * atr)
+        stop_loss = self.stop_from(price, ema50, atr)
 
         reasoning = (
             f"{self.strategy_name}: low-vol regime ({regime_state.label.value if hasattr(regime_state.label, 'value') else regime_state.label}). "
@@ -439,6 +640,7 @@ class LowVolBullStrategy(BaseStrategy):
                 "stop_ema":    stop_ema,
                 "vol_tier":    "LOW",
                 "consecutive": regime_state.consecutive_bars,
+                **self._trend_metadata(bars["close"], price),
             },
         )
 
@@ -469,11 +671,16 @@ class MidVolCautiousStrategy(BaseStrategy):
     """
 
     strategy_name      = "MidVolCautious"
+    vol_tier           = "MID"
     _alloc_trend_up    = 0.95
     _alloc_trend_down  = 0.60
     _leverage          = 1.0
     _ema_stop_mult     = 0.5
     _ema_period        = 50
+
+    def stop_from(self, price: float, ema50: float, atr: float) -> float:
+        """EMA50 − 0.5×ATR, clamped (a LONG stop sits below entry; price can dip under EMA50)."""
+        return self.stop_policy.clamp(ema50 - self._ema_stop_mult * atr, price, atr)
 
     def generate_signal(
         self,
@@ -500,9 +707,7 @@ class MidVolCautiousStrategy(BaseStrategy):
 
         trend_up   = price > ema50
         allocation = self._alloc_trend_up if trend_up else self._alloc_trend_down
-        stop_loss  = ema50 - self._ema_stop_mult * atr
-        # A LONG stop must always sit below entry (price can dip under EMA50)
-        stop_loss  = min(stop_loss, price - 0.5 * atr)
+        stop_loss  = self.stop_from(price, ema50, atr)
         trend_desc = "above EMA50 (trend intact)" if trend_up else "below EMA50 (trend broken)"
 
         reasoning = (
@@ -533,6 +738,7 @@ class MidVolCautiousStrategy(BaseStrategy):
                 "trend_up":    trend_up,
                 "vol_tier":    "MID",
                 "consecutive": regime_state.consecutive_bars,
+                **self._trend_metadata(bars["close"], price),
             },
         )
 
@@ -564,10 +770,15 @@ class HighVolDefensiveStrategy(BaseStrategy):
     """
 
     strategy_name  = "HighVolDefensive"
+    vol_tier       = "HIGH"
     _allocation    = 0.60
     _leverage      = 1.0
     _ema_stop_mult = 1.0
     _ema_period    = 50
+
+    def stop_from(self, price: float, ema50: float, atr: float) -> float:
+        """EMA50 − 1.0×ATR, clamped (a LONG stop sits below entry; price can dip under EMA50)."""
+        return self.stop_policy.clamp(ema50 - self._ema_stop_mult * atr, price, atr)
 
     def generate_signal(
         self,
@@ -592,9 +803,7 @@ class HighVolDefensiveStrategy(BaseStrategy):
         if price <= 0 or atr <= 0:
             return None
 
-        stop_loss = ema50 - self._ema_stop_mult * atr   # wider than MidVol
-        # A LONG stop must always sit below entry (price can dip under EMA50)
-        stop_loss = min(stop_loss, price - 0.5 * atr)
+        stop_loss = self.stop_from(price, ema50, atr)   # wider than MidVol
 
         reasoning = (
             f"{self.strategy_name}: high-vol regime — reducing to 60 %, staying LONG "
@@ -623,6 +832,7 @@ class HighVolDefensiveStrategy(BaseStrategy):
                 "atr":         atr,
                 "vol_tier":    "HIGH",
                 "consecutive": regime_state.consecutive_bars,
+                **self._trend_metadata(bars["close"], price),
             },
         )
 
@@ -708,14 +918,7 @@ class StrategyOrchestrator:
         -------
         list[Signal]   One signal per symbol (missing data → skipped).
         """
-        strategy = self._strategy_map.get(regime_state.state_id)
-
-        if strategy is None:
-            logger.warning(
-                "No strategy mapped for regime_id=%d; defaulting to HighVolDefensive.",
-                regime_state.state_id,
-            )
-            strategy = self._strategies["high"]
+        strategy = self.strategy_for(regime_state.state_id)
 
         signals: list[Signal] = []
         for sym in symbols:
@@ -833,6 +1036,21 @@ class StrategyOrchestrator:
             "StrategyOrchestrator: strategy map rebuilt for %d regimes.",
             len(regime_infos),
         )
+
+    def strategy_for(self, regime_id: int) -> BaseStrategy:
+        """
+        The strategy that trades ``regime_id`` — HighVolDefensive when the id
+        is not mapped.  The live trailing stop asks this too, so the stop it
+        ratchets to is always the one the signal was generated with.
+        """
+        strategy = self._strategy_map.get(regime_id)
+        if strategy is None:
+            logger.warning(
+                "No strategy mapped for regime_id=%d; defaulting to HighVolDefensive.",
+                regime_id,
+            )
+            strategy = self._strategies["high"]
+        return strategy
 
     def get_strategy_for_regime(self, regime_id: int) -> Optional[BaseStrategy]:
         """

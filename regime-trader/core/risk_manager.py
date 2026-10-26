@@ -23,6 +23,11 @@ Validation pipeline (in strict order):
   4. Position sizing        →  (NAV × 1%) / |entry - stop|
   5. Gap-risk cap           →  3× stop gap ≤ 2% portfolio overnight
   6. Leverage rules         →  1.25× only in low-vol, not under stress
+  6b. Portfolio-risk cap    →  the book's risk-at-stops ≤ max_portfolio_risk
+  6c. Exposure share        →  (risk.exposure_split: equal_share) each planned
+                               slot gets cap / slots of the gross exposure
+  6d. Trend filter          →  (strategy.trend_filter) below its SMA200 a
+                               symbol is scaled down, or may not be added to
   7. Reduction test         →  target < value held  →  skip steps 8-13
   8. Daily trade count      →  hard cap from settings.yaml
   9. Halt lock file / circuit-breaker level  →  HALT = rejection
@@ -142,6 +147,7 @@ class RejectionReason(str, Enum):
     DUPLICATE_ORDER          = "DUPLICATE_ORDER"
     BID_ASK_TOO_WIDE         = "BID_ASK_TOO_WIDE"
     HALT_LOCK_FILE           = "HALT_LOCK_FILE"
+    TREND_FILTER             = "TREND_FILTER"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -230,6 +236,35 @@ def max_correlation(
         if abs(corr) > best:
             best, best_sym = abs(corr), other
     return best, best_sym
+
+
+def plan_slots(
+    wanted:        Iterable[str],
+    held:          Iterable[str],
+    price_history: Dict[str, pd.Series],
+) -> Tuple[List[str], List[Tuple[str, float, str]]]:
+    """
+    The positions a session's plan expects to hold.
+
+    ``wanted`` (the symbols with a LONG signal, in the order their orders go
+    out) is walked against what is held plus what the plan has already
+    admitted; a symbol the correlation check is bound to refuse is left out.
+    Returns ``(planned, refused)`` — refused as ``(symbol, corr, other)``.
+    Shared by the live session planner and the per-symbol back-test, so the
+    heat cap divides its budget by the same count in both.
+    """
+    book    = list(held)
+    planned: List[str] = []
+    refused: List[Tuple[str, float, str]] = []
+    for sym in wanted:
+        if sym not in book:
+            corr, other = max_correlation(sym, book, price_history)
+            if corr > CORRELATION_REJECT:
+                refused.append((sym, corr, other))
+                continue
+            book.append(sym)
+        planned.append(sym)
+    return planned, refused
 
 
 @dataclass
@@ -789,6 +824,28 @@ class RiskManager:
         # Max correlated sector exposure (hardcoded per spec, not in settings)
         self._max_sector_exposure   = 0.30
 
+        # How the gross-exposure cap is shared.  "first_come": each order is
+        # checked against what is already held and refused once the cap is
+        # full, so the symbols first in line take it all.  "equal_share":
+        # every symbol the session plans to hold is capped at cap / slots.
+        self._exposure_split = str(risk_cfg.get("exposure_split", "first_come")).lower()
+        if self._exposure_split not in ("first_come", "equal_share"):
+            raise ValueError(
+                "risk.exposure_split must be 'first_come' or 'equal_share', "
+                f"got {self._exposure_split!r}"
+            )
+
+        # Trend filter on the symbol's own 200-day SMA (strategy.trend_filter).
+        trend_cfg = config.get("strategy", {}).get("trend_filter", {}) or {}
+        mode = trend_cfg.get("below_sma200", "off")
+        self._below_sma200 = "off" if mode in (None, False) else str(mode).lower()   # YAML reads a bare off as False
+        if self._below_sma200 not in ("off", "scale", "hold"):
+            raise ValueError(
+                "strategy.trend_filter.below_sma200 must be 'off', 'scale' or 'hold', "
+                f"got {self._below_sma200!r}"
+            )
+        self._below_sma200_mult = min(1.0, max(0.0, float(trend_cfg.get("below_sma200_mult", 1.0))))
+
         # Leverage allowed in low-vol regimes
         self._low_vol_leverage      = float(
             config.get("strategy", {}).get("low_vol_leverage", 1.25)
@@ -919,6 +976,22 @@ class RiskManager:
             modifications.extend(heat_mods)
             size_pct = heat_size_pct
 
+        # ── Step 6c: Equal share of the exposure cap ─────────────────────────
+        share_size_pct, share_mods = self._apply_exposure_share(
+            signal, portfolio_state, size_pct, leverage
+        )
+        if share_mods:
+            modifications.extend(share_mods)
+            size_pct = share_size_pct
+
+        # ── Step 6d: Trend filter (scale) ────────────────────────────────────
+        below_trend = bool((signal.metadata or {}).get("below_sma200", False))
+        if below_trend and self._below_sma200 == "scale" and self._below_sma200_mult < 1.0:
+            modifications.append(
+                f"Below SMA200: size {size_pct:.2%} → {size_pct * self._below_sma200_mult:.2%}"
+            )
+            size_pct *= self._below_sma200_mult
+
         # ── Step 7: Does this order ADD risk, or shed it? ────────────────────
         size_pct, is_reduction, reduce_mods = self._classify_reduction(
             signal, portfolio_state, size_pct, leverage
@@ -938,6 +1011,14 @@ class RiskManager:
                 "Risk-reducing order — entry gates skipped (this order sells)"
             )
         else:
+            # ── Step 7b: Trend filter (hold) — no entry, no add ──────────────
+            if below_trend and self._below_sma200 == "hold":
+                return self._reject(
+                    signal,
+                    RejectionReason.TREND_FILTER,
+                    f"{signal.symbol} is below its 200-day SMA — no new entry or add",
+                )
+
             # ── Step 8: Daily trade count ─────────────────────────────────────
             if portfolio_state.daily_trades_count >= self._max_daily_trades:
                 return self._reject(
@@ -1461,6 +1542,38 @@ class RiskManager:
             f"Portfolio-risk cap: size {size_pct:.2%} → {capped:.2%} "
             f"(${allowed:,.0f} is this position's share of the ${budget:,.0f} "
             f"risk budget across {slots} slots)"
+        ]
+
+    def _apply_exposure_share(
+        self,
+        signal:          "Signal",
+        portfolio_state: PortfolioState,
+        size_pct:        float,
+        leverage:        float,
+    ) -> Tuple[float, List[str]]:
+        """
+        ``risk.exposure_split: equal_share`` — cap this symbol at its share
+        of the regime's gross-exposure cap: ``exposure_cap / planned_slots``.
+
+        Under ``first_come`` (the default) the cap is enforced by refusing
+        the order that would overflow it, so which symbols get held depends
+        on the order the orders go out: with 15 % positions and a 48 % cap,
+        the first three take it all, every session.  An equal share makes
+        the book the same whatever that order — and makes it the book the
+        per-symbol back-test can reproduce.  Needs the session plan
+        (``planned_slots``); without one it does nothing.
+        """
+        if self._exposure_split != "equal_share" or not portfolio_state.planned_slots:
+            return size_pct, []
+        if leverage <= 0:
+            return size_pct, []
+        share = self.exposure_cap(signal) / portfolio_state.planned_slots
+        if size_pct * leverage <= share:
+            return size_pct, []
+        capped = share / leverage
+        return capped, [
+            f"Exposure share: size {size_pct:.2%} → {capped:.2%} "
+            f"(1/{portfolio_state.planned_slots} of the {self.exposure_cap(signal):.0%} cap)"
         ]
 
     def _classify_reduction(

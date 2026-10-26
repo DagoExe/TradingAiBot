@@ -77,6 +77,7 @@ _BARS_KEEP       = 240          # bars per symbol exported to state_bars.json
 _HMM_MAX_AGE_DAYS = 7           # retrain if model file is older than this
 _BAR_BUFFER_SIZE  = 600         # rolling bars kept per symbol (>252 for features)
 _FEATURE_MIN_BARS = 252         # bars needed before HMM inference
+_STOP_FILL_TOLERANCE = 0.005    # a CLOSE within 0.5% above the tracked stop is a stop-out
 _RETRAIN_DOW      = 0           # Monday = 0 (weekly retrain day)
 _SHUTDOWN_TIMEOUT = 15          # seconds to wait for clean shutdown
 _DASHBOARD_POLL   = 3.0         # seconds between dashboard file-watch refreshes
@@ -385,6 +386,14 @@ def _daily_bar_key(ts) -> pd.Timestamp:
     return pd.Timestamp(pd.Timestamp(ts).date())
 
 
+def _ny_session(ts) -> pd.Timestamp:
+    """The US-equities trading date ``ts`` falls in, as a naive date key (naive = UTC)."""
+    t = pd.Timestamp(ts)
+    if t.tzinfo is None:
+        t = t.tz_localize("UTC")
+    return pd.Timestamp(t.tz_convert("America/New_York").date())
+
+
 def _ny_today() -> pd.Timestamp:
     """Today's US-equities trading date, as a naive date key like _daily_bar_key."""
     return pd.Timestamp(pd.Timestamp.now(tz="America/New_York").date())
@@ -501,6 +510,11 @@ class LiveTrader:
         self._regime_asof: Optional[pd.Timestamp] = None   # session the regime was computed for
         self._day_signals: Dict[str, tuple] = {}           # symbol → (session key, [Signal])
         self._gap_logged: set = set()                      # (symbol, session) already warned
+        # symbol → (session, fill price) of its last stop-out: what the
+        # re-entry rules in strategy.stops are judged against.
+        self._stop_outs: Dict[str, tuple] = {}
+        from core.regime_strategies import StopPolicy
+        self._stop_policy = StopPolicy.from_config(config)
         self._planned_slots: Optional[tuple] = None        # (session key, positions the day plans)
 
         # Recent operator-visible events (orders, regime changes, breakers).
@@ -1055,6 +1069,11 @@ class LiveTrader:
         from core.regime_strategies import RegimeStrategies
         from data.feature_engineering import FeatureEngineer
 
+        source = str(self._hmm_cfg.get("regime_source", "hmm")).lower()
+        if source != "hmm":
+            raise RuntimeError(
+                f"hmm.regime_source={source!r} is back-test only — the live loop runs the HMM"
+            )
         self.feature_eng = FeatureEngineer(self.config)
         self.hmm_engine  = HMMEngine(self.config.get("hmm", {}))
 
@@ -1285,6 +1304,13 @@ class LiveTrader:
         for ev in (snap.get("recent_events") or []):
             if isinstance(ev, dict):
                 self._recent_events.append(ev)
+        # Stop-outs carry their own session, so a restart inside a cooldown
+        # keeps holding the name back.
+        for sym, rec in (snap.get("stop_outs") or {}).items():
+            try:
+                self._stop_outs[sym] = (pd.Timestamp(rec[0]), float(rec[1]))
+            except (TypeError, ValueError, IndexError):
+                continue
         # Baselines to work from until PositionTracker has asked the broker
         # for the account's equity and seeded its own — see
         # _sync_equity_baselines(), which takes over from the first sync on.
@@ -1840,6 +1866,8 @@ class LiveTrader:
         cached = self._day_signals.get(sym)
         if cached is None or cached[0] != session:
             return []
+        if self._reentry_blocked(sym, session):
+            return []
 
         # A stop sized off yesterday's close can sit at or above today's
         # price after a gap down.  Buying there means a bracket whose stop is
@@ -1857,6 +1885,35 @@ class LiveTrader:
                 continue
             live.append(sig)
         return live
+
+    def _reentry_blocked(self, sym: str, session: pd.Timestamp) -> bool:
+        """
+        True while ``sym`` is flat after a stop-out and ``strategy.stops``
+        still holds it back (cooldown bars, reclaim rule).
+
+        Judged by ``StopPolicy.reentry_allowed`` on the session's completed
+        bars, as the back-test judges it on the decision bar's close: the
+        number of completed bars since the stop's own bar (−1 inside the
+        stop's own session — no buy-back the same day), the last completed
+        close and its EMA50.
+        """
+        rec = self._stop_outs.get(sym)
+        if rec is None:
+            return False
+        policy = self._stop_policy
+        if not policy.gates_reentry:
+            return False
+        pos = self.position_tracker.positions.get(sym) if self.position_tracker else None
+        if pos is not None and float(getattr(pos, "qty", 0.0) or 0.0) > 0:
+            return False                     # held again — the record no longer applies
+        stop_session, fill = rec
+        completed = self._completed_bars_df(sym, session)
+        if completed.empty:
+            return True
+        bars_since = -1 if session <= stop_session else int((completed.index > stop_session).sum())
+        close = completed["close"]
+        ema50 = float(close.ewm(span=50, adjust=False).mean().iloc[-1])
+        return not policy.reentry_allowed(bars_since, float(close.iloc[-1]), ema50, float(fill))
 
     def _plan_session(self, session: pd.Timestamp, regime_state, is_flickering: bool) -> None:
         """
@@ -1883,7 +1940,7 @@ class LiveTrader:
         (an entry that never fills), the cap still never divides by fewer
         slots than are held.
         """
-        from core.risk_manager import CORRELATION_REJECT, max_correlation
+        from core.risk_manager import plan_slots
 
         wanted: List[str] = []
         for sym in self.symbols:
@@ -1902,6 +1959,8 @@ class LiveTrader:
                 continue
             signals = list(signals or [])
             self._day_signals[sym] = (session, signals)
+            if self._reentry_blocked(sym, session):
+                continue                     # sits the session out — no slot for it
             if any(
                 str(getattr(sg.direction, "value", sg.direction)) == "LONG"
                 and float(sg.position_size_pct or 0) > 0
@@ -1914,18 +1973,13 @@ class LiveTrader:
             )
         price_hist = self._build_price_history()
         book = [s for s, v in self.position_tracker.get_notionals().items() if abs(v) > 0]
-        planned = 0
-        for sym in wanted:
-            if sym not in book:
-                corr, other = max_correlation(sym, book, price_hist)
-                if corr > CORRELATION_REJECT:
-                    logger.info(
-                        "Session %s plan: %s left out — correlation %.2f with %s "
-                        "will refuse it", session.date(), sym, corr, other,
-                    )
-                    continue
-                book.append(sym)
-            planned += 1
+        slots, refused = plan_slots(wanted, book, price_hist)
+        for sym, corr, other in refused:
+            logger.info(
+                "Session %s plan: %s left out — correlation %.2f with %s "
+                "will refuse it", session.date(), sym, corr, other,
+            )
+        planned = len(slots)
 
         self._planned_slots = (session, planned)
         logger.info(
@@ -2156,13 +2210,21 @@ class LiveTrader:
         """
         Ratchet the stop up to the ACTIVE STRATEGY's own stop formula.
 
-        Uses the same ATR/EMA50 formulas as regime_strategies.py so the live
-        stop never diverges from the documented strategy stops:
+        The strategy is the one the orchestrator trades this regime with, and
+        both its formula (``BaseStrategy.stop_from``) and the tightening rule
+        (``ratchet_stop``: grace bars, profit trail, the 0.5×ATR ceiling) are
+        the very functions the back-tester calls — the live stop cannot
+        diverge from the simulated one:
 
         * LOW  vol → max(price − 3×ATR, EMA50 − 0.5×ATR)
         * MID  vol → EMA50 − 0.5×ATR
         * HIGH vol → EMA50 − 1.0×ATR
-        * always clamped to ≤ price − 0.5×ATR (LONG stop below entry)
+        * clamped to ≤ price − strategy.stops.min_distance_atr × ATR
+
+        With ``strategy.stops.ratchet_on: close`` and daily bars the stop is
+        computed from the COMPLETED bars only (price = the last close), as
+        the back-test does; ``intraday`` (the default) uses the session's
+        unfinished bar and the latest price on every poll.
 
         Only tightens — OrderExecutor.modify_stop enforces the rule.  When
         the regime is unconfirmed (regime_state is None) the stop is left
@@ -2174,11 +2236,17 @@ class LiveTrader:
         if regime_state is None:
             return   # unconfirmed regime — keep the existing strategy stop
 
-        from core.hmm_engine import VolRegime
-        from core.regime_strategies import BaseStrategy
+        from core.regime_strategies import BaseStrategy, ratchet_stop
 
+        if self.orchestrator is None:
+            return
         try:
             bars = self._buffer_to_df(symbol)
+            if (self._stop_policy.ratchet_on == "close"
+                    and self._broker_cfg.get("timeframe", "1Day") == "1Day"):
+                bars = bars[bars.index < _ny_today()]
+                if not bars.empty:
+                    current_price = float(bars["close"].iloc[-1])
             if len(bars) < 60:
                 return
             atr   = BaseStrategy._compute_atr(bars["high"], bars["low"], bars["close"])
@@ -2190,26 +2258,28 @@ class LiveTrader:
         if atr <= 0 or current_price <= 0:
             return
 
-        vol_regime = regime_state.vol_regime
-        if vol_regime == VolRegime.HIGH:
-            proposed = ema50 - 1.0 * atr
-        elif vol_regime == VolRegime.LOW:
-            proposed = max(current_price - 3.0 * atr, ema50 - 0.5 * atr)
-        else:   # MID / UNKNOWN → cautious formula
-            proposed = ema50 - 0.5 * atr
-        proposed = self._apply_profit_trail(
-            symbol       = symbol,
-            entry        = float(getattr(pos, "avg_entry_price", 0.0) or 0.0),
-            current_price = current_price,
-            atr          = atr,
-            vol_regime   = vol_regime,
-            strategy_stop = proposed,
-        )
-
-        # A LONG stop must always sit below the current price
-        proposed = round(min(proposed, current_price - 0.5 * atr), 2)
-
+        strategy     = self.orchestrator.strategy_for(regime_state.state_id)
+        entry        = float(getattr(pos, "avg_entry_price", 0.0) or 0.0)
         current_stop = pos.stop_price or 0.0
+        strat_stop   = strategy.stop_from(current_price, ema50, atr)
+        proposed = ratchet_stop(
+            current_stop, strat_stop,
+            entry        = entry,
+            price        = current_price,
+            atr          = atr,
+            tier         = strategy.vol_tier,
+            trailing_cfg = self._trailing_cfg,
+            policy       = strategy.stop_policy,
+            bars_held    = int(getattr(pos, "holding_bars", 0) or 0),
+        )
+        if proposed > entry >= max(current_stop, strat_stop) and entry > 0:
+            logger.info(
+                "Profit trail armed above entry: %s  stop %.4f → %.4f "
+                "(entry %.4f, price %.4f) — this exit would now book a gain",
+                symbol, max(current_stop, strat_stop), proposed, entry, current_price,
+            )
+        proposed = round(proposed, 2)
+
         if proposed > current_stop and not self.dry_run:
             ok = self.order_executor.modify_stop(symbol, proposed)
             if ok:
@@ -2218,65 +2288,6 @@ class LiveTrader:
                     "Trailing stop tightened: %s  %.4f → %.4f",
                     symbol, current_stop, proposed,
                 )
-
-    def _apply_profit_trail(
-        self,
-        symbol:        str,
-        entry:         float,
-        current_price: float,
-        atr:           float,
-        vol_regime,
-        strategy_stop: float,
-    ) -> float:
-        """Lift the stop toward the price once the trade is far enough ahead.
-
-        The strategy stops are anchored to EMA50 in two regimes out of three,
-        so a rising price leaves them following a slow average: they climbed
-        above the entry so rarely that a sale in profit was something the
-        operator said he never saw.  The only exits were a stop below entry,
-        the circuit breaker, or an incidental rebalancing trim.
-
-        This trail is anchored to the price, and returns whichever of the two
-        stops is TIGHTER, so protection can only ever improve — it never
-        loosens what the strategy asked for.
-
-        It stays off until the position is ``activation_atr`` ahead.  That
-        matters: position size was computed from ``entry − strategy_stop``, so
-        arming the trail at entry would silently make real risk smaller than
-        the size model assumed and stop trades out before they can work.
-
-        Returns the stop to propose; ``modify_stop`` still refuses to widen.
-        """
-        if not self._trailing_cfg.get("enabled", False):
-            return strategy_stop
-        if entry <= 0 or atr <= 0:
-            return strategy_stop
-
-        activation = float(self._trailing_cfg.get("activation_atr", 1.0) or 0.0)
-        if current_price - entry < activation * atr:
-            return strategy_stop          # not far enough ahead yet
-
-        from core.hmm_engine import VolRegime
-        distances = self._trailing_cfg.get("distance_atr", {}) or {}
-        key = ("high" if vol_regime == VolRegime.HIGH
-               else "low" if vol_regime == VolRegime.LOW
-               else "mid")
-        try:
-            mult = float(distances.get(key, 2.0))
-        except (TypeError, ValueError):
-            mult = 2.0
-
-        trail = current_price - mult * atr
-        if trail <= strategy_stop:
-            return strategy_stop          # the strategy stop is already tighter
-
-        if trail > entry and strategy_stop <= entry:
-            logger.info(
-                "Profit trail armed above entry: %s  stop %.4f → %.4f "
-                "(entry %.4f, price %.4f) — this exit would now book a gain",
-                symbol, strategy_stop, trail, entry, current_price,
-            )
-        return trail
 
     def _force_close_positions(self, positions) -> None:
         """
@@ -2693,6 +2704,16 @@ class LiveTrader:
                 if order_id is not None:
                     self._charged_orders.add(order_id)
 
+            # A close at or through the tracked stop is a stop-out: the
+            # re-entry rules (strategy.stops) are judged from its session.
+            stop = float(getattr(event, "stop_price", 0.0) or 0.0)
+            if kind == "CLOSE" and stop > 0 and price <= stop * (1.0 + _STOP_FILL_TOLERANCE):
+                self._stop_outs[symbol] = (
+                    _ny_session(getattr(event, "timestamp", None) or utcnow()), price,
+                )
+            elif kind == "OPEN":
+                self._stop_outs.pop(symbol, None)
+
             detail = f"{kind} {symbol} qty={qty:.4f} @ {price:,.2f}"
             if kind in ("CLOSE", "REDUCE"):
                 pct = float(getattr(event, "realised_pl_pct", 0.0) or 0.0)
@@ -2975,6 +2996,8 @@ class LiveTrader:
             "regime_flicker_count":  self._flicker_count(),
             "regime_flicker_window": int(self._hmm_cfg.get("flicker_window", 20)),
             "drawdowns":          self._drawdown_block(nav),
+            "stop_outs":          {s: [str(d.date()), float(px)]
+                                   for s, (d, px) in self._stop_outs.items()},
             "positions_detail":   self._positions_detail(metrics),
             "recent_events":      list(self._recent_events),
         }
