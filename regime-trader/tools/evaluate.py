@@ -51,6 +51,26 @@ measurements ran on), in two designs:
 * ``universe`` — the ten stocks themselves, each scaled by the same crash
   path from the same bar.
 
+Is the regime's timing worth anything?  (docs/reports/allocation_edge.md)
+
+* ``--null N`` — every variant also runs N times with ``hmm.regime_source:
+  shuffled`` (seeds 0…N-1): its own HMM path with the runs in a random
+  order.  The report gives the percentile of the variant's α and Sharpe in
+  that distribution, per window and for the mean over the windows.
+* ``--refs`` — two simple timing rules on the equal-weight universe as an
+  external reference: SPY above its SMA200 (in / out) and volatility
+  targeting (10 % / realised 20-day vol, capped at ``risk.max_exposure``).
+* ``--compare A B --report DIR…`` — paired block bootstrap (20-day blocks,
+  the same days for both) of Sharpe and α of A minus B, with B scaled to
+  A's beta (cash at 0, so scaling is exact).
+* ``--forward DIR…`` — forward 5/10/20-day return and volatility of the
+  universe and of SPY by the regime the model was in, with bootstrap
+  intervals, next to the same split by trailing 20-day volatility.
+
+α is the annualised mean daily return above β × market (both with cash at
+0, so it does not depend on the risk-free rate); ``expo`` is the mean gross
+exposure / NAV at the close.
+
 Data comes from Alpaca (SIP for ranges in the past) and is cached under
 ``data/cache/`` (git-ignored) after the first download.  Nothing here places
 an order or reads a key for anything but historical bars.
@@ -169,6 +189,24 @@ def beta_to(nav: pd.Series, m: pd.Series) -> tuple[float, pd.Series]:
     return beta, m.fillna(0.0)
 
 
+def perf_row(nav: pd.Series, bars: pd.DataFrame, rf: float,
+             exposure: pd.Series | None = None) -> dict:
+    """NAV metrics, beta / α to the equal-weight universe, its β-scaled line, SPY × β, mean exposure."""
+    row = nav_metrics(nav, rf)
+    beta, m = beta_to(nav, _market_returns(bars, nav.index))
+    mb      = nav_metrics((1.0 + beta * m).cumprod() * float(nav.iloc[0]), rf)
+    r       = nav.pct_change().fillna(0.0)
+    spy_r   = _spy_close(bars).reindex(nav.index).ffill().pct_change().fillna(0.0)
+    beta_s, ms = beta_to(nav, spy_r)
+    sb      = nav_metrics((1.0 + beta_s * ms).cumprod() * float(nav.iloc[0]), rf)
+    row.update({"beta": beta, "alpha": float(252.0 * (r - beta * m).mean()),
+                "expo": float(exposure.mean()) if exposure is not None and len(exposure) else float("nan"),
+                "mkt_beta_sharpe": mb["sharpe"], "mkt_beta_dd": mb["max_dd"],
+                "mkt_beta_ret": mb["ret"], "beta_spy": beta_s,
+                "spy_beta_sharpe": sb["sharpe"], "spy_beta_dd": sb["max_dd"]})
+    return row
+
+
 def stop_metrics(events: pd.DataFrame | None, years: float) -> dict:
     out = {"stops": 0, "stops_per_yr": 0.0, "stop_win": float("nan"),
            "stop_flat": float("nan"), "stop_avg": float("nan"), "stops_per_day": float("nan"),
@@ -229,24 +267,85 @@ def run_window(variant: str, window: str, mode: str) -> dict:
     years  = max(len(nav) - 1, 1) / 252.0
 
     row = {"variant": Path(variant).stem, "window": window, "role": spec["role"], "mode": mode,
+           "source": result.metadata.get("regime_source", "hmm"),
            "secs": round(time.time() - t0, 1), "bars": len(nav),
            "states": ",".join(str(f.n_states_selected) for f in result.folds),
            "trades": int(len(result.all_trades))}
-    row.update(nav_metrics(nav, rf))
+    exposure = result.metadata.get("exposure")
+    row.update(perf_row(nav, bars, rf, exposure))
     events = result.metadata.get("events")
     row.update(stop_metrics(events, years))
-
-    beta, m = beta_to(nav, _market_returns(bars, nav.index))
-    mb      = nav_metrics((1.0 + beta * m).cumprod() * float(nav.iloc[0]), rf)
-    spy_r   = _spy_close(bars).reindex(nav.index).ffill().pct_change().fillna(0.0)
-    beta_s, ms = beta_to(nav, spy_r)
-    sb      = nav_metrics((1.0 + beta_s * ms).cumprod() * float(nav.iloc[0]), rf)
-    row.update({"beta": beta, "mkt_beta_sharpe": mb["sharpe"], "mkt_beta_dd": mb["max_dd"],
-                "mkt_beta_ret": mb["ret"], "beta_spy": beta_s,
-                "spy_beta_sharpe": sb["sharpe"], "spy_beta_dd": sb["max_dd"]})
     row["_nav"] = nav
     row["_events"] = events
+    row["_expo"] = exposure
+    row["_regimes"] = result.metadata.get("regimes")
     return row
+
+
+def run_null(variant: str, window: str, mode: str, seeds: list[int]) -> dict:
+    """
+    ``variant`` on ``window`` with ``hmm.regime_source: shuffled``, once per
+    seed.  One Backtester serves all seeds, so the HMM is fitted once per fold.
+    """
+    _quiet()
+    from backtest.backtester import Backtester
+
+    spec    = WINDOWS[window]
+    symbols = UNIVERSES[spec["universe"]]
+    config  = _variant_config(variant, mode)
+    source  = str(config.get("hmm", {}).get("regime_source", "hmm")).lower()
+    if source != "hmm":
+        raise ValueError(f"--null shuffles the HMM path; {Path(variant).stem} uses regime_source={source}")
+    config["hmm"]["regime_source"] = "shuffled"
+    config["broker"]["symbols"] = list(symbols)
+    rf      = float(config.get("backtest", {}).get("risk_free_rate", 0.045))
+    bars    = load_bars(symbols, spec["start"], spec["end"], config)
+    bt      = Backtester(config, symbols)
+    t0, rows = time.time(), []
+    for seed in seeds:
+        bt.set_shuffle_seed(seed)
+        result = bt.run(bars, verbose=False)
+        rows.append({"variant": Path(variant).stem, "window": window, "role": spec["role"],
+                     "mode": mode, "seed": int(seed),
+                     **perf_row(result.combined_nav, bars, rf, result.metadata.get("exposure"))})
+    return {"rows": rows, "secs": round(time.time() - t0, 1)}
+
+
+REFERENCE_RULES = ("sma200", "vol_target")
+
+
+def run_refs(window: str, config: dict) -> list[dict]:
+    """The reference timing rules on ``window``'s universe, on the same OOS days as the back-test."""
+    from backtest.regime_nulls import exposure_book_returns, reference_exposure
+
+    spec    = WINDOWS[window]
+    symbols = UNIVERSES[spec["universe"]]
+    bars    = load_bars(symbols, spec["start"], spec["end"], config)
+    close   = bars["close"].unstack(0)[symbols].sort_index()
+    bt_cfg  = config.get("backtest", {})
+    rf      = float(bt_cfg.get("risk_free_rate", 0.045))
+    cap     = float(config.get("risk", {}).get("max_exposure", 0.80))
+    # the OOS bars the walk-forward covers, from the back-tester's own folds
+    from backtest.backtester import Backtester
+    primary = bars.xs(symbols[0], level="symbol").sort_index()
+    folds   = Backtester(config, symbols)._build_folds({symbols[0]: primary})
+    first   = close.index.get_loc(primary.index[folds[0].test_start])
+    last    = close.index.get_loc(primary.index[folds[-1].test_end - 1]) + 1
+    rows = []
+    for rule in REFERENCE_RULES:
+        expo = reference_exposure(close, rule, cap=cap)
+        ret  = exposure_book_returns(close, expo, float(bt_cfg.get("slippage_pct", 0.0005)))
+        ret  = ret.iloc[first:last]
+        ret.iloc[0] = 0.0                     # the first OOS bar starts the curve
+        nav  = (1.0 + ret).cumprod() * float(bt_cfg.get("initial_capital", 100_000))
+        held = expo.shift(1).reindex(nav.index).fillna(0.0)
+        row  = {"variant": f"ref_{rule}", "window": window, "role": spec["role"], "mode": "alloc",
+                "source": rule, "secs": 0.0, "bars": len(nav), "states": "", "trades": 0}
+        row.update(perf_row(nav, bars, rf, held))
+        row.update(stop_metrics(None, 1.0))
+        row["_nav"], row["_events"], row["_expo"], row["_regimes"] = nav, None, held, None
+        rows.append(row)
+    return rows
 
 
 def run_stress(variant: str, scenario: str, design: str = "spy10") -> dict:
@@ -324,6 +423,257 @@ def print_windows(df: pd.DataFrame) -> None:
               f"{g['mkt_beta_sharpe'].mean():>9.2f}"
               f"{g['sharpe'].mean() - g['mkt_beta_sharpe'].mean():>+11.2f}")
 
+    print("\n── Exposure and α per role (α = annual return above β × market, cash at 0; expo = mean gross / NAV) ──")
+    print(f"{'variant':<22}{'role':<9}{'mode':<6}{'Sharpe':>8}{'α %/yr':>8}{'beta':>6}{'expo':>6}"
+          f"{'mkt×β Sh':>9}{'Δ':>7}{'maxDD':>8}")
+    for (variant, role, mode), g in df.groupby(["variant", "role", "mode"]):
+        alpha = g["alpha"].mean() * 100 if "alpha" in g else float("nan")
+        expo  = g["expo"].mean() if "expo" in g else float("nan")
+        print(f"{variant:<22}{role:<9}{mode:<6}{g['sharpe'].mean():>8.2f}{alpha:>+8.1f}"
+              f"{g['beta'].mean():>6.2f}{expo:>6.2f}{g['mkt_beta_sharpe'].mean():>9.2f}"
+              f"{g['sharpe'].mean() - g['mkt_beta_sharpe'].mean():>+7.2f}{_fmt_pct(g['max_dd'].mean()):>8}")
+
+
+def _percentile(value: float, null: np.ndarray) -> float:
+    """Share of the null strictly below ``value`` (ties count half), in %."""
+    null = np.asarray(null, dtype=float)
+    null = null[~np.isnan(null)]
+    if not len(null) or value != value:
+        return float("nan")
+    return float(100.0 * ((null < value).mean() + 0.5 * (null == value).mean()))
+
+
+def at_beta(row, beta: float, rf: float = 0.045) -> tuple[float, float]:
+    """
+    α and Sharpe of a run scaled to ``beta`` (k = beta / its own beta; with
+    cash at 0, k × the returns IS the book at k times the exposure).
+    """
+    k = beta / row["beta"] if abs(row["beta"]) > 1e-9 else float("nan")
+    sd = row["vol"] / np.sqrt(252)
+    mu = row["sharpe"] * sd / np.sqrt(252) + rf / 252 if sd > 0 else rf / 252
+    sh = (k * mu - rf / 252) / (k * sd) * np.sqrt(252) if sd > 0 and k > 0 else float("nan")
+    return k * row["alpha"], sh
+
+
+def print_null(null: pd.DataFrame, windows: pd.DataFrame) -> None:
+    """The model's α and Sharpe against its shuffled-regime distribution, every null run at the model's beta."""
+    print("\n── Shuffled-regime null (same runs of regimes, random order, each run scaled to the model's beta; "
+          "pct = share of the null below the model) ──")
+    print(f"{'variant':<22}{'win':<9}{'mode':<6}{'n':>5}{'expo':>6}{'null':>6}"
+          f"{'α %':>7}{'null α p5/p50/p95':>22}{'pct':>6}"
+          f"{'Sh':>7}{'null Sh p5/p50/p95':>22}{'pct':>6}")
+    model = windows.set_index(["variant", "window", "mode"])
+
+    def line(name, win, mode, m_alpha, m_sh, m_expo, g_alpha, g_sh, g_expo):
+        qa = np.nanpercentile(g_alpha, [5, 50, 95]) * 100
+        qs = np.nanpercentile(g_sh, [5, 50, 95])
+        print(f"{name:<22}{win:<9}{mode:<6}{len(g_alpha):>5}{m_expo:>6.2f}{np.nanmean(g_expo):>6.2f}"
+              f"{m_alpha * 100:>+7.1f}{qa[0]:>+8.1f}{qa[1]:>+7.1f}{qa[2]:>+7.1f}"
+              f"{_percentile(m_alpha, g_alpha):>6.0f}"
+              f"{m_sh:>7.2f}{qs[0]:>8.2f}{qs[1]:>7.2f}{qs[2]:>7.2f}{_percentile(m_sh, g_sh):>6.0f}")
+
+    null = null.copy()
+    for (variant, window, mode), g in null.groupby(["variant", "window", "mode"]):
+        if (variant, window, mode) in model.index:
+            b = model.loc[(variant, window, mode)]["beta"]
+            ab = np.array([at_beta(r, b) for _, r in g.iterrows()])
+            null.loc[g.index, "alpha"], null.loc[g.index, "sharpe"] = ab[:, 0], ab[:, 1]
+    for (variant, mode), gv in null.groupby(["variant", "mode"]):
+        for window, g in gv.groupby("window"):
+            if (variant, window, mode) not in model.index:
+                continue
+            m = model.loc[(variant, window, mode)]
+            line(variant, window, mode, m["alpha"], m["sharpe"], m.get("expo", float("nan")),
+                 g["alpha"].to_numpy(), g["sharpe"].to_numpy(), g["expo"].to_numpy())
+        for role, gr in gv.groupby("role"):
+            wins = sorted(gr["window"].unique())
+            if len(wins) < 2 or not all((variant, w, mode) in model.index for w in wins):
+                continue
+            # the mean over the windows, seed by seed (seed s = one shuffle of every window)
+            per_seed = gr.groupby("seed").filter(lambda x: len(x) == len(wins)).groupby("seed")
+            ms = [model.loc[(variant, w, mode)] for w in wins]
+            line(variant, f"{role}·{len(wins)}", mode,
+                 np.mean([m["alpha"] for m in ms]), np.mean([m["sharpe"] for m in ms]),
+                 np.mean([m.get("expo", float("nan")) for m in ms]),
+                 per_seed["alpha"].mean().to_numpy(), per_seed["sharpe"].mean().to_numpy(),
+                 per_seed["expo"].mean().to_numpy())
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Paired bootstrap and the forward test
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _block_index(n: int, block: int, rng: np.random.Generator) -> np.ndarray:
+    """Indices of a moving-block bootstrap resample of ``n`` days."""
+    block  = max(1, min(block, n))
+    starts = rng.integers(0, n - block + 1, size=int(np.ceil(n / block)))
+    return (starts[:, None] + np.arange(block)[None, :]).ravel()[:n]
+
+
+def _sharpe(r: np.ndarray, rf: float) -> float:
+    ex = r - rf / 252.0
+    sd = ex.std(ddof=1)
+    return float(ex.mean() / sd * np.sqrt(252)) if sd > 1e-12 else 0.0
+
+
+def _beta(r: np.ndarray, m: np.ndarray) -> float:
+    var = m.var(ddof=1)
+    return float(np.cov(r, m, ddof=1)[0, 1] / var) if var > 0 else 0.0
+
+
+def paired_delta(ra: np.ndarray, rb: np.ndarray, m: np.ndarray, rf: float) -> tuple[float, float]:
+    """
+    Sharpe and α of A minus those of B scaled to A's beta (cash at 0, so
+    k × B is B with k times the exposure).  ΔSharpe, Δα (annual).
+    """
+    ba, bb = _beta(ra, m), _beta(rb, m)
+    k      = ba / bb if abs(bb) > 1e-9 else 0.0
+    rb     = k * rb
+    return _sharpe(ra, rf) - _sharpe(rb, rf), float(252.0 * (ra - rb).mean())
+
+
+def compare(navs: pd.DataFrame, a: str, b: str, mode: str, windows: list[str], rf: float,
+            n_boot: int = 2000, block: int = 20, seed: int = 0) -> dict | None:
+    """Paired block bootstrap of :func:`paired_delta`, the mean over ``windows``, same days for A and B."""
+    from main import load_config
+
+    cfg, data = load_config(str(ROOT / "config" / "settings.yaml")), []
+    for w in windows:
+        ka, kb = f"{a}|{w}|{mode}", f"{b}|{w}|{mode}"
+        if ka not in navs or kb not in navs:
+            continue
+        spec = WINDOWS[w]
+        bars = load_bars(UNIVERSES[spec["universe"]], spec["start"], spec["end"], cfg)
+        df   = pd.concat([navs[ka], navs[kb]], axis=1, keys=["a", "b"]).dropna()
+        r    = df.pct_change().dropna()
+        m    = _market_returns(bars, df.index).reindex(r.index).fillna(0.0)
+        data.append((r["a"].to_numpy(), r["b"].to_numpy(), m.to_numpy()))
+    if not data:
+        return None
+    point = np.mean([paired_delta(ra, rb, m, rf) for ra, rb, m in data], axis=0)
+    rng   = np.random.default_rng(seed)
+    boots = np.empty((n_boot, 2))
+    for i in range(n_boot):
+        ds = []
+        for ra, rb, m in data:
+            ix = _block_index(len(ra), block, rng)
+            ds.append(paired_delta(ra[ix], rb[ix], m[ix], rf))
+        boots[i] = np.mean(ds, axis=0)
+    lo, hi = np.percentile(boots, [5, 95], axis=0)
+    return {"a": a, "b": b, "mode": mode, "windows": ",".join(w for w in windows),
+            "n": len(data), "d_sharpe": point[0], "d_sharpe_lo": lo[0], "d_sharpe_hi": hi[0],
+            "p_sharpe": float((boots[:, 0] > 0).mean()),
+            "d_alpha": point[1], "d_alpha_lo": lo[1], "d_alpha_hi": hi[1],
+            "p_alpha": float((boots[:, 1] > 0).mean())}
+
+
+def print_compare(rows: list[dict]) -> None:
+    print("\n── Paired bootstrap (20-day blocks, mean over windows; B scaled to A's beta; 90 % interval, P(Δ > 0)) ──")
+    print(f"{'A':<22}{'B':<22}{'mode':<6}{'win':<16}{'ΔSharpe':>9}{'[5 %; 95 %]':>16}{'P':>6}"
+          f"{'Δα %/yr':>9}{'[5 %; 95 %]':>16}{'P':>6}")
+    for r in rows:
+        print(f"{r['a']:<22}{r['b']:<22}{r['mode']:<6}{r['windows']:<16}{r['d_sharpe']:>+9.2f}"
+              f"  [{r['d_sharpe_lo']:+.2f}; {r['d_sharpe_hi']:+.2f}]{r['p_sharpe'] * 100:>5.0f}%"
+              f"{r['d_alpha'] * 100:>+9.1f}  [{r['d_alpha_lo'] * 100:+.1f}; {r['d_alpha_hi'] * 100:+.1f}]"
+              f"{r['p_alpha'] * 100:>5.0f}%")
+
+
+HORIZONS = (5, 10, 20)
+
+
+def _forward(ret: pd.Series, h: int) -> tuple[pd.Series, pd.Series]:
+    """Return and annualised vol over the ``h`` bars AFTER each bar (t+1 … t+h)."""
+    fwd = ret.shift(-1)
+    growth = (1.0 + fwd).rolling(h).apply(np.prod, raw=True).shift(-(h - 1)) - 1.0
+    vol    = fwd.rolling(h).std().shift(-(h - 1)) * np.sqrt(252)
+    return growth, vol
+
+
+def _trailing_vol_tier(ret: pd.Series, window: int = 20, lookback: int = 252) -> pd.Series:
+    """LOW / MID / HIGH by trailing ``window``-day vol against its own past ``lookback`` terciles (causal)."""
+    vol = ret.rolling(window).std()
+    lo  = vol.rolling(lookback, min_periods=60).quantile(1 / 3)
+    hi  = vol.rolling(lookback, min_periods=60).quantile(2 / 3)
+    tier = pd.Series(np.where(vol <= lo, "LOW", np.where(vol >= hi, "HIGH", "MID")), index=ret.index)
+    return tier.where(lo.notna() & vol.notna())
+
+
+def forward_table(regimes: pd.DataFrame, windows: list[str], n_boot: int = 2000,
+                  block: int = 20, seed: int = 0) -> pd.DataFrame:
+    """
+    Mean forward return / vol by tier, pooled over ``windows``, with 90 %
+    block-bootstrap intervals (blocks of bars within each window), for the
+    model's regime and for the trailing-vol split.  Also HIGH − LOW and the
+    rank correlation of the tier (LOW < MID < HIGH) with the forward value.
+    """
+    from main import load_config
+
+    cfg  = load_config(str(ROOT / "config" / "settings.yaml"))
+    rng  = np.random.default_rng(seed)
+    rank = {"LOW": 0, "MID": 1, "HIGH": 2}
+    pieces: dict = {}
+    for w in windows:
+        reg = regimes[regimes["window"] == w]
+        if reg.empty:
+            continue
+        spec  = WINDOWS[w]
+        bars  = load_bars(UNIVERSES[spec["universe"]], spec["start"], spec["end"], cfg)
+        close = bars["close"].unstack(0).sort_index()
+        series = {"universe": close.pct_change().mean(axis=1), "SPY": close["SPY"].pct_change()}
+        tiers  = {"regime": reg.drop_duplicates("timestamp").set_index("timestamp")["tier"]}
+        tiers["trail_vol"] = _trailing_vol_tier(series["universe"]).reindex(tiers["regime"].index)
+        for sname, ret in series.items():
+            for h in HORIZONS:
+                g, v = _forward(ret, h)
+                for split, tier in tiers.items():
+                    d = pd.DataFrame({"tier": tier, "ret": g.reindex(tier.index),
+                                      "vol": v.reindex(tier.index)}).dropna()
+                    pieces.setdefault((sname, h, split), []).append(d)
+    rows = []
+    for (sname, h, split), ds in pieces.items():
+        def stats(frames):
+            out = {}
+            allf = pd.concat(frames)
+            for t in ("LOW", "MID", "HIGH"):
+                sel = allf[allf["tier"] == t]
+                out[t] = (len(sel), sel["ret"].mean(), sel["vol"].mean())
+            r_ok = allf["tier"].map(rank)
+            out["rho_ret"] = r_ok.corr(allf["ret"], method="spearman")
+            out["rho_vol"] = r_ok.corr(allf["vol"], method="spearman")
+            out["d_ret"] = out["HIGH"][1] - out["LOW"][1]
+            out["d_vol"] = out["HIGH"][2] - out["LOW"][2]
+            return out
+        point = stats(ds)
+        boots = [stats([d.iloc[_block_index(len(d), block, rng)] for d in ds]) for _ in range(n_boot // 4)]
+        row = {"series": sname, "h": h, "split": split}
+        for t in ("LOW", "MID", "HIGH"):
+            n, mr, mv = point[t]
+            br = np.array([b[t][1] for b in boots], float)
+            bv = np.array([b[t][2] for b in boots], float)
+            row.update({f"{t}_n": n, f"{t}_ret": mr, f"{t}_ret_lo": np.nanpercentile(br, 5),
+                        f"{t}_ret_hi": np.nanpercentile(br, 95), f"{t}_vol": mv,
+                        f"{t}_vol_lo": np.nanpercentile(bv, 5), f"{t}_vol_hi": np.nanpercentile(bv, 95)})
+        for k in ("d_ret", "d_vol", "rho_ret", "rho_vol"):
+            b = np.array([x[k] for x in boots], float)
+            row.update({k: point[k], f"{k}_lo": np.nanpercentile(b, 5), f"{k}_hi": np.nanpercentile(b, 95)})
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def print_forward(tab: pd.DataFrame, label: str) -> None:
+    print(f"\n── Forward test, {label}: return over the next h bars (%, not annualised) and vol (annualised %) by tier; "
+          f"90 % block-bootstrap intervals ──")
+    for _, r in tab.sort_values(["series", "split", "h"]).iterrows():
+        cells = "  ".join(
+            f"{t} n={int(r[f'{t}_n'])} ret {r[f'{t}_ret'] * 100:+.2f} [{r[f'{t}_ret_lo'] * 100:+.2f};{r[f'{t}_ret_hi'] * 100:+.2f}]"
+            f" vol {r[f'{t}_vol'] * 100:.1f} [{r[f'{t}_vol_lo'] * 100:.1f};{r[f'{t}_vol_hi'] * 100:.1f}]"
+            for t in ("LOW", "MID", "HIGH"))
+        print(f"{r['series']:<9}{r['split']:<10}h={int(r['h']):<3}{cells}")
+        print(f"{'':<22}HIGH−LOW ret {r['d_ret'] * 100:+.2f} [{r['d_ret_lo'] * 100:+.2f};{r['d_ret_hi'] * 100:+.2f}]"
+              f"  vol {r['d_vol'] * 100:+.1f} [{r['d_vol_lo'] * 100:+.1f};{r['d_vol_hi'] * 100:+.1f}]"
+              f"  ρ(tier, ret) {r['rho_ret']:+.2f} [{r['rho_ret_lo']:+.2f};{r['rho_ret_hi']:+.2f}]"
+              f"  ρ(tier, vol) {r['rho_vol']:+.2f} [{r['rho_vol_lo']:+.2f};{r['rho_vol_hi']:+.2f}]")
+
 
 def print_stress(df: pd.DataFrame) -> None:
     if "design" not in df.columns:
@@ -371,18 +721,64 @@ def main() -> None:
     p.add_argument("--out", default=None, help="Directory for windows.csv / stress.csv.")
     p.add_argument("--report", metavar="DIR", nargs="+",
                    help="Only print the tables saved by earlier --out runs (variants ignored).")
+    p.add_argument("--null", type=int, default=0, metavar="N",
+                   help="Also run every variant N times with its HMM path shuffled (seeds 0…N-1).")
+    p.add_argument("--null-modes", default="alloc", help="Modes for --null: alloc | full | alloc,full.")
+    p.add_argument("--null-chunk", type=int, default=25, help="Seeds per worker task (each fits the HMM once).")
+    p.add_argument("--refs", action="store_true",
+                   help="Also score the reference rules (SPY SMA200 in/out, vol targeting) per window.")
+    p.add_argument("--compare", nargs="+", metavar="A:B",
+                   help="With --report: paired bootstrap of variant A minus variant B (B at A's beta).")
+    p.add_argument("--mode", default="alloc", help="Mode the --compare pairs are read in.")
+    p.add_argument("--forward", action="store_true",
+                   help="With --report: forward return / vol by regime of the first hmm variant (alloc).")
     args = p.parse_args()
     if hasattr(sys.stdout, "reconfigure"):        # box-drawing / Greek on a cp1252 console
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     _lower_priority()
 
     if args.report:
-        frames = [pd.read_csv(Path(d) / "windows.csv") for d in args.report if (Path(d) / "windows.csv").exists()]
-        sframes = [pd.read_csv(Path(d) / "stress.csv") for d in args.report if (Path(d) / "stress.csv").exists()]
-        if frames:
-            print_windows(pd.concat(frames, ignore_index=True))
-        if sframes:
-            print_stress(pd.concat(sframes, ignore_index=True))
+        def read(name):
+            fs = [pd.read_csv(Path(d) / name) for d in args.report if (Path(d) / name).exists()]
+            return pd.concat(fs, ignore_index=True) if fs else None
+        frames, sframes, nframes = read("windows.csv"), read("stress.csv"), read("null.csv")
+        if args.compare or args.forward:
+            roles = [w for w in WINDOWS if args.windows in ("all", WINDOWS[w]["role"])] \
+                if args.windows in ("all", "select", "validate") else args.windows.split(",")
+        if args.compare:
+            navs = pd.concat([pd.read_csv(Path(d) / "navs.csv", index_col=0, parse_dates=True)
+                              for d in args.report if (Path(d) / "navs.csv").exists()], axis=1)
+            navs = navs.loc[:, ~navs.columns.duplicated()]
+            rows = []
+            for pair in args.compare:
+                a, b = pair.split(":")
+                for role in ("select", "validate"):
+                    wins = [w for w in roles if WINDOWS[w]["role"] == role]
+                    res = compare(navs, a, b, args.mode, wins, 0.045) if wins else None
+                    if res:
+                        rows.append(res)
+            print_compare(rows)
+            return
+        if args.forward:
+            regs = read("regimes.csv")
+            on_hmm = sorted(frames.loc[frames["source"] == "hmm", "variant"].unique())
+            if not on_hmm:
+                p.error("--forward needs a run of a variant with regime_source: hmm")
+            regs = regs[(regs["mode"] == "alloc") & regs["tier"].isin(["LOW", "MID", "HIGH"])
+                        & (regs["variant"] == on_hmm[0])]
+            for label, wins in (("selection windows (stocks 2018-23)", ["S18", "S19"]),
+                                ("validation: stocks 2023-26", ["S23"]),
+                                ("validation: ETFs 2019-26", ["E19", "E23"])):
+                wins = [w for w in wins if w in roles]
+                if wins:
+                    print_forward(forward_table(regs, wins), f"{regs['variant'].iloc[0]}, {label}")
+            return
+        if frames is not None:
+            print_windows(frames)
+        if nframes is not None and frames is not None:
+            print_null(nframes, frames)
+        if sframes is not None:
+            print_stress(sframes)
         return
 
     variants = sorted({f for v in args.variants for f in (glob.glob(v) or [v])})
@@ -416,44 +812,73 @@ def main() -> None:
     modes = ["full"] if args.no_alloc else ["full", "alloc"]
     tasks = [("w", v, w, m) for v in variants for w in windows for m in modes]
     tasks += [("s", v, sc, d) for d in designs for v in variants for sc in ["BASE"] + STRESS_SCENARIOS]
+    if args.null > 0:
+        seeds  = list(range(args.null))
+        chunks = [seeds[i:i + max(1, args.null_chunk)] for i in range(0, len(seeds), max(1, args.null_chunk))]
+        on_hmm = [v for v in variants
+                  if str(load_config(v).get("hmm", {}).get("regime_source", "hmm")).lower() == "hmm"]
+        tasks += [("n", v, w, (m, c)) for v in on_hmm for w in windows
+                  for m in args.null_modes.split(",") for c in chunks]
 
-    rows, stress_rows = [], []
+    rows, stress_rows, null_rows = [], [], []
+    if args.refs:
+        for w in windows:
+            rows.extend(run_refs(w, base_cfg))
     t0 = time.time()
     with ProcessPoolExecutor(max_workers=args.jobs) as pool:
-        futs = {
-            (pool.submit(run_window, v, w, m) if kind == "w" else pool.submit(run_stress, v, w, m)):
-            (kind, v, w, m) for kind, v, w, m in tasks
-        }
+        def submit(kind, v, w, m):
+            if kind == "w":
+                return pool.submit(run_window, v, w, m)
+            if kind == "s":
+                return pool.submit(run_stress, v, w, m)
+            return pool.submit(run_null, v, w, m[0], m[1])
+        futs = {submit(*t): t for t in tasks}
         for i, fut in enumerate(as_completed(futs), 1):
             kind, v, w, m = futs[fut]
+            tag = f"{m[0]} null {m[1][0]}-{m[1][-1]}" if kind == "n" else (m or "")
             try:
                 res = fut.result()
             except Exception as exc:          # one failed run must not lose the rest
-                print(f"  [{i}/{len(tasks)}] FAILED {Path(v).stem} {w} {m or ''}: {exc}", flush=True)
+                print(f"  [{i}/{len(tasks)}] FAILED {Path(v).stem} {w} {tag}: {exc}", flush=True)
                 continue
-            (rows if kind == "w" else stress_rows).append(res)
-            print(f"  [{i}/{len(tasks)}] {Path(v).stem:<22} {w:<17} {m or '':<5} "
+            if kind == "n":
+                null_rows.extend(res["rows"])
+            else:
+                (rows if kind == "w" else stress_rows).append(res)
+            print(f"  [{i}/{len(tasks)}] {Path(v).stem:<22} {w:<17} {tag:<5} "
                   f"{res['secs']:>6.0f}s   ({time.time() - t0:,.0f}s elapsed)", flush=True)
 
-    navs = {f"{r['variant']}|{r['window']}|{r['mode']}": r.pop("_nav") for r in rows}
+    key  = lambda r: f"{r['variant']}|{r['window']}|{r['mode']}"
+    navs = {key(r): r.pop("_nav") for r in rows}
+    expo = {key(r): x for r in rows for x in [r.pop("_expo", None)] if x is not None and len(x)}
+    regs = [x.assign(variant=r["variant"], window=r["window"], mode=r["mode"])
+            for r in rows for x in [r.pop("_regimes", None)] if x is not None and len(x)]
     evs  = [e.assign(variant=r["variant"], window=r["window"], mode=r["mode"])
             for r in rows for e in [r.pop("_events")] if e is not None and len(e)]
-    df, sdf = pd.DataFrame(rows), pd.DataFrame(stress_rows)
+    df, sdf, ndf = pd.DataFrame(rows), pd.DataFrame(stress_rows), pd.DataFrame(null_rows)
     if args.out:                       # saved first: a report that fails must not lose the runs
         out = Path(args.out)
         out.mkdir(parents=True, exist_ok=True)
         if navs:
             pd.DataFrame(navs).to_csv(out / "navs.csv")
+        if expo:
+            pd.DataFrame(expo).to_csv(out / "exposure.csv")
+        if regs:
+            pd.concat(regs, ignore_index=True).to_csv(out / "regimes.csv", index=False)
         if evs:
             pd.concat(evs, ignore_index=True).to_csv(out / "events.csv", index=False)
         if rows:
             df.to_csv(out / "windows.csv", index=False)
         if stress_rows:
             sdf.to_csv(out / "stress.csv", index=False)
+        if null_rows:
+            ndf.to_csv(out / "null.csv", index=False)
         (out / "variants.json").write_text(json.dumps(variants, indent=2))
         print(f"\nWritten to {out.resolve()}")
     if rows:
         print_windows(df)
+    if null_rows and rows:
+        print_null(ndf, df)
     if stress_rows:
         print_stress(sdf)
 
