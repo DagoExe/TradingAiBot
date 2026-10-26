@@ -91,6 +91,39 @@ _BACKOFF_FACTOR = 2.0    # multiplier per retry
 _BACKOFF_MAX    = 60.0   # cap on retry delay
 _MAX_RETRIES    = 5      # attempts before re-raising
 
+# (connect, read) seconds for every REST call.  alpaca-py passes no timeout
+# to requests, which means "wait forever": on 2026-10-22 a request in flight
+# when the network dropped at 12:49 UTC never returned, and since the main
+# loop is a single thread, position sync, stop sweep, bar processing and the
+# dashboard all stopped with it — 25 minutes of silence going into the open.
+# A timeout raises requests' Timeout, an OSError, so _with_retry treats it
+# like any other network error.
+_HTTP_TIMEOUT   = (10.0, 30.0)
+
+
+def _apply_http_timeout(sdk_client: Any) -> None:
+    """
+    Give an alpaca-py REST client's requests.Session a default timeout.
+
+    The SDK keeps its session in the private ``_session`` attribute; if a
+    future version renames it, this logs and leaves the client as it was
+    rather than breaking the connection.
+    """
+    session = getattr(sdk_client, "_session", None)
+    if session is None or not hasattr(session, "request"):
+        logger.warning(
+            "%s has no requests session to bound — REST calls run without "
+            "a timeout", type(sdk_client).__name__,
+        )
+        return
+    original = session.request
+
+    def request(method, url, **kwargs):
+        kwargs.setdefault("timeout", _HTTP_TIMEOUT)
+        return original(method, url, **kwargs)
+
+    session.request = request
+
 
 def _rest_data_feed():
     """
@@ -819,11 +852,13 @@ class AlpacaClient:
                 secret_key = self._config.secret_key,
                 paper      = self._config.paper,
             )
+            _apply_http_timeout(self._rest_client)
         if self._data_client is None:
             self._data_client = StockHistoricalDataClient(
                 api_key    = self._config.api_key,
                 secret_key = self._config.secret_key,
             )
+            _apply_http_timeout(self._data_client)
         self._connected = True
 
     def _ensure_data_stream(self) -> None:

@@ -220,3 +220,49 @@ class TestFillStreamWatchdog:
         trader._check_fill_stream()
 
         trader.alpaca_client.start_streams.assert_called_once()
+
+
+class TestHttpTimeout:
+    """
+    2026-10-22: a REST call in flight when the network dropped never returned
+    — alpaca-py sets no timeout — and the single-threaded main loop stopped
+    with it.  Every SDK request must carry a bounded timeout.
+    """
+
+    def test_default_timeout_is_added(self):
+        from broker.alpaca_client import _HTTP_TIMEOUT, _apply_http_timeout
+
+        session = MagicMock()
+        original = session.request
+        sdk = MagicMock(_session=session)
+
+        _apply_http_timeout(sdk)
+        sdk._session.request("GET", "https://paper-api.alpaca.markets/v2/account")
+
+        assert original.call_args.kwargs["timeout"] == _HTTP_TIMEOUT
+
+    def test_explicit_timeout_is_kept(self):
+        from broker.alpaca_client import _apply_http_timeout
+
+        session = MagicMock()
+        original = session.request
+        sdk = MagicMock(_session=session)
+
+        _apply_http_timeout(sdk)
+        sdk._session.request("GET", "https://x", timeout=5)
+
+        assert original.call_args.kwargs["timeout"] == 5
+
+    def test_client_without_session_is_left_alone(self):
+        from broker.alpaca_client import _apply_http_timeout
+
+        class _NoSession:
+            pass
+
+        _apply_http_timeout(_NoSession())    # must not raise
+
+    def test_requests_timeout_is_retried_as_a_network_error(self):
+        """A timed-out call must reach _with_retry's network branch."""
+        import requests
+
+        assert isinstance(requests.exceptions.ReadTimeout(), OSError)
