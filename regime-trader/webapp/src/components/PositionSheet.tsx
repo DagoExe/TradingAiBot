@@ -1,9 +1,11 @@
 import { useEffect, useRef } from "react";
-import type { ReactNode } from "react";
+import type { ReactNode, RefObject } from "react";
 import { exitPlan } from "../lib/derive.ts";
 import type { ExitLine } from "../lib/derive.ts";
 import { money, pct, shares } from "../lib/format.ts";
+import { isIntraday, usePriceData } from "../lib/prices.ts";
 import type { Position } from "../lib/types.ts";
+import { PriceChart } from "./PriceChart.tsx";
 import { Amount, Stat, cx } from "./ui.tsx";
 
 // Line icons, not emoji: 🛑 renders red, and on this page red only ever means
@@ -36,7 +38,15 @@ export function PositionSheet({ position, onClose }: { position: Position | unde
   }, [position, onClose]);
 
   if (!position) return null;
-  const p = position;
+  return <Sheet p={position} onClose={onClose} closeRef={closeRef} />;
+}
+
+function Sheet({ p, onClose, closeRef }: {
+  p: Position; onClose: () => void; closeRef: RefObject<HTMLButtonElement | null>;
+}) {
+  // Polled only while the sheet is open: it is its own component, so closing
+  // it unmounts the polls with it.
+  const { bars, fills } = usePriceData(p.symbol);
 
   return (
     <div className="fixed inset-0 z-40 flex items-end justify-center sm:items-center" role="dialog" aria-modal="true"
@@ -61,6 +71,15 @@ export function PositionSheet({ position, onClose }: { position: Position | unde
         <div className="mt-5 text-[32px] font-semibold leading-none tracking-tight">{money(p.market_value)}</div>
         <div className="mt-2 text-[15px]">
           <Amount value={p.unrealised_pl} pctValue={p.unrealised_pl_pct} /> <span className="text-dim">dall'acquisto</span>
+        </div>
+
+        <div className="-mx-1 mt-5">
+          {bars?.available && bars.bars.length >= 2
+            ? <PriceChart symbol={p.symbol} bars={bars.bars} fills={fills} position={p} height={200}
+                          intraday={isIntraday(bars.timeframe)} />
+            : <div className="flex h-[200px] items-center justify-center text-sm text-dim">
+                {bars ? bars.message || "Ancora nessuna barra per questo titolo." : "Carico il grafico…"}
+              </div>}
         </div>
 
         <div className="mt-5 grid grid-cols-2 gap-2">

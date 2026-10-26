@@ -312,16 +312,32 @@ into three tabs on a sticky bottom bar (the thumb zone):
   opening equity, not `pnl_today`, which is the total *open* P&L despite its
   name), the gain or loss since `starting_capital`, the market regime in
   words, the equity curve over a selectable range (session / 24 h / 7 d /
-  30 d / all), the positions by value, and the invested / cash split. Tap a
-  position for its detail sheet: value, P&L since purchase, prices, and *when
-  the bot sells it* (the stop and the trim, as prices and as the move needed).
+  30 d / all), the positions by value, and a donut of how the capital is
+  split (the four largest holdings, the rest as *Altri*, and cash). Tap a
+  position for its detail sheet: value, P&L since purchase, its price chart
+  with the bot's buys and sells marked on it, and *when the bot sells it*
+  (the stop and the trim, as prices and as the move needed).
 * **Attività**: what was banked today and in total, and every realised sale in
   plain words, newest first.
 * **Pro**: everything else — regime internals (probability, stability,
   flicker, last transitions), the circuit breaker with the daily / weekly /
   from-peak drawdown bars against their limits, the drawdown-from-peak curve,
-  the full positions table, live performance, realised-trade statistics, OHLC
-  candles, the event feed and the system details.
+  the full positions table, live performance, realised-trade statistics, the
+  price chart of any traded symbol (line, or candles with volume), the event
+  feed and the system details.
+
+**Price charts** use TradingView's
+[Lightweight Charts](https://github.com/tradingview/lightweight-charts). Buys
+are white ▲ under the bar; sells are ▼ over it, green when the sale realised a
+gain and red when it realised a loss. Several fills on one bar share one marker
+(`A×2`). Open positions also draw their entry, stop and trim prices. A refresh
+that only moves the last bar updates the series in place, so a zoom you set
+survives it. The markers come from `logs/fill_log.jsonl`, which the trading
+loop appends on every OPEN / ADD / REDUCE / CLOSE; sales from before that log
+existed are read from `trade_log.jsonl`, so they still show. The allocation
+donut is [Recharts](https://recharts.org). Its four hues were run through a
+colour-blindness validator against the card surface, and none of them is the
+green or red that means gain and loss.
 
 Colour carries one meaning: **green is a gain, red is a loss**. Warnings
 (paused, stale, halted) are amber, and every figure uses tabular digits so
@@ -378,7 +394,12 @@ npm test               # unit tests for the status / P&L / exit-plan logic
 npm run build          # type-check, then rewrite monitoring/web_static/index.html
 ```
 
-Commit the rebuilt `index.html` together with the source change.
+Commit the rebuilt `index.html` together with the source change. The page is
+about 770 KB, 240 KB gzipped (the server compresses it). React, Recharts and
+Lightweight Charts are most of that.
+
+Lightweight Charts is Apache-2.0 and asks for a visible link to TradingView;
+its attribution logo is left on in every chart for that reason.
 
 | Endpoint | Purpose |
 |---|---|
@@ -388,6 +409,7 @@ Commit the rebuilt `index.html` together with the source change.
 | `GET /api/performance` | Sharpe / Sortino / Calmar / CAGR / drawdown over the equity log's daily closes, with a `sufficient` flag |
 | `GET /api/trades?limit=500&days=30` | realised fills with win rate, profit factor and the per-regime breakdown |
 | `GET /api/bars?symbol=SPY&limit=300` | OHLC candles for one symbol + the symbol list |
+| `GET /api/fills?symbol=SPY` | that symbol's buys and sells, oldest first, from `fill_log.jsonl` plus the older exits in `trade_log.jsonl` |
 | `GET /healthz` | `200` when the snapshot is fresh **or** the market is closed; `503` when the market is open and the snapshot is older than 15 minutes |
 
 ```bash

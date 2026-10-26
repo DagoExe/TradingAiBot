@@ -8,7 +8,8 @@ Runs in a SEPARATE process from the trading loop (``python main.py
 its only inputs are files the trading process writes: the snapshot
 ``state_snapshot.json``, the OHLC export ``state_bars.json``, the append-only
 equity log ``logs/state_history.jsonl``, the append-only realised-trade log
-``logs/trade_log.jsonl``, and the presence of ``trading_halted.lock``.
+``logs/trade_log.jsonl``, the append-only fill log ``logs/fill_log.jsonl``,
+and the presence of ``trading_halted.lock``.
 If the trading loop dies the dashboard stays
 up (showing a stale-data banner); if the dashboard dies the trading loop is
 unaffected.
@@ -29,6 +30,8 @@ GET /api/performance Risk-adjusted metrics (Sharpe, Sortino, Calmar, CAGR,
 GET /api/trades      Realised round-trip / trim log with win rate, profit
                      factor and a per-regime breakdown.
 GET /api/bars        OHLC candles per symbol, from the loop's bar buffers.
+GET /api/fills       One symbol's buys and sells, for the price chart's
+                     execution markers.
 GET /healthz         200 when the snapshot is fresh (or the market is closed),
                      503 when the market is open and the snapshot is stale.
 
@@ -70,6 +73,7 @@ SNAPSHOT_PATH  = ROOT / "state_snapshot.json"
 BARS_PATH      = ROOT / "state_bars.json"
 HISTORY_PATH   = ROOT / "logs" / "state_history.jsonl"
 TRADES_PATH    = ROOT / "logs" / "trade_log.jsonl"
+FILLS_PATH     = ROOT / "logs" / "fill_log.jsonl"
 INDEX_PATH     = Path(__file__).resolve().parent / "web_static" / "index.html"
 
 # RiskManager writes this on a HALT_ALL and nothing deletes it automatically.
@@ -91,6 +95,7 @@ HISTORY_RETENTION_DAYS = 30
 TRADES_RETENTION_DAYS  = 365     # trades are rare and small; keep a year
 HISTORY_MAX_POINTS     = 5000    # cap returned by /api/history
 TRADES_MAX_ROWS        = 500     # cap returned by /api/trades
+FILLS_MAX_ROWS         = 1000    # cap returned by /api/fills, per symbol
 BARS_MAX_POINTS        = 500     # cap returned by /api/bars
 _PRUNE_INTERVAL_SECS   = 3600.0  # at most one history rewrite per hour
 
@@ -1124,6 +1129,75 @@ def read_trades(
     return rows
 
 
+def append_fill(
+    record: dict,
+    path: Path = FILLS_PATH,
+    retention_days: int = TRADES_RETENTION_DAYS,
+    force_prune: bool = False,
+) -> None:
+    """
+    Append one position-changing fill — OPEN, ADD, REDUCE or CLOSE — to
+    ``logs/fill_log.jsonl``.
+
+    The trade log keeps exits only, because its job is "what did this trade
+    make".  A price chart needs the other half too — where the bot BOUGHT —
+    and that existed nowhere but the 50-line event ring buffer, in prose.
+    This is the same fill as fields, entries included.
+
+    Never raises: this runs on the broker's trade-update thread.
+    """
+    _append_jsonl(record, Path(path), retention_days, force_prune, "fill log")
+
+
+_BUY_KINDS  = ("OPEN", "ADD")
+_SELL_KINDS = ("REDUCE", "CLOSE")
+
+
+def build_fills_payload(
+    fills: List[dict],
+    exits: List[dict],
+    symbol: str,
+    limit: int = FILLS_MAX_ROWS,
+) -> dict:
+    """
+    One symbol's buys and sells, oldest first, for the chart markers.
+
+    *fills* are rows of the fill log, *exits* rows of the trade log.  The
+    trade log is older (2026-09-16) than the fill log, so it is read too:
+    without it every sale before the fill log existed would vanish from the
+    chart.  A sale written to both is kept once — the two records are made
+    from the same event, so they share its timestamp and kind.
+    """
+    seen: set = set()
+    rows: List[dict] = []
+    for source in (fills, exits):
+        for rec in source:
+            if not isinstance(rec, dict) or str(rec.get("symbol", "")) != symbol:
+                continue
+            kind = str(rec.get("kind") or "").upper()
+            if kind not in _BUY_KINDS + _SELL_KINDS:
+                continue
+            ts = _parse_iso(rec.get("timestamp"))
+            if ts is None:
+                continue
+            key = (str(rec.get("timestamp")), kind)
+            if key in seen:
+                continue
+            seen.add(key)
+            rows.append({
+                "timestamp":   ts.isoformat() + "Z",
+                "kind":        kind,
+                "side":        "buy" if kind in _BUY_KINDS else "sell",
+                "qty":         _f(rec.get("qty")),
+                "price":       _f(rec.get("price")),
+                "realised_pl": _f(rec.get("realised_pl")) if kind in _SELL_KINDS else None,
+            })
+    rows.sort(key=lambda r: r["timestamp"])
+    if limit and limit > 0:
+        rows = rows[-limit:]
+    return {"symbol": symbol, "count": len(rows), "fills": rows}
+
+
 def build_trades_payload(trades: List[dict]) -> dict:
     """
     Realised-trade statistics, plus the same cut by entry regime.
@@ -1227,6 +1301,7 @@ def create_app(
     bars_path:     Path = BARS_PATH,
     trades_path:   Path = TRADES_PATH,
     halt_lock_path: Path = HALT_LOCK_PATH,
+    fills_path:    Path = FILLS_PATH,
 ):
     """
     Build the FastAPI application.
@@ -1242,6 +1317,7 @@ def create_app(
     bars_path      : override for tests.
     trades_path    : override for tests.
     halt_lock_path : override for tests.
+    fills_path     : override for tests.
     """
     # NOTE: parameters of the route/dependency functions below are annotated
     # with builtins only.  This module uses `from __future__ import annotations`,
@@ -1271,6 +1347,7 @@ def create_app(
     app.state.bars_path      = bars_path
     app.state.trades_path    = trades_path
     app.state.halt_lock_path = halt_lock_path
+    app.state.fills_path     = fills_path
     app.state.config         = config or {}
 
     def require_token(
@@ -1342,6 +1419,17 @@ def create_app(
     ) -> JSONResponse:
         data, err = load_bars(app.state.bars_path)
         return JSONResponse(build_bars_payload(data, err, symbol=symbol or None, limit=limit))
+
+    @app.get("/api/fills", dependencies=[Depends(require_token)])
+    def api_fills(
+        symbol: str = Query(default=""),
+        limit:  int = Query(default=FILLS_MAX_ROWS, ge=1, le=5000),
+    ) -> JSONResponse:
+        # read_trades is a generic JSONL reader; the row cap is applied per
+        # symbol by the payload builder, not to the whole file here.
+        fills = read_trades(app.state.fills_path, limit=0)
+        exits = read_trades(app.state.trades_path, limit=0)
+        return JSONResponse(build_fills_payload(fills, exits, symbol, limit=limit))
 
     @app.get("/healthz")
     def healthz() -> JSONResponse:

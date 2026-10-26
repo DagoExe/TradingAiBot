@@ -8,7 +8,7 @@ import type {
 } from "../lib/types.ts";
 import { rangeSegments } from "./Home.tsx";
 import type { RangeKey } from "./Home.tsx";
-import { CandlesCard } from "./pro/Candles.tsx";
+import { PriceCard } from "./pro/PriceCard.tsx";
 
 /**
  * Tier 3: everything the bot knows, for the operator. Nothing from the old
@@ -30,7 +30,7 @@ export function Pro({ state, history, range, onRange, performance, trades }: {
       <PositionsTable rows={byValue(state?.positions ?? [])} className="lg:col-span-2" />
       <PerformanceCard d={performance} className="lg:col-span-2" />
       <TradesCard d={trades} className="lg:col-span-2" />
-      <CandlesCard positions={state?.positions ?? []} className="lg:col-span-2" />
+      <PriceCard positions={state?.positions ?? []} className="lg:col-span-2" />
       <EventsCard events={state?.events ?? []} />
       <SystemCard state={state} />
     </div>

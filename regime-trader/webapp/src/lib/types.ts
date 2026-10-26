@@ -182,3 +182,19 @@ export interface BarsPayload {
   symbol: string | null;
   bars: Bar[];
 }
+
+export interface Fill {
+  timestamp: string;
+  kind: "OPEN" | "ADD" | "REDUCE" | "CLOSE";
+  side: "buy" | "sell";
+  qty: number;
+  price: number;
+  /** null on a buy: only a sale realises anything. */
+  realised_pl: number | null;
+}
+
+export interface FillsPayload {
+  symbol: string;
+  count: number;
+  fills: Fill[];
+}

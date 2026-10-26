@@ -1882,3 +1882,89 @@ class TestRealisedTotal:
         )
         body = TestClient(app).get("/api/state").json()
         assert body["portfolio"]["realised_total"] == pytest.approx(1_300.0)
+
+
+# ---------------------------------------------------------------------------
+# Fill log: where the bot bought and sold, for the price chart's markers
+# ---------------------------------------------------------------------------
+
+def _fill(kind: str, ts: str, symbol: str = "SPY", price: float = 100.0, pnl: float = 0.0) -> dict:
+    return {"timestamp": ts, "kind": kind, "symbol": symbol, "side": "buy" if kind in ("OPEN", "ADD") else "sell",
+            "qty": 2.0, "price": price, "realised_pl": pnl}
+
+
+class TestFillLog:
+
+    def test_buys_and_sells_come_back_oldest_first(self):
+        payload = wd.build_fills_payload(
+            [_fill("CLOSE", "2026-10-03T15:00:00", pnl=12.0), _fill("OPEN", "2026-10-01T15:00:00")], [], "SPY",
+        )
+        assert [(f["kind"], f["side"]) for f in payload["fills"]] == [("OPEN", "buy"), ("CLOSE", "sell")]
+        assert payload["fills"][0]["realised_pl"] is None          # a buy realises nothing
+        assert payload["fills"][1]["realised_pl"] == 12.0
+
+    def test_sales_from_before_the_fill_log_still_show(self):
+        """The trade log is older than the fill log; its exits must not vanish."""
+        exits = [_trade(30.0, symbol="SPY")]
+        payload = wd.build_fills_payload([], exits, "SPY")
+        assert [f["kind"] for f in payload["fills"]] == ["CLOSE"]
+
+    def test_a_sale_in_both_logs_is_marked_once(self):
+        sale = _fill("CLOSE", "2026-10-03T15:00:00+00:00", pnl=5.0)
+        payload = wd.build_fills_payload([sale], [dict(sale)], "SPY")
+        assert payload["count"] == 1
+
+    def test_other_symbols_and_junk_are_skipped(self):
+        payload = wd.build_fills_payload(
+            [_fill("OPEN", "2026-10-01T15:00:00", symbol="QQQ"), _fill("SPLIT", "2026-10-01T15:00:00"),
+             _fill("OPEN", "not a time"), "junk"],
+            [], "SPY",
+        )
+        assert payload["fills"] == []
+
+    def test_timestamps_are_normalised_to_utc(self):
+        payload = wd.build_fills_payload([_fill("OPEN", "2026-10-01T11:00:00-04:00")], [], "SPY")
+        assert payload["fills"][0]["timestamp"] == "2026-10-01T15:00:00Z"
+
+    def test_limit_keeps_the_newest(self):
+        rows = [_fill("ADD", f"2026-10-{d:02d}T15:00:00") for d in range(1, 11)]
+        payload = wd.build_fills_payload(rows, [], "SPY", limit=3)
+        assert [f["timestamp"][:10] for f in payload["fills"]] == ["2026-10-08", "2026-10-09", "2026-10-10"]
+
+    def test_endpoint_merges_both_logs_behind_the_token(self, tmp_path):
+        pytest.importorskip("fastapi", reason="FastAPI not installed")
+        from fastapi.testclient import TestClient
+
+        fills_path, trades_path = tmp_path / "fill_log.jsonl", tmp_path / "trade_log.jsonl"
+        wd.append_fill(_fill("OPEN", "2026-09-10T15:00:00"), path=fills_path)
+        wd.append_trade(_trade(40.0, symbol="SPY"), path=trades_path)
+        app = wd.create_app(
+            web_config     = wd.WebDashboardConfig(host="127.0.0.1", auth_token="s3cret"),
+            snapshot_path  = tmp_path / "absent.json",
+            history_path   = tmp_path / "absent.jsonl",
+            trades_path    = trades_path,
+            fills_path     = fills_path,
+            halt_lock_path = tmp_path / "absent.lock",
+        )
+        client = TestClient(app)
+        assert client.get("/api/fills?symbol=SPY").status_code == 401
+        body = client.get("/api/fills?symbol=SPY&token=s3cret").json()
+        assert [f["side"] for f in body["fills"]] == ["buy", "sell"]
+        assert client.get("/api/fills?symbol=QQQ&token=s3cret").json()["fills"] == []
+
+    def test_the_trading_loop_logs_every_fill_and_only_exits_as_trades(self, monkeypatch):
+        import main
+        from types import SimpleNamespace
+
+        fills, trades = [], []
+        monkeypatch.setattr(wd, "append_fill", lambda rec, **_: fills.append(rec))
+        monkeypatch.setattr(wd, "append_trade", lambda rec, **_: trades.append(rec))
+        trader = object.__new__(main.LiveTrader)
+        trader.dry_run = True
+        ts = datetime.datetime(2026, 10, 1, 15, 0)
+        for kind in ("OPEN", "ADD", "REDUCE", "CLOSE"):
+            trader._append_trade_log(SimpleNamespace(kind=kind, symbol="SPY", side="buy", qty=1.0, price=100.0,
+                                                     realised_pl=0.0, timestamp=ts))
+        assert [r["kind"] for r in fills] == ["OPEN", "ADD", "REDUCE", "CLOSE"]
+        assert [r["kind"] for r in trades] == ["REDUCE", "CLOSE"]
+        assert fills[2]["timestamp"] == trades[0]["timestamp"]    # the dedupe key agrees

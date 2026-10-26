@@ -1,3 +1,4 @@
+import { AllocationDonut } from "../components/AllocationDonut.tsx";
 import { EquityChart } from "../components/EquityChart.tsx";
 import { Amount, Card, Empty, Heading, Segmented, cx } from "../components/ui.tsx";
 import type { Segment } from "../components/ui.tsx";
@@ -82,16 +83,14 @@ export function Home({ state, history, range, onRange, onOpen }: {
 
         <Card>
           <Heading>Come è diviso il capitale</Heading>
-          <div className="flex h-2 overflow-hidden rounded-full bg-raised" aria-hidden="true">
-            <div className="h-full bg-fg/85 transition-[width] duration-500" style={{ width: `${alloc.investedShare * 100}%` }} />
-          </div>
-          <dl className="mt-3 grid grid-cols-2 gap-3 text-[13px]">
+          <AllocationDonut positions={rows} cash={alloc.cash} investedShare={alloc.investedShare} />
+          <dl className="mt-4 grid grid-cols-2 gap-3 border-t border-line pt-3 text-[13px]">
             <div>
-              <dt className="flex items-center gap-1.5 text-dim"><i className="h-2 w-2 rounded-full bg-fg/85" />Investito</dt>
+              <dt className="text-dim">Investito</dt>
               <dd className="mt-0.5 text-[15px] font-medium">{money(alloc.invested)}</dd>
             </div>
             <div>
-              <dt className="flex items-center gap-1.5 text-dim"><i className="h-2 w-2 rounded-full bg-raised ring-1 ring-line" />Liquidità</dt>
+              <dt className="text-dim">Liquidità</dt>
               <dd className="mt-0.5 text-[15px] font-medium">{money(alloc.cash)}</dd>
             </div>
           </dl>

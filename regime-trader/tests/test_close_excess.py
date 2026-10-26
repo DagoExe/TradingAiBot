@@ -303,6 +303,9 @@ class TestDailyTradeCounting:
         trader._charged_orders = set()
         trader._recent_events = collections.deque(maxlen=50)
         trader.telegram       = MagicMock()
+        # Counting is under test, not logging: without this the fills would
+        # be appended to the real logs/ of whoever runs the suite.
+        trader._append_trade_log = MagicMock()
         return trader
 
     def _event(self, kind="CLOSE", symbol="SPY", qty=10.0, price=100.0,

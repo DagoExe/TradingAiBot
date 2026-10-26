@@ -2726,8 +2726,7 @@ class LiveTrader:
                 detail += f"  P&L {pnl:+,.2f} ({pct:+.2%})"
             self._record_event("position", detail)
             logger.info("POSITION %s", detail)
-            if kind in ("CLOSE", "REDUCE"):
-                self._append_trade_log(event)
+            self._append_trade_log(event)
 
             self.telegram.notify_trade_event(event, dry_run=self.dry_run)
         except Exception as exc:
@@ -2735,15 +2734,18 @@ class LiveTrader:
 
     def _append_trade_log(self, event) -> None:
         """
-        Append one realised fill to logs/trade_log.jsonl.
+        Append every fill to logs/fill_log.jsonl, and a realised one to
+        logs/trade_log.jsonl.
 
         The operator event buffer holds 50 entries and formats P&L into prose,
         so a win rate, a profit factor or a per-regime cut could only ever be
         eyeballed off the last few lines.  This writes the same fill as fields,
         append-only, which is what /api/trades aggregates.
 
-        Only CLOSE and REDUCE reach here: those are the fills that realise P&L.
-        ``regime_at_entry`` is carried from the position, so the result is
+        Only CLOSE and REDUCE reach the trade log: those are the fills that
+        realise P&L.  The fill log takes all four kinds, entries included, so
+        the dashboard's price chart can mark where the bot bought as well as
+        where it sold.  ``regime_at_entry`` is carried from the position, so the result is
         attributed to the regime that chose the trade rather than to whatever
         regime happened to be current when the stop fired.
 
@@ -2751,12 +2753,26 @@ class LiveTrader:
         broker's trade-update thread and must never raise into it.
         """
         try:
-            from monitoring.web_dashboard import append_trade
+            from monitoring.web_dashboard import append_fill, append_trade
 
-            ts = getattr(event, "timestamp", None)
+            ts    = getattr(event, "timestamp", None)
+            kind  = str(getattr(event, "kind", "") or "")
+            stamp = ts.isoformat() if ts else utcnow().isoformat()
+            append_fill({
+                "timestamp":   stamp,
+                "kind":        kind,
+                "symbol":      str(getattr(event, "symbol", "") or ""),
+                "side":        str(getattr(event, "side", "") or ""),
+                "qty":         float(getattr(event, "qty", 0.0) or 0.0),
+                "price":       float(getattr(event, "price", 0.0) or 0.0),
+                "realised_pl": float(getattr(event, "realised_pl", 0.0) or 0.0),
+                "mode":        self._mode_label(),
+            })
+            if kind not in ("CLOSE", "REDUCE"):
+                return
             append_trade({
-                "timestamp":       ts.isoformat() if ts else utcnow().isoformat(),
-                "kind":            str(getattr(event, "kind", "") or ""),
+                "timestamp":       stamp,
+                "kind":            kind,
                 "symbol":          str(getattr(event, "symbol", "") or ""),
                 "side":            str(getattr(event, "side", "") or ""),
                 "qty":             float(getattr(event, "qty", 0.0) or 0.0),
