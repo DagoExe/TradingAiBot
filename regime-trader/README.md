@@ -140,6 +140,8 @@ regime-trader/
 │   │                            applies the LIVE RiskManager sizing caps
 │   │                            (1% risk, 15% single position, 80% gross)
 │   ├── performance.py         — Sharpe, Sortino, Calmar, regime breakdown
+│   ├── regime_nulls.py        — null regime sources (constant / shuffled)
+│   │                            and the SMA200 / vol-target reference rules
 │   └── stress_test.py         — crash injection, MC simulation (100 runs)
 ├── tests/
 │   ├── test_hmm.py            — HMM engine (38 tests)
@@ -512,7 +514,18 @@ hmm:
   flicker_threshold: 4            # flicker count that triggers uncertainty mode
   min_confidence:   0.55          # posterior below this → uncertainty mode
   regime_source:    hmm           # hmm | vol_rank (realised-vol terciles, back-test only)
+                                  #   | constant | shuffled (null benchmarks, back-test only)
+  shuffle_seed:     0             # shuffled: seed of the random run order
+  constant_tier:    mid           # constant: the tier every bar trades (low | mid | high)
 ```
+
+`constant` and `shuffled` are null benchmarks for the question "is the
+regime's timing worth anything?": one regime on every bar, or the HMM's own
+out-of-sample path with its runs (stretches in one tier) in a random order —
+the same time in each tier and the same regime durations, with the timing
+destroyed.  Everything else (symbols, signals, sizing, stops) is unchanged.
+They cannot trade; the live loop refuses them.  See
+[`docs/reports/allocation_edge.md`](docs/reports/allocation_edge.md).
 
 ### `strategy`
 
@@ -613,6 +626,18 @@ walk-forward windows — 10 stocks 2018-19 / 2019-23 / 2023-26, 10 ETFs 2019-23 
 equal-weight universe scaled by the bot's beta", and optionally on the named
 stress scenarios.  Choose parameters on `--windows select` (2018-2023 stocks)
 and only then look at `--windows validate`.  Bars are cached in `data/cache/`.
+Every row reports α (annual return above β × market, cash at 0 — independent
+of the risk-free rate) and the mean gross exposure.
+
+Timing tests (the allocation-edge study):
+
+```bash
+# each variant + 200 runs with its HMM path shuffled, and the two reference rules
+python tools/evaluate.py config/variants/e_per_symbol.yaml config/variants/pn_constant.yaml --windows select --refs --null 200 --out results_eval/edge
+python tools/evaluate.py --report results_eval/edge                                  # tables + null percentiles
+python tools/evaluate.py --report results_eval/edge --compare e_per_symbol:pn_constant  # paired bootstrap, B at A's beta
+python tools/evaluate.py --report results_eval/edge --forward                         # forward return / vol by regime
+```
 
 ---
 

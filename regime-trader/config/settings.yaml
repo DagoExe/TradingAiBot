@@ -77,7 +77,22 @@ hmm:
   #              feature, cut at its training-window terciles (always 3
   #              states).  Back-test only for now: the live loop refuses to
   #              start with anything but hmm.
+  #   constant — NULL benchmark: one regime (constant_tier) on every bar, so
+  #              the same symbols and sizing with no regime at all.
+  #   shuffled — NULL benchmark: the HMM's own out-of-sample path with its
+  #              runs (stretches in one tier) put in a random order seeded by
+  #              shuffle_seed: same time in each tier, same regime durations,
+  #              timing destroyed.  tools/evaluate.py --null N runs N seeds.
+  #   constant and shuffled exist to measure whether the regime's timing is
+  #   worth anything (docs/reports/allocation_edge.md); they cannot trade and
+  #   the live loop refuses them.
   regime_source: hmm
+
+  # regime_source: shuffled — seed of the run order (fold by fold).
+  shuffle_seed: 0
+
+  # regime_source: constant — the tier every bar trades: low | mid | high.
+  constant_tier: mid
 
 # ── Volatility-Based Allocation Strategies ───────────────────────────────────
 strategy:
