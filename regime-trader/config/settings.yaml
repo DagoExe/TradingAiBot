@@ -257,6 +257,18 @@ risk:
   # Maximum allocation to any single symbol as a fraction of NAV
   max_single_position: 0.15
 
+  # Optional: lift the exposure caps (max_single_position, the 30% sector
+  # cap, max_exposure up to max_leverage) while the account is small, and let
+  # the lift decay as it grows.  Multiplier m = 1 + (boost - 1) * 0.5^(log g /
+  # log halve_every), g = peak equity / base_capital (never below 1): the
+  # extra halves each time the PEAK grows by halve_every.  The peak, not the
+  # NAV, so a drawdown never raises the stake.  Risk per trade, the book's
+  # risk-at-stops and the circuit breaker are unchanged.  Absent = off.
+  # capital_schedule:
+  #   base_capital: 200
+  #   boost:        3.0
+  #   halve_every:  1.5
+
   # Maximum number of open positions at any time.  10 = the whole universe
   # above may be held at once.  Note what that does to aggregate risk: each
   # position risks up to max_risk_per_trade down to its stop, so ten of them

@@ -857,6 +857,30 @@ class RiskManager:
             config.get("hmm", {}).get("flicker_threshold", 4)
         )
 
+        # ── Capital schedule (risk.capital_schedule) ─────────────────────────
+        # Lifts the exposure caps while the account is small and lets the lift
+        # decay as it grows: m = 1 + (boost − 1) · 0.5^(log g / log halve_every),
+        # g = peak equity / base_capital (never below 1).  Driven by the PEAK,
+        # not the current NAV: a drawdown must not raise the stake, or the
+        # schedule turns into doubling down on a losing streak.  Only the
+        # exposure caps move — risk per trade, the book's risk-at-stops and the
+        # circuit breaker stay where they are.  Absent or boost 1 → no effect.
+        sched = risk_cfg.get("capital_schedule") or {}
+        self._sched_base   = float(sched.get("base_capital", 0.0) or 0.0)
+        self._sched_boost  = max(1.0, float(sched.get("boost", 1.0)))
+        self._sched_halve  = float(sched.get("halve_every", 2.0))
+        if self._sched_base > 0 and self._sched_halve <= 1.0:
+            raise ValueError(
+                "risk.capital_schedule.halve_every must be > 1 (a growth "
+                f"factor, e.g. 2.0 = every doubling), got {self._sched_halve}"
+            )
+        self._base_max_single_position = self._max_single_position
+        self._base_max_sector_exposure = self._max_sector_exposure
+        self._base_max_exposure        = self._max_exposure
+        self._sched_mult = 1.0
+        if self._sched_base > 0:
+            self._apply_capital_schedule(self._sched_base)
+
         # ── Circuit breaker ───────────────────────────────────────────────────
         self._circuit_breaker = CircuitBreaker(risk_cfg)
 
@@ -880,6 +904,37 @@ class RiskManager:
     @property
     def daily_trade_count(self) -> int:
         return self._daily_trade_count
+
+    @property
+    def capital_multiplier(self) -> float:
+        """Exposure-cap multiplier currently set by ``risk.capital_schedule``."""
+        return self._sched_mult
+
+    def capital_schedule_multiplier(self, peak_equity: float) -> float:
+        """The schedule's multiplier for ``peak_equity`` (1.0 when disabled)."""
+        if self._sched_base <= 0 or self._sched_boost <= 1.0:
+            return 1.0
+        growth = max(1.0, float(peak_equity or 0.0) / self._sched_base)
+        decay  = 0.5 ** (np.log(growth) / np.log(self._sched_halve))
+        return 1.0 + (self._sched_boost - 1.0) * float(decay)
+
+    def _apply_capital_schedule(self, peak_equity: float) -> None:
+        """Set the exposure caps for ``peak_equity`` from their configured bases."""
+        mult = self.capital_schedule_multiplier(peak_equity)
+        self._max_single_position = min(1.0, self._base_max_single_position * mult)
+        self._max_sector_exposure = min(1.0, self._base_max_sector_exposure * mult)
+        # Gross may grow up to the leverage ceiling, never past it (and a base
+        # already above that ceiling is left exactly as configured).
+        self._max_exposure        = min(max(self._max_leverage, self._base_max_exposure),
+                                        self._base_max_exposure * mult)
+        if abs(mult - self._sched_mult) >= 0.01:
+            logger.info(
+                "Capital schedule: peak %.2f → exposure caps ×%.3f "
+                "(single %.1f%%, sector %.1f%%, gross %.1f%%)",
+                peak_equity, mult, self._max_single_position * 100,
+                self._max_sector_exposure * 100, self._max_exposure * 100,
+            )
+        self._sched_mult = mult
 
     # ── Main validation gate ──────────────────────────────────────────────────
 
@@ -921,6 +976,10 @@ class RiskManager:
         # must keep happening while trading is otherwise blocked.
         cb_event = self._circuit_breaker.update(portfolio_state)
         cb_level = self._circuit_breaker.level
+        if self._sched_base > 0:
+            self._apply_capital_schedule(
+                max(portfolio_state.peak_equity or 0.0, portfolio_state.equity or 0.0)
+            )
 
         # ── Step 2: FLAT closes a position — always allowed ───────────────────
         # Deliberately ahead of the halt / lock-file gates: those exist to stop

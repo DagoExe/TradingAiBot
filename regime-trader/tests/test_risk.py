@@ -2317,3 +2317,80 @@ class TestBacktesterRegimeExposure:
                            leverage=1.0, metadata={"vol_tier": "HIGH"})
         expected = (0.02 * 400.0) / (3.0 * 20.0)       # one symbol, 13% < 24% cap
         assert Backtester(cfg, ["SPY"])._risk_capped_allocation([sig]) == pytest.approx(expected)
+
+
+# ---------------------------------------------------------------------------
+# risk.capital_schedule — bigger exposure caps while the account is small
+# ---------------------------------------------------------------------------
+
+class TestCapitalSchedule:
+    """
+    The exposure caps start at ``boost`` × their configured value and the
+    extra halves each time peak equity grows by ``halve_every``.  Risk per
+    trade, risk-at-stops and the breaker are not touched.
+    """
+
+    @staticmethod
+    def _rm(**sched):
+        risk = {"max_single_position": 0.15, "max_exposure": 0.80, "max_leverage": 1.0,
+                "min_position_usd": 5}
+        if sched:
+            risk["capital_schedule"] = sched
+        return RiskManager({"risk": risk})
+
+    def test_multiplier_halves_its_extra_each_doubling(self):
+        rm = self._rm(base_capital=200, boost=2.0, halve_every=2.0)
+        assert rm.capital_schedule_multiplier(200) == pytest.approx(2.0)
+        assert rm.capital_schedule_multiplier(400) == pytest.approx(1.5)
+        assert rm.capital_schedule_multiplier(800) == pytest.approx(1.25)
+        assert rm.capital_schedule_multiplier(1e9) == pytest.approx(1.0, abs=1e-3)
+
+    def test_below_the_base_the_boost_stays_full(self):
+        rm = self._rm(base_capital=200, boost=2.0, halve_every=2.0)
+        assert rm.capital_schedule_multiplier(150) == pytest.approx(2.0)
+
+    def test_disabled_schedule_leaves_the_caps_alone(self):
+        rm = self._rm()
+        assert rm.capital_schedule_multiplier(200) == 1.0
+        assert rm._max_single_position == 0.15
+        assert rm._max_exposure == 0.80
+
+    def test_gross_cap_never_passes_the_leverage_ceiling(self):
+        rm = self._rm(base_capital=200, boost=2.0, halve_every=2.0)
+        assert rm._max_single_position == pytest.approx(0.30)
+        assert rm._max_sector_exposure == pytest.approx(0.60)
+        assert rm._max_exposure == pytest.approx(1.0)      # 0.80 × 2, capped
+
+    def test_halve_every_must_be_a_growth_factor(self):
+        with pytest.raises(ValueError):
+            self._rm(base_capital=200, boost=2.0, halve_every=1.0)
+
+    @pytest.mark.parametrize("sched, expected", [
+        ({}, 0.15),
+        ({"base_capital": 200, "boost": 2.0, "halve_every": 2.0}, 0.30),
+    ])
+    def test_signal_is_sized_against_the_boosted_cap(self, sched, expected):
+        rm  = self._rm(**sched)
+        sig = _make_signal(entry_price=400.0, stop_loss=396.0,
+                           position_size_pct=0.90, metadata={})
+        port = _make_portfolio_state(equity=200.0, cash=200.0, buying_power=200.0,
+                                     peak_equity=200.0, daily_open_equity=200.0,
+                                     weekly_open_equity=200.0)
+
+        decision = rm.validate_signal(sig, port)
+
+        assert decision.approved
+        assert decision.modified_signal.position_size_pct == pytest.approx(expected)
+
+    def test_a_drawdown_does_not_raise_the_stake(self):
+        """Peak 400 → ×1.5, whether equity is at 400 or has fallen to 250."""
+        rm  = self._rm(base_capital=200, boost=2.0, halve_every=2.0)
+        sig = _make_signal(entry_price=400.0, stop_loss=396.0,
+                           position_size_pct=0.90, metadata={})
+        for equity in (400.0, 380.0):
+            port = _make_portfolio_state(equity=equity, cash=equity, buying_power=equity,
+                                         peak_equity=400.0, daily_open_equity=equity,
+                                         weekly_open_equity=equity)
+            rm.validate_signal(sig, port)
+            assert rm.capital_multiplier == pytest.approx(1.5)
+            assert rm._max_single_position == pytest.approx(0.225)
