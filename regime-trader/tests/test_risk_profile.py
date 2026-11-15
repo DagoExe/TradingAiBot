@@ -402,3 +402,36 @@ class TestStudyVariants:
         assert std["risk"]["max_sector_exposure"] == 0.30
         assert std["backtest"]["sell_fee_usd"] == 0.0
         assert std["broker"]["leverage_factors"] == {}
+
+
+# ── the shipped profile ──────────────────────────────────────────────────────
+
+class TestAggressiveProfile:
+    @pytest.fixture(scope="class")
+    def profile(self):
+        return main_mod.load_config(str(ROOT / "config" / "settings_aggressive.yaml"))
+
+    def test_it_is_the_variant_that_was_measured_key_for_key(self, profile):
+        """The profile and config/variants/ra6_lev2.yaml must not drift: the report's numbers are the variant's."""
+        assert profile == main_mod.load_config(str(VARIANTS / "ra6_lev2.yaml"))
+
+    def test_the_account_itself_stays_unleveraged(self, profile):
+        assert profile["risk"]["max_leverage"] == 1.0 and profile["strategy"]["low_vol_leverage"] == 1.0
+        assert profile["risk"]["max_exposure"] < 1.0
+        assert profile["broker"]["symbols"][0] == "SPY" and profile["broker"]["paper_trading"] is True
+        assert profile["broker"]["fractional_shares"] is True
+
+    def test_it_changes_neither_of_the_profiles_it_extends(self):
+        std   = main_mod.load_config(str(ROOT / "config" / "settings.yaml"))
+        small = main_mod.load_config(str(ROOT / "config" / "settings_small.yaml"))
+        for cfg in (std, small):
+            assert cfg["risk"]["max_exposure"] == 0.80 and cfg["risk"]["max_single_position"] == 0.15
+            assert cfg["risk"]["regime_exposure_mult"] == {"low": 1.0, "mid": 0.6, "high": 0.3}
+            assert cfg["risk"]["correlation_reject"] == 0.85 and cfg["risk"]["max_sector_exposure"] == 0.30
+            assert (cfg["risk"]["daily_dd_reduce"], cfg["risk"]["daily_dd_halt"],
+                    cfg["risk"]["max_dd_from_peak"]) == (0.02, 0.03, 0.10)
+            assert "SSO" not in cfg["broker"]["symbols"] and cfg["broker"]["leverage_factors"] == {}
+
+    def test_the_news_filter_is_off_in_it_too(self, profile):
+        from core.news_filter import EntryFilter
+        assert EntryFilter.from_config(profile) is None
