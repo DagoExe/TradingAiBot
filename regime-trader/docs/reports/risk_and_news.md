@@ -132,5 +132,74 @@ chiuse nello stesso giorno.
 
 ## 3. Parte B — notizie ed eventi
 
-*(protocollo e risultati: da compilare; il protocollo verrà fissato e
-committato prima dei run della Parte B)*
+### 3.1 Protocollo, fissato prima dei run della Parte B
+
+Scritto e committato prima di lanciare qualunque back-test con il filtro
+acceso.  A quel punto erano noti solo: i risultati della Parte A, quante
+notizie Alpaca restituisce (poche per alcuni simboli e anni) e come FinBERT
+giudica cinque titoli di prova.  Nessun rendimento con il filtro.
+
+**Il filtro.**  Una sola regola (`core/news_filter.py`), chiamata dal
+pianificatore di sessione del live e dal back-test `per_symbol`, applicata dal
+`RiskManager`.  Può solo **rifiutare un nuovo ingresso o un aumento**
+(`action: block`); non apre, non aumenta, non vende, non tocca stop, uscite e
+interruttori.
+
+**Momento della decisione.**  La chiusura della barra di decisione (16:00 New
+York).  Una notizia conta se il suo `available_at` (il più tardo tra creazione
+e ultimo aggiornamento) è prima di quell'istante; un 8-K se la SEC lo ha
+accettato prima.  Le notizie uscite dopo la chiusura e prima dell'apertura
+successiva **non** vengono usate, anche se il live potrebbe leggerle: è il
+prezzo per decidere esattamente come può fare il back-test.
+
+**B1 — calendario** (parametri fissati qui, un solo valore ciascuno):
+
+| evento | fonte | regola |
+|---|---|---|
+| FOMC (comunicato alle 14:00) | `config/event_calendar.yaml` | nessun ingresso all'apertura del giorno del comunicato (`before: 1`) |
+| CPI (08:30) | idem | nessun ingresso nella seduta precedente (`before: 1`) |
+| Payroll / NFP (08:30) | idem | nessun ingresso nella seduta precedente (`before: 1`) |
+| Earnings (solo titoli singoli) | 8-K item 2.02 su SEC EDGAR | nessun ingresso nella seduta che precede la prima seduta che scambia sui risultati, né in quella seduta (`before: 1, after: 1`) |
+| 8-K rilevante (item 1.03, 2.04, 2.05, 2.06, 3.01, 4.01, 4.02) | SEC EDGAR | nessun ingresso deciso alle prime 2 chiusure dopo l'accettazione (`after: 2`) |
+
+Le sedute si contano sul calendario del NYSE, non in giorni.  Solo le
+riunioni FOMC programmate: quelle straordinarie del marzo 2020 non erano su
+nessun calendario il giorno prima e non ci sono.
+
+**B2 — sentiment**: FinBERT (`ProsusAI/finbert`, in locale sulla CPU) sui
+titoli Alpaca; punteggio = P(positivo) − P(negativo); per simbolo, media dei
+titoli delle **24 ore** prima della chiusura di decisione, contando solo i
+titoli con **al massimo 3 ticker** associati; serve un minimo di **3 titoli**;
+blocco se la media è **≤ −0,30**.
+
+**Cosa si confronta.**  Sempre la stessa configurazione con e senza filtro,
+bot completo, finestre di selezione S18 e S19:
+
+* principale: il bot di oggi dimensionato come il live (`e_per_symbol`, 10
+  titoli, 100 000 $), dove esistono tutti i tipi di evento — `nb0_shadow`
+  (filtro che osserva soltanto: è `e_per_symbol` barra per barra, più il log)
+  contro `nb1_calendar` (B1), `nb2_sentiment` (B2), `nb3_both` (B1 + B2);
+* secondario: il profilo scelto nella Parte A sul suo universo —
+  `nra0_shadow` contro `nra1_calendar` e `nra2_sentiment`.  Lì i simboli sono
+  fondi: restano solo FOMC / CPI / NFP e i titoli di SPY.
+
+**Criterio** (per ciascuna delle varianti, contro il suo riferimento): il
+filtro è "utile" solo se, in media sulle due finestre,
+
+1. il max drawdown è più basso, **e**
+2. gli stop-out per anno sono meno, **e**
+3. il limite inferiore al 90 % di ΔSharpe (bootstrap appaiato a blocchi di 20
+   giorni, riferimento riportato allo stesso beta, `--compare`) è **> −0,30**.
+
+In più si riporta quanti ingressi avrebbe bloccato e che fine hanno fatto
+quei trade nel run senza filtro (`--blocked`): se finiscono in utile più
+spesso, o in media meglio, della generalità degli ingressi, il filtro è da
+scartare anche se i tre punti passano.
+
+**In ogni caso** il filtro resta "non validato" (le finestre di validazione
+sono già state usate) e spento di default: l'unico passo successivo ammesso è
+il paper trading in avanti in modalità osservazione.
+
+### 3.2 Risultati
+
+*(da compilare dopo i run)*
