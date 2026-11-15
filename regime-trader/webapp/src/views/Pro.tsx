@@ -8,6 +8,7 @@ import type {
 } from "../lib/types.ts";
 import { rangeSegments } from "./Home.tsx";
 import type { RangeKey } from "./Home.tsx";
+import { NewsCard } from "./pro/NewsCard.tsx";
 import { PriceCard } from "./pro/PriceCard.tsx";
 
 /**
@@ -31,6 +32,7 @@ export function Pro({ state, history, range, onRange, performance, trades }: {
       <PerformanceCard d={performance} className="lg:col-span-2" />
       <TradesCard d={trades} className="lg:col-span-2" />
       <PriceCard positions={state?.positions ?? []} className="lg:col-span-2" />
+      <NewsCard news={state?.news} className="lg:col-span-2" />
       <EventsCard events={state?.events ?? []} />
       <SystemCard state={state} />
     </div>

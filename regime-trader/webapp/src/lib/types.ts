@@ -78,6 +78,54 @@ export interface BotEvent {
   text?: string;
 }
 
+/** One source the news / event filter reads (monitoring block `news.sources`). */
+export interface NewsSource {
+  name?: string;
+  /** A rule that is switched on needs it: only then is it worth a warning. */
+  needed?: boolean;
+  configured?: boolean;
+  ok?: boolean | null;
+  last_ok?: string | null;
+  error?: string;
+}
+
+/** A scheduled event ahead, with the sessions in which it would stop an entry. */
+export interface NewsEvent {
+  kind?: string;
+  symbol?: string | null;
+  label?: string;
+  /** The first session that trades on it, `YYYY-MM-DD` (New York). */
+  session?: string;
+  timing?: string;
+  time?: string;
+  blocks?: string[];
+}
+
+/** What the filter said about one symbol for one session. */
+export interface NewsVerdict {
+  time?: string;
+  decision?: string;
+  exec_session?: string;
+  symbol?: string;
+  action?: string;
+  /** false in shadow mode: logged, not acted on. */
+  enforced?: boolean;
+  held?: boolean;
+  reasons?: string;
+  unavailable?: string;
+}
+
+export interface NewsBlock {
+  enabled: boolean;
+  enforce?: boolean;
+  action?: string;
+  rules?: { calendar?: boolean; sentiment?: boolean };
+  sources?: NewsSource[];
+  upcoming?: NewsEvent[];
+  today?: NewsVerdict[];
+  recent?: NewsVerdict[];
+}
+
 export interface StatePayload {
   available: boolean;
   error?: string | null;
@@ -96,6 +144,7 @@ export interface StatePayload {
   risk?: Risk;
   trading?: Trading;
   events?: BotEvent[];
+  news?: NewsBlock;
 }
 
 export interface HistoryPoint {

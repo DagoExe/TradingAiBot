@@ -112,11 +112,17 @@ OHLCV bars (Alpaca REST / WebSocket)
 regime-trader/
 ├── config/
 │   ├── settings.yaml          — all tunable parameters
+│   ├── settings_small.yaml    — profile for a few hundred dollars
+│   ├── settings_aggressive.yaml — the same account with more market risk
+│   ├── event_calendar.yaml    — FOMC / CPI / payroll dates, kept by hand
+│   ├── variants/              — the settings files of the measured studies
 │   └── credentials.yaml.example
 ├── core/
 │   ├── hmm_engine.py          — HMM fit, forward algorithm, stability filter
 │   ├── regime_strategies.py   — LowVol / MidVol / HighVol strategies
 │   ├── risk_manager.py        — CircuitBreaker, RiskManager, PortfolioState
+│   ├── news_filter.py         — events and headlines as a reason NOT to buy
+│   │                            (off by default)
 │   └── signal_generator.py    — optional portfolio-level wrapper
 │                                (not used by the live loop)
 ├── broker/
@@ -125,7 +131,11 @@ regime-trader/
 │   └── position_tracker.py   — live position state
 ├── data/
 │   ├── feature_engineering.py — 14 causal features, z-score normalisation
-│   └── market_data.py         — bar fetch, stream, cache, gap detection
+│   ├── market_data.py         — bar fetch, stream, cache, gap detection
+│   ├── news_feed.py           — headlines, filings and calendars: one
+│   │                            interface, one provider per source, disk cache
+│   ├── news_sentiment.py      — FinBERT on this machine, scores cached
+│   └── trading_calendar.py    — NYSE sessions from the exchange's rules
 ├── monitoring/
 │   ├── logger.py              — 4 rotating JSON log files
 │   ├── dashboard.py           — Rich terminal dashboard
@@ -323,8 +333,10 @@ into three tabs on a sticky bottom bar (the thumb zone):
   flicker, last transitions), the circuit breaker with the daily / weekly /
   from-peak drawdown bars against their limits, the drawdown-from-peak curve,
   the full positions table, live performance, realised-trade statistics, the
-  price chart of any traded symbol (line, or candles with volume), the event
-  feed and the system details.
+  price chart of any traded symbol (line, or candles with volume), the news /
+  event filter (the scheduled events of the next five sessions and the sessions
+  they stop purchases in, the purchases held back today with the reason, the
+  state of each source), the event feed and the system details.
 
 **Price charts** use TradingView's
 [Lightweight Charts](https://github.com/tradingview/lightweight-charts). Buys
@@ -514,7 +526,8 @@ refused and logged, so `/pause` is not reachable by anyone who finds the bot's
 | **Position closed** | 🟢 PROFIT / 🔴 LOSS, realised P&L $ and %, entry vs exit, holding time, realised total for the day |
 | Regime change | transition, probability, confirmed / pending |
 | Circuit breaker | level, reason, NAV, what is being done |
-| Daily summary | 16:05 ET recap + the dashboard image |
+| Daily summary | 16:05 ET recap + the dashboard image; with the news filter on, the events of the next five sessions and what it held back today |
+| **News filter** | an entry or add held back (or, in shadow mode, one that would have been), with the reason; a source it needs going down or coming back |
 | Crash | exception type, message, traceback head |
 
 Position alerts are driven by *fills*, not by orders, so a stop that fires
@@ -620,6 +633,9 @@ risk:
     high: 0.3                   #   → 24 %
   max_leverage:         1.25
   max_single_position:  0.15   # 15 % per symbol
+  max_sector_exposure:  0.30   # 30 % per sector bucket (broker.sectors)
+  correlation_reject:   0.85   # 60-day correlation with a held name: refuse above
+  correlation_reduce:   0.70   #   … half size above
   max_concurrent:       10     # simultaneous open positions (= whole universe)
   max_daily_trades:     20
   daily_dd_reduce:      0.02   # -2 % → 50 % size reduction
@@ -629,6 +645,12 @@ risk:
   max_dd_from_peak:     0.10   # -10 % from peak → HALT_ALL
   exposure_split:       first_come   # first_come | equal_share (cap / planned slots each)
 ```
+
+The sector cap and the two correlation thresholds were constants in the code;
+they are settings since 2026-11 with those constants as defaults.  On a book of
+index ETFs they are met almost every day — with SPY held, QQQ is above 0.85 on
+84 % of days — which is why the small-account profile holds little more than
+SPY.  A threshold above 1.0 switches the check off.
 
 ### Small accounts (`config/settings_small.yaml`)
 
@@ -640,6 +662,104 @@ $100 order/position floors lowered to $5 (`broker.min_order_usd`,
 Open point: the bot sends entry + stop as one OTO/bracket order, and Alpaca does
 not document that for fractional quantities. Try it on the paper account; if
 orders are rejected, set `broker.use_bracket_orders: false` (no broker-side stop).
+
+### A riskier small-account profile (`config/settings_aggressive.yaml`)
+
+The small profile with more **beta**: SPY plus two 2× daily-reset funds (SSO,
+QLD), the exposure caps raised to 98 % / 78 % / 49 % by regime, a third of the
+book per position, and the correlation and sector gates lifted.  The account
+itself stays unleveraged (no margin); the 1 %-per-trade and 2.5 %-whole-book
+risk rules and the circuit breakers are the standard ones.
+
+```bash
+python main.py --config config/settings_aggressive.yaml --dry-run
+```
+
+It is **not a default and not a recommendation**.  It was picked by a rule fixed
+beforehand — the highest beta to SPY among six variants whose max drawdown
+stays within a 30 % budget in the selection windows and in every stress
+scenario — and what it buys is market exposure, at a price: 2.4-2.9 % of the
+capital a year in slippage and 0.7-0.9 % in fees on a 230 USD account.  It is
+not validated (no unused history is left).  Every variant, the stress table and
+the limits are in [`docs/reports/risk_and_news.md`](docs/reports/risk_and_news.md).
+
+`broker.leverage_factors` (`{SSO: 2.0, QLD: 2.0}` there, empty by default)
+tells the stress scenarios that a crash hits those funds at their multiple,
+compounded daily.  Sizing and the exposure caps stay in NAV terms.
+
+### `news` — events and headlines as an entry filter
+
+**Off by default.**  A reason *not* to buy: around FOMC, CPI and payroll
+releases, around a company's earnings, after a material SEC filing, or when the
+day's headlines about a company are strongly negative, a new entry or an add is
+refused (`action: block`) or taken smaller (`action: scale`).  It never opens a
+position, never raises a size and never sells — stops, the trailing ratchet,
+exits and the circuit breakers do not go through it.
+
+```yaml
+news:
+  enabled: false                # master switch
+  enforce: false                # false = shadow mode: verdicts are logged, never acted on
+  action:  block                # block | scale
+  scale_mult: 0.5
+  cache_dir: data/cache/news
+  calendar_file: config/event_calendar.yaml
+  refresh_minutes: 30
+  calendar:
+    enabled: false
+    fomc:     {before: 0, after: 0}     # sessions to stand aside before / after
+    cpi:      {before: 0, after: 0}
+    nfp:      {before: 0, after: 0}
+    earnings: {before: 0, after: 0}     # single stocks only
+    sec_8k:   {after: 0, items: ["1.03", "2.04", "2.05", "2.06", "3.01", "4.01", "4.02"]}
+    funds:    [SPY, QQQ, IWM, …]        # no earnings, no filings to wait for
+  sentiment:
+    enabled: false
+    model: finbert
+    lookback_hours: 24
+    min_items: 3
+    max_symbols: 3
+    threshold: -0.30
+```
+
+One rule in one place: `core/news_filter.py` decides, the live session planner
+and the per-symbol back-test both ask it, and the `RiskManager` applies the
+verdict.  It reads only what was public at the close of the decision bar
+(16:00 New York): a headline by the later of its creation and its last update,
+a filing by the time SEC accepted it, a scheduled event by its calendar date.
+`before` / `after` are counted in NYSE sessions (`data/trading_calendar.py`),
+not days: with `before: 1` an FOMC statement at 14:00 stops that morning's
+entries, a CPI release at 08:30 stops the entries of the session before.
+
+| Source | What for | Needs |
+|---|---|---|
+| Alpaca news API | headlines per symbol, live and back to 2015 | the bot's own keys |
+| SEC EDGAR | 8-K filings; item 2.02 as the history of earnings dates | `SEC_EDGAR_USER_AGENT="Name e-mail"` in `.env` (no key) |
+| Finnhub (free plan) | the earnings calendar ahead | `FINNHUB_API_KEY` in `.env` |
+| `config/event_calendar.yaml` | FOMC, CPI, payrolls | nothing: a file kept by hand, once a year |
+| FinBERT (`ProsusAI/finbert`) | headline sentiment, on this CPU | `torch`, `transformers`; the model is downloaded once |
+
+**A source that is down never blocks anything.**  The trading loop only reads a
+disk cache; a separate thread refreshes it, with each source's rate limit and
+back-off on 429.  When a rule cannot vouch for its data — the calendar file is
+past its `valid_through`, SEC was not read since the cut-off, a headline has no
+score — that rule stands aside, the bot trades as if the filter were off, and
+it says so in the log, on Telegram and on the dashboard.
+
+```bash
+# fill the cache for a back-test (headlines, filings, scores) and look at it
+python tools/news_cache.py --universe stocks --start 2017-12-01 --end 2023-10-01 --news --filings --score
+python tools/news_cache.py --universe stocks --status
+
+# the mandatory look-ahead tests of the filter
+python -m pytest tests/test_news_look_ahead.py -v
+```
+
+**Not validated.**  It was measured on the selection windows only
+([`docs/reports/risk_and_news.md`](docs/reports/risk_and_news.md)).  The only
+supported next step is `enabled: true, enforce: false` on paper for at least
+eight weeks: every verdict goes to `logs/news_filter.jsonl`, and nothing the
+bot does changes.
 
 ### `backtest`
 
@@ -655,7 +775,14 @@ backtest:
   simulate_stops:   true       # play the protective stops bar by bar
   simulate_circuit_breaker: true
   sizing:           per_symbol # per_symbol (the live RiskManager, symbol by symbol) | pooled
+  sell_fee_usd:     0.0        # flat fee per simulated SELL fill (0 = off)
 ```
+
+`sell_fee_usd` stands for the regulatory fees Alpaca passes on, each rounded up
+to the cent: invisible on 100 000, about 0.7 % of the capital a year on a 230
+USD account that the stops trade in and out of.  The small-account variants in
+`config/variants/` set 0.01.  Every simulated fill is in
+`BacktestResult.metadata["fills"]`.
 
 `sizing: per_symbol` runs every signal through the live
 `RiskManager.validate_signal` against the simulated book — risk per trade,
@@ -683,6 +810,20 @@ and only then look at `--windows validate`.  Bars are cached in `data/cache/`.
 Every row reports α (annual return above β × market, cash at 0 — independent
 of the risk-free rate) and the mean gross exposure.
 
+A risk profile on its own symbols, and the news filter (the risk-and-news study):
+
+```bash
+# each variant on ITS OWN broker.symbols over the windows' dates, with the stress scenarios;
+# return, beta and α to SPY, drawdown and recovery, costs as a share of the capital;
+# then: which variants stay within a 30 % drawdown budget, and the highest beta among them
+python tools/evaluate.py config/variants/r0_small.yaml config/variants/ra*.yaml --universe config --windows select --no-alloc --stress universe --risk-table --budget 0.30 --out results_eval/ra_select
+
+# the news filter: the bot with the filter only watching (nb0_shadow) against the filter enforced
+python tools/evaluate.py config/variants/nb*.yaml --windows select --no-alloc --out results_eval/nb_select
+python tools/evaluate.py --report results_eval/nb_select --windows select --mode full --compare nb1_calendar:nb0_shadow nb2_sentiment:nb0_shadow nb3_both:nb0_shadow
+python tools/evaluate.py --report results_eval/nb_select --blocked nb0_shadow     # what became of the entries it refuses
+```
+
 Timing tests (the allocation-edge study):
 
 ```bash
@@ -706,7 +847,7 @@ python -m pytest tests/ -v
 Run only mandatory look-ahead tests:
 
 ```bash
-python -m pytest tests/test_look_ahead.py -v
+python -m pytest tests/test_look_ahead.py tests/test_news_look_ahead.py -v
 ```
 
 Run paper-trading integration tests (requires live paper credentials):

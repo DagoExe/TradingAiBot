@@ -4,6 +4,7 @@ import { Amount, Card, Empty, Heading, Segmented, cx } from "../components/ui.ts
 import type { Segment } from "../components/ui.tsx";
 import { allocation, byValue, marketMood, sinceStart, todayChange } from "../lib/derive.ts";
 import { TONE_TEXT, money, shares, signedPct, tone } from "../lib/format.ts";
+import { heldToday, newsMode, reasonIt, sourcesDown } from "../lib/news.ts";
 import type { HistoryPayload, Position, StatePayload } from "../lib/types.ts";
 
 export type RangeKey = "session" | "1d" | "7d" | "30d" | "all";
@@ -57,6 +58,7 @@ export function Home({ state, history, range, onRange, onOpen }: {
               Mercato: <span className="text-fg">{marketMood(state.regime?.name)}</span>
             </div>
           )}
+          <NewsLine state={state} />
 
           <div className="mt-5">
             <EquityChart points={history?.points ?? []} />
@@ -99,6 +101,31 @@ export function Home({ state, history, range, onRange, onOpen }: {
           )}
         </Card>
       </div>
+    </div>
+  );
+}
+
+/**
+ * One line, and only when there is something to say: the filter stopped a
+ * purchase today, or one of the sources it needs is not answering.
+ */
+function NewsLine({ state }: { state: StatePayload | undefined }) {
+  const news = state?.news;
+  if (newsMode(news) !== "enforced") return null;
+  const held = heldToday(news);
+  const down = sourcesDown(news);
+  if (!held.length && !down.length) return null;
+  return (
+    <div className="mt-1 space-y-1 text-[13px] text-dim">
+      {held.length > 0 && (
+        <div>
+          Acquisti sospesi oggi: <span className="text-fg">{held.map((v) => v.symbol).join(", ")}</span>
+          <span className="block text-xs">{reasonIt(held[0].reasons)}</span>
+        </div>
+      )}
+      {down.length > 0 && (
+        <div className="text-warn">Filtro notizie: una fonte non risponde, il bot prosegue senza quella regola.</div>
+      )}
     </div>
   );
 }
