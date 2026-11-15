@@ -152,6 +152,12 @@ def _utc(value: Any) -> pd.Timestamp:
     return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
 
 
+def _refused(exc: Exception) -> bool:
+    """True when a source turned the CALLER away (a bad or missing key): asking again for the next symbol is pointless."""
+    text = str(exc)
+    return "HTTP 401" in text or "HTTP 403" in text or "not set" in text
+
+
 Span = Tuple[pd.Timestamp, pd.Timestamp]
 
 
@@ -727,6 +733,8 @@ class NewsFeed:
                 ok = False
                 self._mark("alpaca_news", f"{symbol}: {exc}")
                 logger.warning("news: Alpaca refresh failed for %s: %s", symbol, exc)
+                if _refused(exc):
+                    break
         if ok:
             self._mark("alpaca_news", None)
         return ok
@@ -858,6 +866,8 @@ class NewsFeed:
                 ok = False
                 self._mark("sec_edgar", f"{symbol}: {exc}")
                 logger.warning("news: SEC refresh failed for %s: %s", symbol, exc)
+                if _refused(exc):
+                    break
         if ok:
             self._mark("sec_edgar", None)
         return ok
@@ -883,6 +893,8 @@ class NewsFeed:
                 ok = False
                 self._mark("finnhub", f"{symbol}: {exc}")
                 logger.warning("news: Finnhub refresh failed for %s: %s", symbol, exc)
+                if _refused(exc):
+                    break
         if ok:
             self._mark("finnhub", None)
         return ok

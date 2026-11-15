@@ -518,3 +518,25 @@ class TestCoverageSpans:
         feed = _feed(tmp_path)
         assert feed.news_spans("AAPL") == [(D("2024-01-01"), D("2024-02-01"))]
         assert feed.news_covered("AAPL", D("2024-01-10"), D("2024-01-11"))
+
+
+class TestRefusedSources:
+    def test_a_rejected_key_is_not_tried_again_for_every_symbol(self, tmp_path):
+        class Rejects:
+            name, configured = "finnhub", True
+            def __init__(self):
+                self.calls = 0
+            def fetch(self, symbol, start, end):
+                self.calls += 1
+                raise SourceUnavailable('https://finnhub.io/api/v1/calendar/earnings: HTTP 401 {"error":"Invalid API key"}')
+        finnhub = Rejects()
+        feed = _feed(tmp_path, finnhub=finnhub)
+        assert feed.refresh_earnings(["AAPL", "MSFT", "AMZN"], "2024-01-01", "2024-02-01") is False
+        assert finnhub.calls == 1
+        assert "401" in feed.status()["finnhub"]["error"]
+
+    def test_a_passing_failure_does_not_stop_the_other_symbols(self, tmp_path):
+        alpaca = FakeAlpaca([_item(1, "2024-01-05 10:00", ("MSFT",))], fail_on={"AAPL"})     # HTTP 500
+        feed = _feed(tmp_path, alpaca)
+        feed.refresh_news(["AAPL", "MSFT"], D("2024-01-03"), D("2024-01-07"))
+        assert [c[0] for c in alpaca.calls] == ["AAPL", "MSFT"]
