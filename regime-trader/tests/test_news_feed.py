@@ -460,3 +460,61 @@ class TestFeedCompanyEvents:
         live = NewsFeed.from_config(cfg, env={"ALPACA_API_KEY": "k", "ALPACA_SECRET_KEY": "s"})
         assert live.alpaca.configured and not live.edgar.configured and not live.finnhub.configured
         assert live.cache_dir == tmp_path / "c"
+
+
+# ── coverage as spans ────────────────────────────────────────────────────────
+
+class TestCoverageSpans:
+    """A study's back-fill and the live loop's last few days are far apart: two spans, no bridge."""
+
+    def test_a_request_far_from_the_cache_starts_a_new_span(self, tmp_path):
+        alpaca = FakeAlpaca([_item(1, "2019-03-05 10:00"), _item(2, "2026-11-12 10:00")])
+        feed = _feed(tmp_path, alpaca)
+        feed.refresh_news(["AAPL"], D("2019-03-01"), D("2019-03-20"))
+        feed.refresh_news(["AAPL"], D("2026-11-10"), D("2026-11-14"))
+        assert feed.news_spans("AAPL") == [(D("2019-03-01"), D("2019-03-20")),
+                                           (D("2026-11-10"), D("2026-11-14"))]
+        # nothing was fetched, and nothing is claimed, for the seven years between
+        assert [(a, b) for _, a, b in alpaca.calls] == [(D("2019-03-01"), D("2019-03-20")),
+                                                        (D("2026-11-10"), D("2026-11-14"))]
+        assert feed.news_covered("AAPL", D("2019-03-04"), D("2019-03-05"))
+        assert feed.news_covered("AAPL", D("2026-11-11"), D("2026-11-12"))
+        assert not feed.news_covered("AAPL", D("2022-01-03"), D("2022-01-04"))
+        assert not feed.news_covered("AAPL", D("2019-03-19"), D("2026-11-11"))      # across the hole
+        assert feed.news_coverage("AAPL") == (D("2026-11-10"), D("2026-11-14"))     # the latest one
+
+    def test_spans_that_come_to_touch_become_one(self, tmp_path):
+        feed = _feed(tmp_path, FakeAlpaca())
+        feed.refresh_news(["AAPL"], D("2024-01-01"), D("2024-01-05"))
+        feed.refresh_news(["AAPL"], D("2024-01-10"), D("2024-01-15"))
+        assert len(feed.news_spans("AAPL")) == 2
+        feed.refresh_news(["AAPL"], D("2024-01-03"), D("2024-01-12"))               # fills the hole
+        assert feed.news_spans("AAPL") == [(D("2024-01-01"), D("2024-01-15"))]
+
+    def test_a_long_back_fill_is_fetched_and_claimed_a_month_at_a_time(self, tmp_path):
+        class Dies(FakeAlpaca):
+            def fetch(self, symbol, start, end):
+                if len(self.calls) == 2:
+                    self.calls.append((symbol, start, end))
+                    raise SourceUnavailable("connection lost")
+                return super().fetch(symbol, start, end)
+        alpaca = Dies()
+        feed = _feed(tmp_path, alpaca)
+        assert feed.refresh_news(["AAPL"], D("2024-01-01"), D("2024-06-01")) is False
+        (since, through), = feed.news_spans("AAPL")
+        assert since == D("2024-01-01") and through == D("2024-03-03")               # two pieces of 31 days
+        assert all((b - a).days <= 31 for _, a, b in alpaca.calls)
+        # the next run picks up where that one stopped
+        alpaca.calls.clear()
+        alpaca.__class__ = FakeAlpaca
+        assert feed.refresh_news(["AAPL"], D("2024-01-01"), D("2024-06-01")) is True
+        assert alpaca.calls[0][1] == D("2024-03-03")
+        assert feed.news_spans("AAPL") == [(D("2024-01-01"), D("2024-06-01"))]
+
+    def test_the_first_cache_layout_is_still_read(self, tmp_path):
+        meta = tmp_path / "news" / "alpaca" / "AAPL.meta.json"
+        meta.parent.mkdir(parents=True)
+        meta.write_text(json.dumps({"since": "2024-01-01T00:00:00+00:00", "through": "2024-02-01T00:00:00+00:00"}))
+        feed = _feed(tmp_path)
+        assert feed.news_spans("AAPL") == [(D("2024-01-01"), D("2024-02-01"))]
+        assert feed.news_covered("AAPL", D("2024-01-10"), D("2024-01-11"))

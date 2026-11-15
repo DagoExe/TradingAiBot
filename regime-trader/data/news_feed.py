@@ -36,7 +36,9 @@ are not, the item simply becomes usable later.
 Cache layout (``data/cache/news/``, git-ignored)
 ------------------------------------------------
     alpaca/<SYM>.jsonl      one headline per line
-    alpaca/<SYM>.meta.json  {"since", "through"}: the span fetched in full
+    alpaca/<SYM>.meta.json  {"spans": [[since, through], …]}: what was fetched
+                            in full — several spans when a back-fill for a
+                            study and the live loop's last few days are apart
     edgar/tickers.json      ticker → CIK
     edgar/<SYM>.json        {"cik", "fetched_at", "filings": [8-K …]}
     finnhub/<SYM>.json      {"fetched_at", "since", "through", "earnings": […]}
@@ -148,6 +150,37 @@ class SourceStatus:
 def _utc(value: Any) -> pd.Timestamp:
     ts = pd.Timestamp(value)
     return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+
+
+Span = Tuple[pd.Timestamp, pd.Timestamp]
+
+
+def _merge_spans(spans: Sequence[Span]) -> List[Span]:
+    """Sorted, with every two spans that touch or overlap made one."""
+    out: List[Span] = []
+    for a, b in sorted(s for s in spans if s[1] >= s[0]):
+        if out and a <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
+
+
+def _missing(start: pd.Timestamp, end: pd.Timestamp, spans: Sequence[Span]) -> List[Span]:
+    """The parts of ``[start, end]`` that none of ``spans`` covers, oldest first."""
+    out: List[Span] = []
+    cursor = start
+    for a, b in _merge_spans(spans):
+        if b <= cursor:
+            continue
+        if a >= end:
+            break
+        if a > cursor:
+            out.append((cursor, a))
+        cursor = max(cursor, b)
+    if cursor < end:
+        out.append((cursor, end))
+    return out
 
 
 def _now() -> pd.Timestamp:
@@ -637,17 +670,28 @@ class NewsFeed:
         hi = df["available_at"].searchsorted(_utc(end), side="left")
         return df.iloc[lo:hi]
 
+    def news_spans(self, symbol: str) -> List[Tuple[pd.Timestamp, pd.Timestamp]]:
+        """
+        The spans of ``symbol``'s headlines the cache holds in full, oldest
+        first and never touching: a back-fill of 2018-2023 for a study and
+        the last few days the live loop keeps are two spans, with nothing
+        claimed for the years between.
+        """
+        meta = self._read_json(self._path("alpaca", f"{str(symbol).upper()}.meta.json")) or {}
+        raw  = meta.get("spans")
+        if raw is None and meta.get("since") and meta.get("through"):
+            raw = [[meta["since"], meta["through"]]]             # the first layout: one span
+        return _merge_spans([(_utc(a), _utc(b)) for a, b in raw or []])
+
     def news_coverage(self, symbol: str) -> Optional[Tuple[pd.Timestamp, pd.Timestamp]]:
-        """The span of ``symbol``'s headlines the cache holds in full, or None."""
-        meta = self._read_json(self._path("alpaca", f"{str(symbol).upper()}.meta.json"))
-        if not meta or not meta.get("since") or not meta.get("through"):
-            return None
-        return _utc(meta["since"]), _utc(meta["through"])
+        """The most recent span of ``symbol``'s headlines held in full, or None."""
+        spans = self.news_spans(symbol)
+        return spans[-1] if spans else None
 
     def news_covered(self, symbol: str, start: Any, end: Any) -> bool:
         """True when every headline of ``[start, end)`` is known to be in the cache."""
-        span = self.news_coverage(symbol)
-        return span is not None and span[0] <= _utc(start) and _utc(end) <= span[1]
+        start, end = _utc(start), _utc(end)
+        return any(a <= start and end <= b for a, b in self.news_spans(symbol))
 
     # ── news: refreshing ─────────────────────────────────────────────────────
 
@@ -655,7 +699,9 @@ class NewsFeed:
         """
         Bring the headline cache of every symbol to cover ``[start, end]``
         (never the last quarter of an hour, which the free plan refuses).
-        Only the missing ends are fetched.  Returns True when all succeeded.
+        Only what no cached span covers is fetched, a month at a time, and
+        the coverage is written after each piece — an interrupted back-fill
+        claims exactly what it got.  Returns True when all succeeded.
         """
         if self.alpaca is None or not self.alpaca.configured:
             self._mark("alpaca_news", "not configured")
@@ -665,31 +711,18 @@ class NewsFeed:
         ok = True
         for symbol in (str(s).upper() for s in symbols):
             try:
-                span = self.news_coverage(symbol)
-                # (from, to, walk forward?) — a gap before the cached span is
-                # walked backwards from it, so what the meta file claims is
-                # always one unbroken span, whenever the run is interrupted.
-                if span is None:
-                    since = through = start
-                    gaps  = [(start, end, True)]
-                else:
-                    since, through = span
-                    gaps = [(start, since, False)] if start < since else []
-                    if end > through:
-                        gaps.append((through, end, True))
-                for a, b, forward in gaps:
+                spans = self.news_spans(symbol)
+                for a, b in _missing(start, end, spans):
                     while a < b:
-                        lo, hi = (a, min(a + step, b)) if forward else (max(b - step, a), b)
-                        items  = self.alpaca.fetch(symbol, lo, hi)
+                        hi    = min(a + step, b)
+                        items = self.alpaca.fetch(symbol, a, hi)
                         self._append_news(symbol, items)
-                        if forward:
-                            a = through = hi
-                        else:
-                            b = since = lo
-                        self._write_json(self._path("alpaca", f"{symbol}.meta.json"),
-                                         {"since": since.isoformat(), "through": through.isoformat()})
-                        logger.info("news: %s %s → %s: %d headline(s)", symbol, lo.date(),
+                        spans = _merge_spans(spans + [(a, hi)])
+                        self._write_json(self._path("alpaca", f"{symbol}.meta.json"), {
+                            "spans": [[x.isoformat(), y.isoformat()] for x, y in spans]})
+                        logger.info("news: %s %s → %s: %d headline(s)", symbol, a.date(),
                                     hi.date(), len(items))
+                        a = hi
             except Exception as exc:        # never let one symbol, or one source, take the rest down
                 ok = False
                 self._mark("alpaca_news", f"{symbol}: {exc}")

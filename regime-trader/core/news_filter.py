@@ -205,6 +205,26 @@ class EntryFilter:
             return None
         return cls(settings, feed or NewsFeed.from_config(config, offline=offline))
 
+    def sources_needed(self, symbols: Iterable[str]) -> set:
+        """
+        The sources (names as in ``NewsFeed.status()``, plus ``news_sentiment``)
+        the rules switched on need for ``symbols`` — what is worth an alert
+        when it is down, as opposed to a source nobody is using.
+        """
+        s, need = self.settings, set()
+        companies = [x for x in symbols if not self.feed.is_fund(x)]
+        if s.calendar_enabled:
+            if any(s.windows[k].active for k in MACRO_KINDS if k in s.windows):
+                need.add("calendar_file")
+            earnings = s.windows.get("earnings", Window())
+            if companies and (earnings.active or s.sec_8k_after > 0):
+                need.add("sec_edgar")
+            if companies and earnings.before > 0:
+                need.add("finnhub")
+        if s.sentiment_enabled:
+            need |= {"alpaca_news", "news_sentiment"}
+        return need
+
     # ── scheduled events on the session grid ─────────────────────────────────
 
     @staticmethod
