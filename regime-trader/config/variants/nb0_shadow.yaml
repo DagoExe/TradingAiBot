@@ -1,0 +1,25 @@
+# News-filter study (docs/reports/risk_and_news.md) — the REFERENCE: the bot
+# as it trades today (e_per_symbol) with the filter WATCHING only.  Every rule
+# is on at the values fixed for the study, nothing is enforced: the run is
+# e_per_symbol bar for bar, plus the log of what the filter would have stopped.
+extends: e_per_symbol.yaml
+news:
+  enabled: true
+  enforce: false
+  action: block
+  calendar:
+    enabled: true
+    fomc:     {before: 1, after: 0}
+    cpi:      {before: 1, after: 0}
+    nfp:      {before: 1, after: 0}
+    earnings: {before: 1, after: 1}
+    sec_8k:
+      after: 2
+      items: ["1.03", "2.04", "2.05", "2.06", "3.01", "4.01", "4.02"]
+  sentiment:
+    enabled: true
+    model: finbert
+    lookback_hours: 24
+    min_items: 3
+    max_symbols: 3
+    threshold: -0.30

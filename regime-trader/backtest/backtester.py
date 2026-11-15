@@ -69,6 +69,15 @@ whose stop the open has already crossed is skipped, as live skips it.
 HMM is trained on the PRIMARY symbol (symbols[0] or configurable).
 The regime signal is applied uniformly to all symbols.
 
+News / event filter
+-------------------
+With ``news.enabled`` the per-symbol sizing asks ``core.news_filter`` about
+every signal before it is validated — the call the live session planner makes
+— reading the disk cache only (``data/cache/news/``; fill it with
+``tools/news_cache.py``).  ``news.enforce: false`` only logs what the filter
+would have stopped (``BacktestResult.metadata["filter_log"]``): the run is
+then the unfiltered one, bar for bar.  Pooled sizing never sees the filter.
+
 Null regime sources
 -------------------
 ``hmm.regime_source: constant | shuffled`` replace the regime with a null
@@ -99,6 +108,7 @@ from backtest.regime_nulls import (
     shuffled_steps,
 )
 from core.hmm_engine import HMMEngine, build_regime_engine
+from core.news_filter import EntryFilter, entry_blocked
 from core.regime_strategies import (
     Direction,
     StopPolicy,
@@ -316,6 +326,14 @@ class Backtester:
         # A no-margin profile (risk.max_leverage 1.0) can only spend its cash;
         # a margin one has Reg-T's 2× overnight buying power.
         self._bp_mult = 2.0 if float(self._risk_cfg.get("max_leverage", 1.25)) > 1.0 else 1.0
+        # News / event filter (news.*): the live planner's own EntryFilter,
+        # over the disk cache.  None while news.enabled is false.  It acts
+        # through RiskManager.validate_signal, so only per-symbol sizing has it.
+        self._entry_filter = EntryFilter.from_config(config)
+        self._filter_log: list[dict] = []
+        if self._entry_filter is not None and self._bt_config.sizing != "per_symbol":
+            logger.warning("news.enabled needs backtest.sizing: per_symbol — the filter is ignored")
+            self._entry_filter = None
 
         # Same switch the live executor reads: fractional lots to 3 dp, else whole shares.
         self._fractional = bool(config.get("broker", {}).get("fractional_shares", False))
@@ -433,6 +451,7 @@ class Backtester:
         self._halt_left   = 0
         self._events      = []
         self._fills       = []
+        self._filter_log  = []
 
         for fi in fold_indices:
             if verbose:
@@ -499,6 +518,7 @@ class Backtester:
                 "simulate_circuit_breaker": self._bt_config.simulate_circuit_breaker,
                 "events": pd.DataFrame(self._events),
                 "fills":  pd.DataFrame(self._fills),
+                "filter_log": pd.DataFrame(self._filter_log),
                 "exposure": exposure,
                 "regimes":  regime_detail,
                 "regime_source": self._regime_source,
@@ -1075,9 +1095,14 @@ class Backtester:
                         entry_time=ts, sector=self._sectors.get(s))
             for s, q in state.positions.items() if q > 1e-9
         }
+        if self._entry_filter is not None and self._sizing == "per_symbol":
+            # Decided on this bar's close for the next session — what the
+            # live planner asks at that session's first poll.
+            self._filter_log.extend(self._entry_filter.annotate(signals, ts, held=list(book)))
         wanted  = [sg.symbol for sg in signals
                    if sg.direction == Direction.LONG and float(sg.position_size_pct or 0) > 0
-                   and not (sg.symbol in blocked and sg.symbol not in book)]
+                   and not (sg.symbol in blocked and sg.symbol not in book)
+                   and not (entry_blocked(sg) and sg.symbol not in book)]
         planned, _ = plan_slots(wanted, list(book), hist, rm.correlation_reject)
 
         gross = sum(p.current_value for p in book.values())

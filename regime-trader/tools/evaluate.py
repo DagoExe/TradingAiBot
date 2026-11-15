@@ -625,6 +625,129 @@ def print_budget(table: pd.DataFrame, budget: float) -> None:
     print(f"\n  chosen: {pick if pick else 'none — no variant stays within the budget'}")
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# What the news filter would have stopped
+# ─────────────────────────────────────────────────────────────────────────────
+
+FILTER_TAGS = ("FOMC", "CPI", "NFP", "earnings", "8-K", "sentiment")
+
+
+def _ny_day(stamps) -> pd.Series:
+    """
+    Fill timestamps (as saved in fills.csv) → their New York date, as
+    ``YYYY-MM-DD`` strings.  Stamps without a zone are taken as dates already.
+    """
+    ts = pd.to_datetime(pd.Series(list(stamps)).astype(str), format="ISO8601")
+    if getattr(ts.dt, "tz", None) is not None:
+        ts = ts.dt.tz_convert("America/New_York")
+    return ts.dt.strftime("%Y-%m-%d")
+
+
+def round_trips(fills: pd.DataFrame) -> pd.DataFrame:
+    """
+    The positions a run opened and closed, one row each, from its fills in
+    the order they happened: ``symbol``, ``entry`` and ``exit`` (New York
+    dates), ``exit_kind`` (the fill that closed it: stop / breaker / order),
+    ``pnl`` (everything received over everything paid, minus one; adds and
+    partial sales included, fees taken off).  A position still open at the
+    end has no exit and no P&L.
+    """
+    cols = ["symbol", "entry", "exit", "exit_kind", "pnl"]
+    if fills is None or not len(fills):
+        return pd.DataFrame(columns=cols)
+    fills = fills.assign(day=_ny_day(fills["timestamp"]).to_numpy())
+    rows = []
+    for symbol, g in fills.groupby("symbol", sort=False):
+        qty, paid, got, entry = 0.0, 0.0, 0.0, None
+        for f in g.itertuples():
+            if f.side == "buy":
+                if qty <= 1e-9:
+                    entry, paid, got, qty = f.day, 0.0, 0.0, 0.0
+                qty  += f.qty
+                paid += f.notional
+            elif entry is not None:
+                qty -= f.qty
+                got += f.notional - getattr(f, "fee", 0.0)
+                if qty <= 1e-9:
+                    rows.append({"symbol": symbol, "entry": entry, "exit": f.day, "exit_kind": f.kind,
+                                 "pnl": got / paid - 1.0 if paid > 0 else float("nan")})
+                    entry, qty = None, 0.0
+        if entry is not None:
+            rows.append({"symbol": symbol, "entry": entry, "exit": None, "exit_kind": "open",
+                         "pnl": float("nan")})
+    return pd.DataFrame(rows, columns=cols)
+
+
+def blocked_trades(fills: pd.DataFrame, log: pd.DataFrame) -> pd.DataFrame:
+    """
+    The round trips of an UNFILTERED run (the filter in shadow mode) that
+    began on an entry the filter would have refused: the trips of
+    :func:`round_trips` joined to the log rows that say "block" or "scale"
+    for a symbol not held, on the symbol and the session the entry was made
+    in.  ``reasons`` and one boolean column per tag in :data:`FILTER_TAGS`
+    say why.  Verdicts with no entry behind them — the bot was not going to
+    buy anyway — are not in the result.
+    """
+    trips = round_trips(fills)
+    if log is None or not len(log) or not len(trips):
+        return trips.assign(reasons=pd.Series(dtype=str)).iloc[0:0]
+    hits = log[log["action"].isin(["block", "scale"]) & ~log["held"].astype(bool)]
+    hits = hits[["symbol", "exec_session", "reasons"]].drop_duplicates(["symbol", "exec_session"])
+    out  = trips.merge(hits, left_on=["symbol", "entry"], right_on=["symbol", "exec_session"])
+    for tag in FILTER_TAGS:
+        out[tag] = out["reasons"].str.contains(tag, regex=False)
+    return out.drop(columns=["exec_session"])
+
+
+def _trip_stats(trips: pd.DataFrame) -> dict:
+    done = trips.dropna(subset=["pnl"])
+    return {"n": len(trips), "closed": len(done),
+            "win": float((done["pnl"] > 0).mean()) if len(done) else float("nan"),
+            "mean": float(done["pnl"].mean()) if len(done) else float("nan"),
+            "median": float(done["pnl"].median()) if len(done) else float("nan"),
+            "stopped": float((done["exit_kind"] == "stop").mean()) if len(done) else float("nan")}
+
+
+def print_blocked(fills: pd.DataFrame, log: pd.DataFrame, shadow: str) -> None:
+    """
+    What would have become of the entries the filter refuses, read off the
+    run in which it only watched (``shadow``): if they mostly ended well, the
+    filter is throwing away good trades.
+    """
+    f = fills[(fills["variant"] == shadow) & (fills["mode"] == "full")]
+    l = log[(log["variant"] == shadow) & (log["mode"] == "full")] if len(log) else log
+    print(f"\n── Entries the filter would have refused, in the unfiltered run ({shadow}; a trade = a position "
+          f"from its first buy to flat; P&L on what it paid, costs included) ──")
+    print(f"{'window':<8}{'what':<26}{'entries':>8}{'closed':>8}{'in profit':>11}{'mean P&L':>10}"
+          f"{'median':>9}{'stopped out':>13}")
+
+    def line(win, what, s):
+        pct = lambda x: "   n/a" if x != x else f"{x * 100:+.2f}%"
+        share = lambda x: "  n/a" if x != x else f"{x * 100:.0f}%"
+        print(f"{win:<8}{what:<26}{s['n']:>8}{s['closed']:>8}{share(s['win']):>11}{pct(s['mean']):>10}"
+              f"{pct(s['median']):>9}{share(s['stopped']):>13}")
+
+    pooled_all, pooled_hit = [], []
+    for win in sorted(f["window"].unique()):
+        fw, lw = f[f["window"] == win], (l[l["window"] == win] if len(l) else l)
+        every, hit = round_trips(fw), blocked_trades(fw, lw)
+        pooled_all.append(every)
+        pooled_hit.append(hit)
+        verdicts = lw[lw["action"].isin(["block", "scale"])] if len(lw) else lw
+        line(win, "every entry", _trip_stats(every))
+        line(win, "refused by the filter", _trip_stats(hit))
+        for tag in FILTER_TAGS:
+            if len(hit) and hit[tag].any():
+                line(win, f"  … for {tag}", _trip_stats(hit[hit[tag]]))
+        n_new  = int((~verdicts["held"].astype(bool)).sum()) if len(verdicts) else 0
+        n_held = int(verdicts["held"].astype(bool).sum()) if len(verdicts) else 0
+        print(f"{'':<8}verdicts: {len(verdicts)} ({n_new} on a symbol not held, of which {len(hit)} had an "
+              f"entry behind them; {n_held} on a held symbol = adds refused)")
+    if len(pooled_all) > 1:
+        line("all", "every entry", _trip_stats(pd.concat(pooled_all)))
+        line("all", "refused by the filter", _trip_stats(pd.concat(pooled_hit)))
+
+
 def _percentile(value: float, null: np.ndarray) -> float:
     """Share of the null strictly below ``value`` (ties count half), in %."""
     null = np.asarray(null, dtype=float)
@@ -935,6 +1058,9 @@ def main() -> None:
                         "broker.symbols over the windows' dates.")
     p.add_argument("--risk-table", action="store_true",
                    help="Print the risk-profile table (return, beta to SPY, drawdown and recovery, costs).")
+    p.add_argument("--blocked", metavar="VARIANT", default=None,
+                   help="With --report: what became of the entries the news filter refuses, read off the "
+                        "run of VARIANT (the filter in shadow mode, news.enforce: false).")
     p.add_argument("--budget", type=float, default=None, metavar="X",
                    help="With --report: admit the variants whose max drawdown stays within X (e.g. 0.30) "
                         "in every selection window and stress scenario; pick the highest beta to SPY.")
@@ -952,6 +1078,12 @@ def main() -> None:
         for d in args.report:
             if (Path(d) / "universes.json").exists():
                 universes.update(json.loads((Path(d) / "universes.json").read_text()))
+        if args.blocked:
+            fills, flog = read("fills.csv"), read("filter_log.csv")
+            if fills is None:
+                p.error("--blocked needs fills.csv (a run made with this version of the evaluator)")
+            print_blocked(fills, flog if flog is not None else pd.DataFrame(), args.blocked)
+            return
         if args.compare or args.forward:
             roles = [w for w in WINDOWS if args.windows in ("all", WINDOWS[w]["role"])] \
                 if args.windows in ("all", "select", "validate") else args.windows.split(",")

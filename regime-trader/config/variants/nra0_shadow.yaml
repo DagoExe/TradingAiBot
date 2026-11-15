@@ -1,0 +1,24 @@
+# News-filter study on the riskier profile chosen in part A (ra6_lev2: SPY,
+# SSO, QLD) — the REFERENCE: the filter watching only.  All three symbols are
+# funds: no earnings, no filings; what is left is FOMC / CPI / payrolls and
+# SPY's own headlines (SSO and QLD have none).
+extends: ra6_lev2.yaml
+news:
+  enabled: true
+  enforce: false
+  action: block
+  calendar:
+    enabled: true
+    fomc:     {before: 1, after: 0}
+    cpi:      {before: 1, after: 0}
+    nfp:      {before: 1, after: 0}
+    earnings: {before: 1, after: 1}
+    sec_8k:
+      after: 2
+  sentiment:
+    enabled: true
+    model: finbert
+    lookback_hours: 24
+    min_items: 3
+    max_symbols: 3
+    threshold: -0.30

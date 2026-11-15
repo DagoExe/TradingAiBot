@@ -28,6 +28,10 @@ Validation pipeline (in strict order):
                                slot gets cap / slots of the gross exposure
   6d. Trend filter          →  (strategy.trend_filter) below its SMA200 a
                                symbol is scaled down, or may not be added to
+  6e. News / event filter   →  (news.*, decided by core/news_filter.py and
+                               carried in the signal's metadata) an entry or
+                               add is scaled down, or (7c) refused; it never
+                               makes an order sell
   7. Reduction test         →  target < value held  →  skip steps 8-13
   8. Daily trade count      →  hard cap from settings.yaml
   9. Halt lock file / circuit-breaker level  →  HALT = rejection
@@ -148,6 +152,7 @@ class RejectionReason(str, Enum):
     BID_ASK_TOO_WIDE         = "BID_ASK_TOO_WIDE"
     HALT_LOCK_FILE           = "HALT_LOCK_FILE"
     TREND_FILTER             = "TREND_FILTER"
+    NEWS_FILTER              = "NEWS_FILTER"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1021,6 +1026,19 @@ class RiskManager:
             )
             size_pct *= self._below_sma200_mult
 
+        # ── Step 6e: News / event filter (scale) ─────────────────────────────
+        # The verdict is core/news_filter.py's, written into the metadata by
+        # the session planner (live) and the per-symbol back-test alike.
+        news        = (signal.metadata or {}).get("news_filter") or {}
+        news_action = str(news.get("action", "allow")).lower()
+        news_reason = str(news.get("reason", "") or "news / event filter")
+        if news_action == "scale":
+            size_pct, news_mods = self._apply_news_scale(
+                signal, portfolio_state, size_pct, leverage,
+                float(news.get("mult", 1.0)), news_reason,
+            )
+            modifications.extend(news_mods)
+
         # ── Step 7: Does this order ADD risk, or shed it? ────────────────────
         size_pct, is_reduction, reduce_mods = self._classify_reduction(
             signal, portfolio_state, size_pct, leverage
@@ -1046,6 +1064,16 @@ class RiskManager:
                     signal,
                     RejectionReason.TREND_FILTER,
                     f"{signal.symbol} is below its 200-day SMA — no new entry or add",
+                )
+
+            # ── Step 7c: News / event filter (block) — no entry, no add ──────
+            # Below the reduction test on purpose, like every entry gate: an
+            # order that sells is never held up by the news.
+            if news_action == "block":
+                return self._reject(
+                    signal,
+                    RejectionReason.NEWS_FILTER,
+                    f"{signal.symbol}: {news_reason} — no new entry or add this session",
                 )
 
             # ── Step 8: Daily trade count ─────────────────────────────────────
@@ -1604,6 +1632,38 @@ class RiskManager:
             f"Exposure share: size {size_pct:.2%} → {capped:.2%} "
             f"(1/{portfolio_state.planned_slots} of the {self.exposure_cap(signal):.0%} cap)"
         ]
+
+    @staticmethod
+    def _apply_news_scale(
+        signal:          "Signal",
+        portfolio_state: PortfolioState,
+        size_pct:        float,
+        leverage:        float,
+        mult:            float,
+        reason:          str,
+    ) -> Tuple[float, List[str]]:
+        """
+        ``news.action: scale`` — take an entry or an add at ``mult`` of its size.
+
+        The filter may shrink what is BOUGHT, never make the order sell: on
+        a position already held the scaled target is not allowed below what
+        is held (unless the unscaled target already was — that is a
+        reduction the sizing asked for, and it is left exactly as it is).
+        """
+        mult = min(1.0, max(0.0, mult))
+        if mult >= 1.0 or size_pct <= 0:
+            return size_pct, []
+        equity = portfolio_state.equity
+        held   = portfolio_state.positions.get(signal.symbol)
+        held_value = float(held.current_value) if held is not None and held.shares > 0 else 0.0
+        floor  = (
+            min(size_pct, held_value / (equity * leverage))
+            if equity > 0 and leverage > 0 else 0.0
+        )
+        scaled = max(size_pct * mult, floor)
+        if scaled >= size_pct:
+            return size_pct, []
+        return scaled, [f"News filter: size {size_pct:.2%} → {scaled:.2%} ({reason})"]
 
     def _classify_reduction(
         self,
