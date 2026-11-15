@@ -1,0 +1,6 @@
+# Risk-profile study, rung 6: rung 3 with two slots in 2x funds — SSO
+# (S&P 500) and QLD (Nasdaq-100).  The account itself stays unleveraged.
+extends: ra3_caps_high.yaml
+broker:
+  symbols: [SPY, SSO, QLD]
+  leverage_factors: {SSO: 2.0, QLD: 2.0}

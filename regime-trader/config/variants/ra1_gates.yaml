@@ -1,0 +1,10 @@
+# Risk-profile study, rung 1: open the two gates that keep a book of index
+# ETFs near-empty (the correlation check refuses QQQ on 84% of days once SPY
+# is held; the sector cap puts SPY and QQQ in one 30% bucket) and let one
+# position take a third of the book.  Exposure caps as today.
+extends: r0_small.yaml
+risk:
+  correlation_reject: 1.01      # a correlation never exceeds 1: the check is off
+  correlation_reduce: 1.01
+  max_sector_exposure: 1.0
+  max_single_position: 0.33

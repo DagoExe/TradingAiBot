@@ -149,6 +149,10 @@ class BacktestConfig:
     # "pooled": one total allocation split equally across the symbols.
     # "per_symbol": every symbol sized and traded through the live risk rules.
     sizing:                   str  = "pooled"
+    # Flat fee charged on every SELL fill, in account currency.  0 = off.
+    # Alpaca takes no commission but passes the regulatory fees on, rounded
+    # up to the cent: nothing on a 100k book, a visible drag on a 200 one.
+    sell_fee_usd:             float = 0.0
 
 
 @dataclass
@@ -291,6 +295,7 @@ class Backtester:
             simulate_circuit_breaker = bool(raw_cfg.get("simulate_circuit_breaker", False)),
             halt_all_resume_bars     = int(raw_cfg.get("halt_all_resume_bars", 21)),
             sizing                   = str(raw_cfg.get("sizing", "pooled")).lower(),
+            sell_fee_usd             = max(0.0, float(raw_cfg.get("sell_fee_usd", 0.0) or 0.0)),
         )
         if self._bt_config.sizing not in ("pooled", "per_symbol"):
             raise ValueError(
@@ -304,6 +309,13 @@ class Backtester:
         self._peak_equity: float = self._bt_config.initial_capital
         self._halt_left:   int   = 0          # bars a HALT_ALL still has to run (spans folds)
         self._events: list[dict] = []
+        # Every simulated fill (BacktestResult.metadata["fills"]): what the
+        # run traded, what it paid in slippage and fees, and which fills
+        # opened a position — the raw material for cost and turnover figures.
+        self._fills:  list[dict] = []
+        # A no-margin profile (risk.max_leverage 1.0) can only spend its cash;
+        # a margin one has Reg-T's 2× overnight buying power.
+        self._bp_mult = 2.0 if float(self._risk_cfg.get("max_leverage", 1.25)) > 1.0 else 1.0
 
         # Same switch the live executor reads: fractional lots to 3 dp, else whole shares.
         self._fractional = bool(config.get("broker", {}).get("fractional_shares", False))
@@ -420,6 +432,7 @@ class Backtester:
         self._peak_equity = current_nav
         self._halt_left   = 0
         self._events      = []
+        self._fills       = []
 
         for fi in fold_indices:
             if verbose:
@@ -485,6 +498,7 @@ class Backtester:
                 "simulate_stops":           self._bt_config.simulate_stops,
                 "simulate_circuit_breaker": self._bt_config.simulate_circuit_breaker,
                 "events": pd.DataFrame(self._events),
+                "fills":  pd.DataFrame(self._fills),
                 "exposure": exposure,
                 "regimes":  regime_detail,
                 "regime_source": self._regime_source,
@@ -1064,11 +1078,12 @@ class Backtester:
         wanted  = [sg.symbol for sg in signals
                    if sg.direction == Direction.LONG and float(sg.position_size_pct or 0) > 0
                    and not (sg.symbol in blocked and sg.symbol not in book)]
-        planned, _ = plan_slots(wanted, list(book), hist)
+        planned, _ = plan_slots(wanted, list(book), hist, rm.correlation_reject)
 
         gross = sum(p.current_value for p in book.values())
         port  = PortfolioState(
-            equity=equity, cash=state.cash, buying_power=max(0.0, 2.0 * equity - gross),
+            equity=equity, cash=state.cash,
+            buying_power=max(0.0, self._bp_mult * equity - gross),
             positions=book, daily_pnl=0.0, weekly_pnl=0.0, peak_equity=state.peak_equity,
             daily_open_equity=equity, weekly_open_equity=equity, drawdown_from_peak=0.0,
             circuit_breaker_status=cb_level, flicker_rate=flicker, daily_trades_count=0,
@@ -1104,7 +1119,7 @@ class Backtester:
                 else:
                     book.pop(sym, None)
                 gross = sum(p.current_value for p in book.values())
-                port.buying_power = max(0.0, 2.0 * equity - gross)
+                port.buying_power = max(0.0, self._bp_mult * equity - gross)
         finally:
             rm_log.setLevel(prev_level)
 
@@ -1136,6 +1151,7 @@ class Backtester:
             fill = price * (1.0 + slip) if delta > 0 else price * (1.0 - slip)
             state.cash -= delta * fill
             state.positions[sym] = target
+            state.cash -= self._fill(ts, sym, delta, price, fill, "order", held)
             total += abs(delta * fill)
             alloc += frac
             n     += 1
@@ -1165,6 +1181,7 @@ class Backtester:
             state.cash -= shares * fill
             old = state.positions[sym]
             state.positions[sym] = old + shares
+            self._fill(ts, sym, shares, price, fill, "reentry", old)
             total_cost += shares * fill
             n += 1
             self._track_entry(state, sym, old, old + shares, fill, stop)
@@ -1330,6 +1347,7 @@ class Backtester:
             px    = fill * (1.0 - slip)
             entry = state.entry_prices.get(sym, float("nan"))
             state.cash += qty * px
+            state.cash -= self._fill(ts, sym, -qty, fill, px, "stop", qty)
             state.positions[sym] = 0.0
             state.entry_prices.pop(sym, None)
             state.stops.pop(sym, None)
@@ -1357,7 +1375,15 @@ class Backtester:
         """Close every position at ``exit_equity`` (slippage on the shares sold). Returns the new equity."""
         slip   = self._bt_config.slippage_pct
         market = sum(state.positions[s] * closes[s] for s in self.symbols)
-        state.cash = exit_equity - market * slip
+        # Each name leaves at its share of what the book fetches at the exit.
+        scale  = (exit_equity - state.cash) / market if market > 0 else 1.0
+        fees   = 0.0
+        for s in self.symbols:
+            qty = state.positions[s]
+            if qty > 1e-9:
+                ref   = closes[s] * scale
+                fees += self._fill(ts, s, -qty, ref, ref - closes[s] * slip, "breaker", qty)
+        state.cash = exit_equity - market * slip - fees
         for s in self.symbols:
             state.positions[s] = 0.0
         for book in (state.entry_prices, state.stops, state.pending_stops, state.reentry,
@@ -1373,6 +1399,34 @@ class Backtester:
             "pnl_pct": float("nan"), "gap": False,
         })
         return state.cash
+
+    def _fill(
+        self,
+        ts:    pd.Timestamp,
+        sym:   str,
+        delta: float,
+        ref:   float,
+        price: float,
+        kind:  str,
+        held:  float,
+    ) -> float:
+        """
+        Log one simulated fill and return the fee it costs (the caller takes
+        it out of the cash).
+
+        ``delta`` is the signed share change (a buy is positive), ``ref`` the
+        price before slippage and ``price`` the one paid or received, ``held``
+        the shares before the fill.  The fee is ``backtest.sell_fee_usd`` on a
+        sell, nothing on a buy.
+        """
+        fee = self._bt_config.sell_fee_usd if delta < 0 else 0.0
+        self._fills.append({
+            "timestamp": ts, "symbol": sym, "side": "buy" if delta > 0 else "sell",
+            "qty": abs(delta), "price": price, "notional": abs(delta) * price,
+            "slippage": abs(delta) * abs(price - ref), "fee": fee, "kind": kind,
+            "opens": bool(delta > 0 and held <= 1e-9),
+        })
+        return fee
 
     def _shares_for(self, value: float, price: float) -> float:
         """Shares that ``value`` buys at ``price``: 3 dp when fractional, else truncated."""
@@ -1448,6 +1502,8 @@ class Backtester:
             state.cash           -= cost
             old_shares            = state.positions[sym]
             state.positions[sym]  = target_shares
+            state.cash           -= self._fill(timestamp, sym, delta_shares, price, fill_price,
+                                               "rebalance", old_shares)
             total_cost           += abs(cost)
             n_traded             += 1
             if self._bt_config.simulate_stops:

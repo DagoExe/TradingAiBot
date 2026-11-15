@@ -1940,7 +1940,7 @@ class LiveTrader:
         (an entry that never fills), the cap still never divides by fewer
         slots than are held.
         """
-        from core.risk_manager import plan_slots
+        from core.risk_manager import CORRELATION_REJECT, plan_slots
 
         wanted: List[str] = []
         for sym in self.symbols:
@@ -1978,7 +1978,12 @@ class LiveTrader:
             )
         price_hist = self._build_price_history()
         book = [s for s, v in self.position_tracker.get_notionals().items() if abs(v) > 0]
-        slots, refused = plan_slots(wanted, book, price_hist)
+        # The risk manager's own threshold (risk.correlation_reject), so the
+        # plan leaves out exactly the names the check will turn away.
+        reject = getattr(getattr(self, "risk_manager", None), "correlation_reject", None)
+        if not isinstance(reject, (int, float)):
+            reject = CORRELATION_REJECT
+        slots, refused = plan_slots(wanted, book, price_hist, float(reject))
         for sym, corr, other in refused:
             logger.info(
                 "Session %s plan: %s left out — correlation %.2f with %s "

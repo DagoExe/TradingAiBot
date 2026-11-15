@@ -764,9 +764,13 @@ class StressTester:
         bars:      pd.DataFrame,
         scenario:  StressScenario,
         start_bar: int,
+        leverage:  float = 1.0,
     ) -> pd.DataFrame:
         """
         Modify ``bars`` by scaling OHLC prices according to scenario parameters.
+
+        ``leverage`` (default 1.0: the series as it is) is for a daily-reset
+        leveraged fund such as a 2× ETF — see :meth:`_leverage_overlay`.
 
         Crash path:
           • Drawdown phase: prices fall linearly from 0 % to ``peak_to_trough``
@@ -845,7 +849,39 @@ class StressTester:
                             float(bars.iloc[bar_i][vol_col]) * vmult
                         )
 
+        if leverage != 1.0:
+            stressed = self._leverage_overlay(bars, stressed, ohlc_cols, float(leverage))
         return stressed
+
+    @staticmethod
+    def _leverage_overlay(
+        bars:      pd.DataFrame,
+        stressed:  pd.DataFrame,
+        ohlc_cols: List[str],
+        leverage:  float,
+    ) -> pd.DataFrame:
+        """
+        The scenario as a daily-reset leveraged fund lives it.
+
+        ``stressed / bars`` is the overlay the scenario laid on the series,
+        one multiplier per bar.  A fund that resets its leverage every day
+        earns ``leverage`` times the overlay's DAILY change, compounded —
+        not ``leverage`` times its level: a path that halves the index
+        quarters a 2× fund, and a −10 % bar handed back the next day still
+        leaves it 2 % lower.  The bars passed in are the fund's own prices,
+        so the decay it really had over the span is already in them.
+        """
+        if not ohlc_cols:
+            return stressed
+        ref  = "close" if "close" in ohlc_cols else ohlc_cols[0]
+        base = bars[ref].astype(float).replace(0.0, np.nan)
+        mult = (stressed[ref].astype(float) / base).fillna(1.0)
+        step = mult / mult.shift(1).fillna(1.0)              # the overlay's daily change
+        lev  = (1.0 + leverage * (step - 1.0)).clip(lower=0.01).cumprod()
+        out  = stressed.copy()
+        for col in ohlc_cols:
+            out[col] = bars[col].astype(float) * lev
+        return out
 
     def _inject_overnight_gap(
         self,

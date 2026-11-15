@@ -42,6 +42,15 @@ broker:
     AMZN:  "Consumer Discretionary"
     TSLA:  "Consumer Discretionary"
 
+  # symbol → daily-reset multiple of a leveraged fund, e.g. {SSO: 2.0}.
+  # Empty = no leveraged fund in the universe (the default).  Read only by
+  # the stress scenarios of `tools/evaluate.py --universe config`: a crash
+  # laid on the index hits a 2× fund at twice the DAILY move, compounded (a
+  # path that halves the index quarters it).  Sizing and the exposure caps
+  # stay in NAV terms whatever this says — a third of the book in a 2× fund
+  # is two thirds of a book of market risk.
+  leverage_factors: {}
+
 # ── HMM Regime Detection ─────────────────────────────────────────────────────
 hmm:
   # List of candidate hidden-state counts; best model selected via BIC/AIC
@@ -257,6 +266,22 @@ risk:
   # Maximum allocation to any single symbol as a fraction of NAV
   max_single_position: 0.15
 
+  # Maximum share of NAV in one sector bucket (broker.sectors above).  Was a
+  # constant in the code; 0.30 is that constant.
+  max_sector_exposure: 0.30
+
+  # 60-day return correlation with a name already held: above
+  # correlation_reject a new entry is refused, above correlation_reduce it is
+  # taken at half size.  Were constants in the code; these are their values.
+  # On a book of index ETFs both are met almost every day (SPY and QQQ run at
+  # 0.93; with SPY held, QQQ is refused on 84% of days), which is why the
+  # small-account profile holds little more than SPY.  A value above 1.0
+  # switches the check off: only for a profile that means to hold several
+  # ETFs of the same market and limits itself with the exposure caps instead
+  # (config/settings_aggressive.yaml).
+  correlation_reject: 0.85
+  correlation_reduce: 0.70
+
   # Maximum number of open positions at any time.  10 = the whole universe
   # above may be held at once.  Note what that does to aggregate risk: each
   # position risks up to max_risk_per_trade down to its stop, so ten of them
@@ -349,6 +374,15 @@ backtest:
   # Bars the book stays flat after a HALT_ALL (live: until the operator
   # deletes trading_halted.lock).  It then restarts from a fresh equity peak.
   halt_all_resume_bars: 21
+
+  # Flat fee charged on every simulated SELL fill, in account currency.
+  # 0 = off.  Alpaca takes no commission on US shares but passes the
+  # regulatory fees on, each rounded UP to the cent (fee schedule of
+  # 2026-10: SEC fee 0.00206% of a sale, FINRA TAF 0, CAT 0.0003 cents a
+  # share), so a sale of any size costs at least 0.01.  Invisible on a
+  # 100,000 account; on a 200 one, a hundred sales a year are 0.5% of the
+  # capital.  The small-account variants in config/variants/ set 0.01.
+  sell_fee_usd: 0.0
 
 # ── Monitoring & Alerting ─────────────────────────────────────────────────────
 monitoring:

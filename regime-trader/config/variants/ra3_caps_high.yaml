@@ -1,0 +1,6 @@
+# Risk-profile study, rung 3: rung 1 with the exposure caps at the top a
+# no-margin account can hold (0.98 leaves room for slippage and fees).
+extends: ra1_gates.yaml
+risk:
+  max_exposure: 0.98
+  regime_exposure_mult: {low: 1.0, mid: 0.8, high: 0.5}
