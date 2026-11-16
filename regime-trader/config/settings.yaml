@@ -42,6 +42,15 @@ broker:
     AMZN:  "Consumer Discretionary"
     TSLA:  "Consumer Discretionary"
 
+  # symbol → daily-reset multiple of a leveraged fund, e.g. {SSO: 2.0}.
+  # Empty = no leveraged fund in the universe (the default).  Read only by
+  # the stress scenarios of `tools/evaluate.py --universe config`: a crash
+  # laid on the index hits a 2× fund at twice the DAILY move, compounded (a
+  # path that halves the index quarters it).  Sizing and the exposure caps
+  # stay in NAV terms whatever this says — a third of the book in a 2× fund
+  # is two thirds of a book of market risk.
+  leverage_factors: {}
+
 # ── HMM Regime Detection ─────────────────────────────────────────────────────
 hmm:
   # List of candidate hidden-state counts; best model selected via BIC/AIC
@@ -257,6 +266,22 @@ risk:
   # Maximum allocation to any single symbol as a fraction of NAV
   max_single_position: 0.15
 
+  # Maximum share of NAV in one sector bucket (broker.sectors above).  Was a
+  # constant in the code; 0.30 is that constant.
+  max_sector_exposure: 0.30
+
+  # 60-day return correlation with a name already held: above
+  # correlation_reject a new entry is refused, above correlation_reduce it is
+  # taken at half size.  Were constants in the code; these are their values.
+  # On a book of index ETFs both are met almost every day (SPY and QQQ run at
+  # 0.93; with SPY held, QQQ is refused on 84% of days), which is why the
+  # small-account profile holds little more than SPY.  A value above 1.0
+  # switches the check off: only for a profile that means to hold several
+  # ETFs of the same market and limits itself with the exposure caps instead
+  # (config/settings_aggressive.yaml).
+  correlation_reject: 0.85
+  correlation_reduce: 0.70
+
   # Optional: lift the exposure caps (max_single_position, the 30% sector
   # cap, max_exposure up to max_leverage) while the account is small, and let
   # the lift decay as it grows.  Multiplier m = 1 + (boost - 1) * 0.5^(log g /
@@ -362,6 +387,119 @@ backtest:
   # deletes trading_halted.lock).  It then restarts from a fresh equity peak.
   halt_all_resume_bars: 21
 
+  # Flat fee charged on every simulated SELL fill, in account currency.
+  # 0 = off.  Alpaca takes no commission on US shares but passes the
+  # regulatory fees on, each rounded UP to the cent (fee schedule of
+  # 2026-10: SEC fee 0.00206% of a sale, FINRA TAF 0, CAT 0.0003 cents a
+  # share), so a sale of any size costs at least 0.01.  Invisible on a
+  # 100,000 account; on a 200 one, a hundred sales a year are 0.5% of the
+  # capital.  The small-account variants in config/variants/ set 0.01.
+  sell_fee_usd: 0.0
+
+# ── News and scheduled events: an entry filter ───────────────────────────────
+# OFF.  Nothing below is read while `enabled` is false.
+#
+# What it is: a reason NOT to buy.  Around scheduled events (FOMC, CPI,
+# payrolls, a company's earnings), after a material SEC filing, or when the
+# day's headlines about a company are strongly negative, a new entry or an add
+# is refused (`action: block`) or taken smaller (`action: scale`).  It never
+# opens a position, never raises a size and never sells: stops, the trailing
+# ratchet, exits and the circuit breakers do not go through it.
+#
+# One rule in one place — core/news_filter.py — asked by the live session
+# planner and by the per-symbol back-test alike, and applied by the
+# RiskManager.  It decides on what was public at the close of the decision
+# bar (16:00 New York): headlines by their publication time, filings by the
+# time SEC accepted them, scheduled events by their calendar date.
+#
+# When a source does not answer, the filter stands aside for that rule and
+# says so (log, Telegram, dashboard): the bot trades as if it were off.  A
+# source that is down never blocks an entry, and can never reach an exit.
+#
+# NOT VALIDATED.  Measured on the selection windows only
+# (docs/reports/risk_and_news.md); there is no unused history left to
+# validate on.  Run it with `enforce: false` on paper for at least eight
+# weeks, and read logs/news_filter.jsonl, before letting it act.
+#
+# Sources, all free.  Credentials go in .env, never here:
+#   headlines   Alpaca news API (the bot's own keys), back to 2015
+#   filings     SEC EDGAR       SEC_EDGAR_USER_AGENT="Name e-mail" (no key)
+#   earnings    Finnhub         FINNHUB_API_KEY (free plan, 60 calls/min)
+#   macro       config/event_calendar.yaml, kept by hand once a year
+#   sentiment   FinBERT (ProsusAI/finbert) on this machine's CPU; needs
+#               torch + transformers and the model on disk
+#               (python tools/news_cache.py … --score downloads it once)
+news:
+  # Master switch.
+  enabled: false
+
+  # false = shadow mode: every verdict is computed and logged, none is acted
+  # on.  The bot then trades exactly as with the filter off.
+  enforce: false
+
+  # What a hit does to a NEW entry or an add: block | scale.
+  action: block
+
+  # `scale`: the fraction of its size the entry or add is taken at.
+  scale_mult: 0.5
+
+  # Disk cache of headlines, filings, calendars and scores (git-ignored).
+  cache_dir: data/cache/news
+
+  # The hand-kept macro calendar.  Past its `valid_through` it counts as a
+  # source that is down.
+  calendar_file: config/event_calendar.yaml
+
+  # Minutes between refreshes of the sources in the live loop (a background
+  # thread: the trading loop itself only ever reads the cache).
+  refresh_minutes: 30
+
+  # ── B1: scheduled events ────────────────────────────────────────────────
+  # `before: n` — no entry in the n sessions leading into the session that
+  # first trades on the event; `after: m` — none in the m sessions from it.
+  # 0 / 0 switches that kind off.  Counted in sessions, not days.  Examples
+  # with before 1: an FOMC statement at 14:00 stops that morning's entries;
+  # a CPI release at 08:30 stops the entries of the session before.
+  calendar:
+    enabled: false
+
+    fomc:     {before: 0, after: 0}
+    cpi:      {before: 0, after: 0}
+    nfp:      {before: 0, after: 0}
+
+    # Single stocks only.  The dates ahead come from Finnhub, the history
+    # (and the exact time of each release) from 8-K item 2.02 at SEC.
+    earnings: {before: 0, after: 0}
+
+    # A material 8-K is not scheduled: `after: m` stops the entries decided
+    # on the first m closes after SEC accepted it.  `items` are the 8-K items
+    # that count: 1.03 bankruptcy, 2.04 obligations accelerated, 2.05 exit or
+    # restructuring costs, 2.06 impairments, 3.01 delisting notice, 4.01
+    # change of auditor, 4.02 earlier statements not to be relied on.
+    sec_8k:
+      after: 0
+      items: ["1.03", "2.04", "2.05", "2.06", "3.01", "4.01", "4.02"]
+
+    # Symbols with no earnings date and no filings to wait for.  The
+    # company-event rules skip them (and do not report their sources as down).
+    funds: [SPY, QQQ, IWM, DIA, SSO, QLD, XLK, XLF, XLE, XLV, XLY, XLP, XLI, XLU]
+
+  # ── B2: sentiment of the day's headlines ────────────────────────────────
+  # The mean FinBERT score (positive − negative, in [−1, +1]) of a symbol's
+  # headlines in the `lookback_hours` before the decision bar's close.  At or
+  # below `threshold`, with at least `min_items` headlines counted, it is a
+  # hit.  Only headlines tagged with at most `max_symbols` tickers count: a
+  # market round-up naming twenty companies is not about any one of them.
+  # A headline without a score, or a cache that does not reach the close,
+  # silences the rule for that decision.
+  sentiment:
+    enabled: false
+    model: finbert
+    lookback_hours: 24
+    min_items: 3
+    max_symbols: 3
+    threshold: -0.30
+
 # ── Monitoring & Alerting ─────────────────────────────────────────────────────
 monitoring:
   # How often (seconds) the Rich terminal dashboard refreshes
@@ -428,3 +566,4 @@ monitoring:
       circuit_breaker: true   # drawdown halts
       daily_summary:   true   # end-of-day recap
       errors:          true   # crashes in the trading loop
+      news:            true   # news filter: an entry held back, a source down

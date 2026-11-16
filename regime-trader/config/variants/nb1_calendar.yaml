@@ -1,0 +1,7 @@
+# News-filter study, B1: the event calendar ENFORCED (FOMC, CPI, payrolls,
+# earnings, material 8-K); sentiment off.
+extends: nb0_shadow.yaml
+news:
+  enforce: true
+  sentiment:
+    enabled: false

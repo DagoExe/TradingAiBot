@@ -28,6 +28,10 @@ Validation pipeline (in strict order):
                                slot gets cap / slots of the gross exposure
   6d. Trend filter          →  (strategy.trend_filter) below its SMA200 a
                                symbol is scaled down, or may not be added to
+  6e. News / event filter   →  (news.*, decided by core/news_filter.py and
+                               carried in the signal's metadata) an entry or
+                               add is scaled down, or (7c) refused; it never
+                               makes an order sell
   7. Reduction test         →  target < value held  →  skip steps 8-13
   8. Daily trade count      →  hard cap from settings.yaml
   9. Halt lock file / circuit-breaker level  →  HALT = rejection
@@ -54,7 +58,7 @@ Portfolio-level limits (from settings.yaml)
 --------------------------------------------
 max_exposure         0.80     Total gross market exposure / NAV
 max_single_position  0.15     Any single symbol / NAV
-max_correlated       0.30     Sector bucket / NAV
+max_sector_exposure  0.30     Sector bucket / NAV
 max_concurrent       10       Open positions at any time
 max_daily_trades     20       New orders per calendar day
 max_leverage         1.25     Gross notional / NAV
@@ -81,8 +85,8 @@ Gap-risk overnight cap (3× assumption):
 Correlation checks
 ------------------
 Uses 60-day rolling price returns for each existing position.
-correlation > 0.85  → reject trade
-correlation > 0.70  → reduce size ×0.50
+correlation > 0.85  → reject trade            (risk.correlation_reject)
+correlation > 0.70  → reduce size ×0.50       (risk.correlation_reduce)
 
 Duplicate guard
 ---------------
@@ -148,6 +152,7 @@ class RejectionReason(str, Enum):
     BID_ASK_TOO_WIDE         = "BID_ASK_TOO_WIDE"
     HALT_LOCK_FILE           = "HALT_LOCK_FILE"
     TREND_FILTER             = "TREND_FILTER"
+    NEWS_FILTER              = "NEWS_FILTER"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -198,8 +203,16 @@ class Position:
         return max(self.entry_price - self.stop_loss, 0.0)
 
 
-#: 60-day return correlation above which a new entry is refused outright.
+#: 60-day return correlation above which a new entry is refused outright
+#: (default of ``risk.correlation_reject``).
 CORRELATION_REJECT = 0.85
+
+#: 60-day return correlation above which a new entry is taken at half size
+#: (default of ``risk.correlation_reduce``).
+CORRELATION_REDUCE = 0.70
+
+#: Share of NAV one sector bucket may hold (default of ``risk.max_sector_exposure``).
+MAX_SECTOR_EXPOSURE = 0.30
 
 
 def max_correlation(
@@ -242,6 +255,7 @@ def plan_slots(
     wanted:        Iterable[str],
     held:          Iterable[str],
     price_history: Dict[str, pd.Series],
+    reject_above:  float = CORRELATION_REJECT,
 ) -> Tuple[List[str], List[Tuple[str, float, str]]]:
     """
     The positions a session's plan expects to hold.
@@ -251,7 +265,8 @@ def plan_slots(
     admitted; a symbol the correlation check is bound to refuse is left out.
     Returns ``(planned, refused)`` — refused as ``(symbol, corr, other)``.
     Shared by the live session planner and the per-symbol back-test, so the
-    heat cap divides its budget by the same count in both.
+    heat cap divides its budget by the same count in both.  ``reject_above``
+    is the risk manager's own threshold (``RiskManager.correlation_reject``).
     """
     book    = list(held)
     planned: List[str] = []
@@ -259,7 +274,7 @@ def plan_slots(
     for sym in wanted:
         if sym not in book:
             corr, other = max_correlation(sym, book, price_history)
-            if corr > CORRELATION_REJECT:
+            if corr > reject_above:
                 refused.append((sym, corr, other))
                 continue
             book.append(sym)
@@ -821,8 +836,22 @@ class RiskManager:
         if "min_position_usd" in risk_cfg:
             self.MIN_POSITION_DOLLARS = float(risk_cfg["min_position_usd"])
 
-        # Max correlated sector exposure (hardcoded per spec, not in settings)
-        self._max_sector_exposure   = 0.30
+        # Share of NAV one sector bucket (broker.sectors) may hold.
+        self._max_sector_exposure   = float(
+            risk_cfg.get("max_sector_exposure", MAX_SECTOR_EXPOSURE)
+        )
+
+        # 60-day return correlation with a held name: above ``reject`` a new
+        # entry is refused, above ``reduce`` it is taken at half size.  On a
+        # book of index ETFs both are met almost every day (SPY and QQQ run
+        # at 0.93), so a profile that WANTS several of them has to lift these
+        # and let the exposure caps do the limiting.
+        self._correlation_reject    = float(
+            risk_cfg.get("correlation_reject", CORRELATION_REJECT)
+        )
+        self._correlation_reduce    = float(
+            risk_cfg.get("correlation_reduce", CORRELATION_REDUCE)
+        )
 
         # How the gross-exposure cap is shared.  "first_come": each order is
         # checked against what is already held and refused once the cap is
@@ -904,6 +933,11 @@ class RiskManager:
     @property
     def daily_trade_count(self) -> int:
         return self._daily_trade_count
+
+    @property
+    def correlation_reject(self) -> float:
+        """Correlation above which an entry is refused — what ``plan_slots`` must use too."""
+        return self._correlation_reject
 
     @property
     def capital_multiplier(self) -> float:
@@ -1051,6 +1085,19 @@ class RiskManager:
             )
             size_pct *= self._below_sma200_mult
 
+        # ── Step 6e: News / event filter (scale) ─────────────────────────────
+        # The verdict is core/news_filter.py's, written into the metadata by
+        # the session planner (live) and the per-symbol back-test alike.
+        news        = (signal.metadata or {}).get("news_filter") or {}
+        news_action = str(news.get("action", "allow")).lower()
+        news_reason = str(news.get("reason", "") or "news / event filter")
+        if news_action == "scale":
+            size_pct, news_mods = self._apply_news_scale(
+                signal, portfolio_state, size_pct, leverage,
+                float(news.get("mult", 1.0)), news_reason,
+            )
+            modifications.extend(news_mods)
+
         # ── Step 7: Does this order ADD risk, or shed it? ────────────────────
         size_pct, is_reduction, reduce_mods = self._classify_reduction(
             signal, portfolio_state, size_pct, leverage
@@ -1076,6 +1123,16 @@ class RiskManager:
                     signal,
                     RejectionReason.TREND_FILTER,
                     f"{signal.symbol} is below its 200-day SMA — no new entry or add",
+                )
+
+            # ── Step 7c: News / event filter (block) — no entry, no add ──────
+            # Below the reduction test on purpose, like every entry gate: an
+            # order that sells is never held up by the news.
+            if news_action == "block":
+                return self._reject(
+                    signal,
+                    RejectionReason.NEWS_FILTER,
+                    f"{signal.symbol}: {news_reason} — no new entry or add this session",
                 )
 
             # ── Step 8: Daily trade count ─────────────────────────────────────
@@ -1635,6 +1692,38 @@ class RiskManager:
             f"(1/{portfolio_state.planned_slots} of the {self.exposure_cap(signal):.0%} cap)"
         ]
 
+    @staticmethod
+    def _apply_news_scale(
+        signal:          "Signal",
+        portfolio_state: PortfolioState,
+        size_pct:        float,
+        leverage:        float,
+        mult:            float,
+        reason:          str,
+    ) -> Tuple[float, List[str]]:
+        """
+        ``news.action: scale`` — take an entry or an add at ``mult`` of its size.
+
+        The filter may shrink what is BOUGHT, never make the order sell: on
+        a position already held the scaled target is not allowed below what
+        is held (unless the unscaled target already was — that is a
+        reduction the sizing asked for, and it is left exactly as it is).
+        """
+        mult = min(1.0, max(0.0, mult))
+        if mult >= 1.0 or size_pct <= 0:
+            return size_pct, []
+        equity = portfolio_state.equity
+        held   = portfolio_state.positions.get(signal.symbol)
+        held_value = float(held.current_value) if held is not None and held.shares > 0 else 0.0
+        floor  = (
+            min(size_pct, held_value / (equity * leverage))
+            if equity > 0 and leverage > 0 else 0.0
+        )
+        scaled = max(size_pct * mult, floor)
+        if scaled >= size_pct:
+            return size_pct, []
+        return scaled, [f"News filter: size {size_pct:.2%} → {scaled:.2%} ({reason})"]
+
     def _classify_reduction(
         self,
         signal:          "Signal",
@@ -1799,7 +1888,7 @@ class RiskManager:
         """
         60-day rolling correlation check against all existing positions.
 
-        Thresholds:
+        Thresholds (``risk.correlation_reject`` / ``risk.correlation_reduce``):
           correlation > 0.85  → reject
           correlation > 0.70  → reduce size ×0.50
 
@@ -1821,23 +1910,24 @@ class RiskManager:
         held = [s for s, pos in portfolio_state.positions.items() if pos.shares > 0]
         max_corr, max_corr_sym = max_correlation(new_sym, held, ph)
 
-        if max_corr > CORRELATION_REJECT:
+        if max_corr > self._correlation_reject:
             return (
                 (
                     RejectionReason.CORRELATION_TOO_HIGH,
                     f"{new_sym} correlation {max_corr:.2f} with {max_corr_sym} "
-                    f"exceeds 0.85 threshold — trade rejected",
+                    f"exceeds {self._correlation_reject:.2f} threshold — trade rejected",
                 ),
                 size_pct,
                 [],
             )
 
-        if max_corr > 0.70:
+        if max_corr > self._correlation_reduce:
             old_size = size_pct
             size_pct *= 0.50
             modifications.append(
                 f"Size halved {old_size:.2%} → {size_pct:.2%} "
-                f"(correlation {max_corr:.2f} > 0.70 with {max_corr_sym})"
+                f"(correlation {max_corr:.2f} > {self._correlation_reduce:.2f} "
+                f"with {max_corr_sym})"
             )
 
         return None, size_pct, modifications
@@ -1855,7 +1945,12 @@ class RiskManager:
         Final order-level checks before approval.
 
         Checks:
-          1. Sufficient buying power.
+          1. Sufficient buying power for what the order BUYS: the target
+             minus what is already held.  Measured against the whole target,
+             an add to a held position was refused whenever the cash left
+             was smaller than the position itself — never on a margin
+             account at 80% gross, always on a cash account close to
+             fully invested.
           2. Bid-ask spread ≤ 0.5% (if spread data available).
           3. Duplicate guard: same (symbol, direction) within 60 seconds.
 
@@ -1864,7 +1959,11 @@ class RiskManager:
         (RejectionReason, message) if any check fails, else None.
         """
         equity    = portfolio_state.equity
-        order_val = size_pct * equity * leverage
+        held      = portfolio_state.positions.get(signal.symbol)
+        held_val  = (
+            float(held.current_value) if held is not None and held.shares > 0 else 0.0
+        )
+        order_val = max(0.0, size_pct * equity * leverage - held_val)
 
         # 1. Buying power
         if order_val > portfolio_state.buying_power * 1.01:   # 1% tolerance

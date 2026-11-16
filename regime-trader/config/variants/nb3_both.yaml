@@ -1,0 +1,4 @@
+# News-filter study, B1 + B2: the event calendar and headline sentiment, both ENFORCED.
+extends: nb0_shadow.yaml
+news:
+  enforce: true

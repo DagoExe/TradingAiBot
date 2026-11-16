@@ -71,6 +71,21 @@ Is the regime's timing worth anything?  (docs/reports/allocation_edge.md)
 0, so it does not depend on the risk-free rate); ``expo`` is the mean gross
 exposure / NAV at the close.
 
+A risk profile on its own universe  (docs/reports/risk_and_news.md)
+
+* ``--universe config`` — every variant runs on ITS OWN ``broker.symbols``
+  over the windows' date ranges, instead of the windows' fixed universes
+  (E19 / E23 share their dates with S19 / S23 and are skipped).  The
+  ``universe`` stress design then crashes those symbols, a leveraged fund
+  (``broker.leverage_factors``) by its daily-reset multiple.
+* ``--risk-table`` — per window: annual return, vol, beta and α to SPY (the
+  one yardstick variants with different universes share), "SPY × β", max
+  drawdown with the time to recover from it, stop-outs, slippage and fees
+  as a share of the capital, turnover, same-day round trips.
+* ``--budget X`` — with ``--report``: which variants keep the max drawdown
+  within X in every window and every stress scenario, and the one among
+  them with the highest beta to SPY.
+
 Data comes from Alpaca (SIP for ranges in the past) and is cached under
 ``data/cache/`` (git-ignored) after the first download.  Nothing here places
 an order or reads a key for anything but historical bars.
@@ -164,6 +179,33 @@ def _spy_close(bars: pd.DataFrame) -> pd.Series:
 # Metrics
 # ─────────────────────────────────────────────────────────────────────────────
 
+def drawdown_times(nav: pd.Series) -> dict:
+    """
+    The max drawdown's clock, in bars: ``dd_bars`` from its peak to its
+    trough, ``rec_bars`` from the trough back to that peak — NaN when the
+    series ends still under it, in which case ``open_bars`` says for how many
+    bars it had been trying.
+    """
+    nav = nav.dropna()
+    out = {"dd_bars": 0, "rec_bars": float("nan"), "open_bars": float("nan")}
+    if len(nav) < 2:
+        return out
+    peak   = nav.cummax()
+    dd     = nav / peak - 1.0
+    trough = int(np.argmin(dd.to_numpy()))
+    top    = float(peak.iloc[trough])
+    start  = int(np.argmax(nav.to_numpy()[: trough + 1] >= top))
+    out["dd_bars"] = trough - start
+    after = np.nonzero(nav.to_numpy()[trough:] >= top)[0]
+    if len(after) and dd.iloc[trough] < 0:
+        out["rec_bars"] = float(after[0])
+    elif dd.iloc[trough] < 0:
+        out["open_bars"] = float(len(nav) - 1 - trough)
+    else:
+        out["rec_bars"] = 0.0
+    return out
+
+
 def nav_metrics(nav: pd.Series, rf: float) -> dict:
     from backtest.performance import PerformanceAnalyzer
 
@@ -176,7 +218,41 @@ def nav_metrics(nav: pd.Series, rf: float) -> dict:
         "vol":    float(ret.std() * np.sqrt(252)),
         "sharpe": PerformanceAnalyzer.sharpe(ret, rf),
         "max_dd": PerformanceAnalyzer.max_drawdown(nav)[0],
+        **drawdown_times(nav),
     }
+
+
+def cost_metrics(fills: pd.DataFrame | None, nav: pd.Series) -> dict:
+    """
+    What the run paid to trade, as a share of its average capital per year:
+    slippage, fees, turnover (traded notional / NAV), fills and sells per
+    year — and the same-day round trips (a buy and a sell of one symbol on
+    one bar), with the most of them in any five sessions, which is what the
+    pattern-day-trader rule counts on a small margin account.
+    """
+    out = {"slip_yr": 0.0, "fee_yr": 0.0, "turnover_yr": 0.0, "fills_yr": 0.0,
+           "sells_yr": 0.0, "day_trades": 0, "day_trades_5d": 0}
+    nav = nav.dropna()
+    if fills is not None and len(fills) and "kind" in fills:
+        fills = fills[fills["kind"] != "fold"]       # the end of a fold is a bookkeeping line, not a trade
+    if fills is None or len(fills) == 0 or len(nav) < 2:
+        return out
+    years = max(len(nav) - 1, 1) / 252.0
+    cap   = float(nav.mean())
+    out.update({
+        "slip_yr":     float(fills["slippage"].sum() / cap / years),
+        "fee_yr":      float(fills["fee"].sum() / cap / years),
+        "turnover_yr": float(fills["notional"].sum() / cap / years),
+        "fills_yr":    float(len(fills) / years),
+        "sells_yr":    float((fills["side"] == "sell").sum() / years),
+    })
+    sides = fills.groupby(["timestamp", "symbol"])["side"].nunique()
+    days  = sides[sides > 1].reset_index()["timestamp"]
+    if len(days):
+        per_day = days.value_counts().reindex(nav.index, fill_value=0)
+        out["day_trades"]    = int(per_day.sum())
+        out["day_trades_5d"] = int(per_day.rolling(5, min_periods=1).sum().max())
+    return out
 
 
 def beta_to(nav: pd.Series, m: pd.Series) -> tuple[float, pd.Series]:
@@ -203,7 +279,9 @@ def perf_row(nav: pd.Series, bars: pd.DataFrame, rf: float,
                 "expo": float(exposure.mean()) if exposure is not None and len(exposure) else float("nan"),
                 "mkt_beta_sharpe": mb["sharpe"], "mkt_beta_dd": mb["max_dd"],
                 "mkt_beta_ret": mb["ret"], "beta_spy": beta_s,
-                "spy_beta_sharpe": sb["sharpe"], "spy_beta_dd": sb["max_dd"]})
+                "alpha_spy": float(252.0 * (r - beta_s * ms).mean()),
+                "spy_beta_sharpe": sb["sharpe"], "spy_beta_dd": sb["max_dd"],
+                "spy_beta_cagr": sb["cagr"]})
     return row
 
 
@@ -249,14 +327,24 @@ def _variant_config(path: str, mode: str) -> dict:
     return config
 
 
-def run_window(variant: str, window: str, mode: str) -> dict:
+def _symbols_for(config: dict, universe: str, own: bool) -> list[str]:
+    """The window's fixed universe, or (``--universe config``) the variant's own symbols."""
+    if not own:
+        return list(UNIVERSES[universe])
+    symbols = [str(s) for s in config.get("broker", {}).get("symbols", [])]
+    if not symbols or symbols[0] != "SPY":
+        raise ValueError(f"--universe config needs broker.symbols starting with SPY, got {symbols}")
+    return symbols
+
+
+def run_window(variant: str, window: str, mode: str, own: bool = False) -> dict:
     """One walk-forward back-test of ``variant`` on ``window`` (``full`` or ``alloc``)."""
     _quiet()
     from backtest.backtester import Backtester
 
     spec    = WINDOWS[window]
-    symbols = UNIVERSES[spec["universe"]]
     config  = _variant_config(variant, mode)
+    symbols = _symbols_for(config, spec["universe"], own)
     config["broker"]["symbols"] = list(symbols)
     rf      = float(config.get("backtest", {}).get("risk_free_rate", 0.045))
 
@@ -275,8 +363,12 @@ def run_window(variant: str, window: str, mode: str) -> dict:
     row.update(perf_row(nav, bars, rf, exposure))
     events = result.metadata.get("events")
     row.update(stop_metrics(events, years))
+    fills  = result.metadata.get("fills")
+    row.update(cost_metrics(fills, nav))
     row["_nav"] = nav
     row["_events"] = events
+    row["_fills"] = fills
+    row["_filter"] = result.metadata.get("filter_log")
     row["_expo"] = exposure
     row["_regimes"] = result.metadata.get("regimes")
     return row
@@ -348,16 +440,18 @@ def run_refs(window: str, config: dict) -> list[dict]:
     return rows
 
 
-def run_stress(variant: str, scenario: str, design: str = "spy10") -> dict:
+def run_stress(variant: str, scenario: str, design: str = "spy10", own: bool = False) -> dict:
     """Max drawdown of ``variant`` with ``scenario`` injected (``BASE`` = no injection)."""
     _quiet()
     from backtest.stress_test import StressTester
 
     config  = _variant_config(variant, "full")
-    symbols = UNIVERSES["stocks"]
+    symbols = _symbols_for(config, "stocks", own)
     config["broker"]["symbols"] = list(symbols)
     tester  = StressTester(config, symbols)
     sc      = tester._resolve_scenario(scenario) if scenario != "BASE" else None
+    # A daily-reset leveraged fund lives the crash at its multiple (own universe only).
+    factors = (config.get("broker", {}).get("leverage_factors") or {}) if own else {}
 
     if design == "spy10":
         bars = load_bars(["SPY"], *STRESS_SPAN, config)
@@ -369,7 +463,8 @@ def run_stress(variant: str, scenario: str, design: str = "spy10") -> dict:
         by    = {s: bars.xs(s, level="symbol").sort_index() for s in symbols}
         when  = by[symbols[0]].index[max(0, int(0.5 * len(by[symbols[0]])))]
         if sc is not None:
-            by = {s: tester._inject_crash(df, sc, int(df.index.searchsorted(when)))
+            by = {s: tester._inject_crash(df, sc, int(df.index.searchsorted(when)),
+                                          leverage=float(factors.get(s, 1.0)))
                   for s, df in by.items()}
         data = pd.concat(by, names=["symbol", "timestamp"])
     t0     = time.time()
@@ -379,7 +474,8 @@ def run_stress(variant: str, scenario: str, design: str = "spy10") -> dict:
     events = result.metadata.get("events")
     return {"variant": Path(variant).stem, "scenario": scenario, "design": design, "max_dd": max_dd,
             "ret": float(nav.iloc[-1] / nav.iloc[0] - 1.0), "secs": round(time.time() - t0, 1),
-            **stop_metrics(events, max(len(nav) - 1, 1) / 252.0)}
+            **drawdown_times(nav),
+            **stop_metrics(events, max(len(nav) - 1, 1) / 252.0), "_nav": nav}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -432,6 +528,227 @@ def print_windows(df: pd.DataFrame) -> None:
         print(f"{variant:<22}{role:<9}{mode:<6}{g['sharpe'].mean():>8.2f}{alpha:>+8.1f}"
               f"{g['beta'].mean():>6.2f}{expo:>6.2f}{g['mkt_beta_sharpe'].mean():>9.2f}"
               f"{g['sharpe'].mean() - g['mkt_beta_sharpe'].mean():>+7.2f}{_fmt_pct(g['max_dd'].mean()):>8}")
+
+
+def _recovery(r) -> str:
+    """Bars from the max-drawdown trough back to its peak; ``>N`` when still under after N bars."""
+    rec, still = r.get("rec_bars", float("nan")), r.get("open_bars", float("nan"))
+    if rec == rec:
+        return f"{int(rec)}"
+    return f">{int(still)}" if still == still else "n/a"
+
+
+def print_risk_table(df: pd.DataFrame, mode: str = "full") -> None:
+    """Per window: what a risk profile earned, what it risked and what it cost to run."""
+    rows = df[df["mode"] == mode].sort_values(["variant", "window"])
+    if rows.empty:
+        return
+    print(f"\n── Risk profile, {mode} bot (β, α and \"SPY×β\" are against SPY; DD / rec = bars from peak "
+          f"to trough / trough back to peak; slip, fees as % of capital per year) ──")
+    hdr = (f"{'variant':<20}{'win':<5}{'CAGR':>7}{'vol':>6}{'β':>6}{'Sharpe':>8}{'SPY×β':>7}{'Δ':>7}"
+           f"{'α %':>6}{'expo':>6}{'maxDD':>8}{'DD':>5}{'rec':>6}{'stops/y':>8}{'slip%':>7}{'fees%':>7}"
+           f"{'turn×':>7}{'DT':>4}{'DT5':>4}{'brk':>4}")
+    print(hdr)
+    print("─" * len(hdr))
+
+    def line(name, win, r, rec, dt, dt5, brk):
+        print(f"{name:<20}{win:<5}{r['cagr'] * 100:>+6.1f}%{r['vol'] * 100:>5.1f}%{r['beta_spy']:>6.2f}"
+              f"{r['sharpe']:>8.2f}{r['spy_beta_sharpe']:>7.2f}{r['sharpe'] - r['spy_beta_sharpe']:>+7.2f}"
+              f"{r['alpha_spy'] * 100:>+6.1f}{r['expo']:>6.2f}{_fmt_pct(r['max_dd']):>8}{r['dd_bars']:>5.0f}"
+              f"{rec:>6}{r['stops_per_yr']:>8.0f}{r['slip_yr'] * 100:>7.2f}{r['fee_yr'] * 100:>7.2f}"
+              f"{r['turnover_yr']:>7.1f}{dt:>4}{dt5:>4}{brk:>4}")
+
+    for _, r in rows.iterrows():
+        line(r["variant"], r["window"], r, _recovery(r), int(r["day_trades"]),
+             int(r["day_trades_5d"]), int(r["breakers"]))
+    cols = ["cagr", "vol", "beta_spy", "sharpe", "spy_beta_sharpe", "alpha_spy", "expo", "max_dd",
+            "dd_bars", "stops_per_yr", "slip_yr", "fee_yr", "turnover_yr"]
+    print("  means per role (maxDD, DD, DT5: the worst window)")
+    for (variant, role), g in rows.groupby(["variant", "role"]):
+        m = g[cols].mean()
+        m["max_dd"], m["dd_bars"] = g["max_dd"].min(), g["dd_bars"].max()
+        line(variant, role[:4], m, "", int(g["day_trades"].sum()), int(g["day_trades_5d"].max()),
+             int(g["breakers"].sum()))
+
+
+STRESS_FOR_BUDGET = tuple(STRESS_SCENARIOS)
+
+
+def budget_table(windows: pd.DataFrame, stress: pd.DataFrame | None, budget: float,
+                 role: str = "select", design: str = "universe") -> pd.DataFrame:
+    """
+    One row per variant: its worst max drawdown over the ``role`` windows
+    (full bot) and over the stress scenarios of ``design``, whether both stay
+    within ``budget`` (a fraction, e.g. 0.30), and its mean beta to SPY over
+    those windows.  A variant with a window or a scenario missing is not
+    admitted: the rule asks for every one of them.
+    """
+    full = windows[(windows["mode"] == "full") & (windows["role"] == role)]
+    want = sorted(full["window"].unique())
+    rows = []
+    for variant, g in full.groupby("variant"):
+        w = g.loc[g["max_dd"].idxmin()]
+        row = {"variant": variant, "beta_spy": float(g["beta_spy"].mean()),
+               "cagr": float(g["cagr"].mean()), "worst_window": w["window"],
+               "window_dd": float(w["max_dd"]), "stress": "", "stress_dd": float("nan"),
+               "complete": sorted(g["window"]) == want}
+        if stress is not None and len(stress):
+            s = stress[(stress["variant"] == variant) & (stress["design"] == design)
+                       & stress["scenario"].isin(STRESS_FOR_BUDGET)]
+            if len(s):
+                k = s.loc[s["max_dd"].idxmin()]
+                row.update({"stress": k["scenario"], "stress_dd": float(k["max_dd"])})
+            row["complete"] = row["complete"] and set(s["scenario"]) == set(STRESS_FOR_BUDGET)
+        else:
+            row["complete"] = False
+        worst = np.nanmin([row["window_dd"], row["stress_dd"]])
+        row["worst_dd"] = float(worst)
+        row["admitted"] = bool(row["complete"] and worst >= -abs(budget))
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def choose_within_budget(table: pd.DataFrame) -> str | None:
+    """The admitted variant with the highest beta to SPY (None when none is admitted)."""
+    ok = table[table["admitted"]] if len(table) else table
+    return None if not len(ok) else str(ok.loc[ok["beta_spy"].idxmax(), "variant"])
+
+
+def print_budget(table: pd.DataFrame, budget: float) -> None:
+    print(f"\n── Drawdown budget {budget:.0%}: admitted only if the max drawdown stays within it in every "
+          f"selection window and every stress scenario; among those, the highest beta to SPY ──")
+    print(f"{'variant':<20}{'β SPY':>7}{'CAGR':>8}{'worst window':>14}{'DD':>8}{'worst stress':>20}{'DD':>8}"
+          f"{'worst':>8}{'  admitted':<11}")
+    for _, r in table.sort_values("beta_spy").iterrows():
+        print(f"{r['variant']:<20}{r['beta_spy']:>7.2f}{r['cagr'] * 100:>+7.1f}%{r['worst_window']:>14}"
+              f"{_fmt_pct(r['window_dd']):>8}{r['stress']:>20}{_fmt_pct(r['stress_dd']):>8}"
+              f"{_fmt_pct(r['worst_dd']):>8}  {'yes' if r['admitted'] else ('no' if r['complete'] else 'incomplete')}")
+    pick = choose_within_budget(table)
+    print(f"\n  chosen: {pick if pick else 'none — no variant stays within the budget'}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# What the news filter would have stopped
+# ─────────────────────────────────────────────────────────────────────────────
+
+FILTER_TAGS = ("FOMC", "CPI", "NFP", "earnings", "8-K", "sentiment")
+
+
+def _ny_day(stamps) -> pd.Series:
+    """
+    Fill timestamps (as saved in fills.csv) → their New York date, as
+    ``YYYY-MM-DD`` strings.  Stamps without a zone are taken as dates already.
+    """
+    ts = pd.to_datetime(pd.Series(list(stamps)).astype(str), format="ISO8601")
+    if getattr(ts.dt, "tz", None) is not None:
+        ts = ts.dt.tz_convert("America/New_York")
+    return ts.dt.strftime("%Y-%m-%d")
+
+
+def round_trips(fills: pd.DataFrame) -> pd.DataFrame:
+    """
+    The positions a run opened and closed, one row each, from its fills in
+    the order they happened: ``symbol``, ``entry`` and ``exit`` (New York
+    dates), ``exit_kind`` (the fill that closed it: stop / breaker / order,
+    or ``fold`` — the walk-forward starts every fold flat, so a position held
+    at a fold's last close ends there), ``pnl`` (everything received over
+    everything paid, minus one; adds and partial sales included, fees taken
+    off).  A position still open at the end has no exit and no P&L.
+    """
+    cols = ["symbol", "entry", "exit", "exit_kind", "pnl"]
+    if fills is None or not len(fills):
+        return pd.DataFrame(columns=cols)
+    fills = fills.assign(day=_ny_day(fills["timestamp"]).to_numpy())
+    rows = []
+    for symbol, g in fills.groupby("symbol", sort=False):
+        qty, paid, got, entry = 0.0, 0.0, 0.0, None
+        for f in g.itertuples():
+            if f.side == "buy":
+                if qty <= 1e-9:
+                    entry, paid, got, qty = f.day, 0.0, 0.0, 0.0
+                qty  += f.qty
+                paid += f.notional
+            elif entry is not None:
+                qty -= f.qty
+                got += f.notional - getattr(f, "fee", 0.0)
+                if qty <= 1e-9:
+                    rows.append({"symbol": symbol, "entry": entry, "exit": f.day, "exit_kind": f.kind,
+                                 "pnl": got / paid - 1.0 if paid > 0 else float("nan")})
+                    entry, qty = None, 0.0
+        if entry is not None:
+            rows.append({"symbol": symbol, "entry": entry, "exit": None, "exit_kind": "open",
+                         "pnl": float("nan")})
+    return pd.DataFrame(rows, columns=cols)
+
+
+def blocked_trades(fills: pd.DataFrame, log: pd.DataFrame) -> pd.DataFrame:
+    """
+    The round trips of an UNFILTERED run (the filter in shadow mode) that
+    began on an entry the filter would have refused: the trips of
+    :func:`round_trips` joined to the log rows that say "block" or "scale"
+    for a symbol not held, on the symbol and the session the entry was made
+    in.  ``reasons`` and one boolean column per tag in :data:`FILTER_TAGS`
+    say why.  Verdicts with no entry behind them — the bot was not going to
+    buy anyway — are not in the result.
+    """
+    trips = round_trips(fills)
+    if log is None or not len(log) or not len(trips):
+        return trips.assign(reasons=pd.Series(dtype=str)).iloc[0:0]
+    hits = log[log["action"].isin(["block", "scale"]) & ~log["held"].astype(bool)]
+    hits = hits[["symbol", "exec_session", "reasons"]].drop_duplicates(["symbol", "exec_session"])
+    out  = trips.merge(hits, left_on=["symbol", "entry"], right_on=["symbol", "exec_session"])
+    for tag in FILTER_TAGS:
+        out[tag] = out["reasons"].str.contains(tag, regex=False)
+    return out.drop(columns=["exec_session"])
+
+
+def _trip_stats(trips: pd.DataFrame) -> dict:
+    done = trips.dropna(subset=["pnl"])
+    return {"n": len(trips), "closed": len(done),
+            "win": float((done["pnl"] > 0).mean()) if len(done) else float("nan"),
+            "mean": float(done["pnl"].mean()) if len(done) else float("nan"),
+            "median": float(done["pnl"].median()) if len(done) else float("nan"),
+            "stopped": float((done["exit_kind"] == "stop").mean()) if len(done) else float("nan")}
+
+
+def print_blocked(fills: pd.DataFrame, log: pd.DataFrame, shadow: str) -> None:
+    """
+    What would have become of the entries the filter refuses, read off the
+    run in which it only watched (``shadow``): if they mostly ended well, the
+    filter is throwing away good trades.
+    """
+    f = fills[(fills["variant"] == shadow) & (fills["mode"] == "full")]
+    l = log[(log["variant"] == shadow) & (log["mode"] == "full")] if len(log) else log
+    print(f"\n── Entries the filter would have refused, in the unfiltered run ({shadow}; a trade = a position "
+          f"from its first buy to flat; P&L on what it paid, costs included) ──")
+    print(f"{'window':<8}{'what':<26}{'entries':>8}{'closed':>8}{'in profit':>11}{'mean P&L':>10}"
+          f"{'median':>9}{'stopped out':>13}")
+
+    def line(win, what, s):
+        pct = lambda x: "   n/a" if x != x else f"{x * 100:+.2f}%"
+        share = lambda x: "  n/a" if x != x else f"{x * 100:.0f}%"
+        print(f"{win:<8}{what:<26}{s['n']:>8}{s['closed']:>8}{share(s['win']):>11}{pct(s['mean']):>10}"
+              f"{pct(s['median']):>9}{share(s['stopped']):>13}")
+
+    pooled_all, pooled_hit = [], []
+    for win in sorted(f["window"].unique()):
+        fw, lw = f[f["window"] == win], (l[l["window"] == win] if len(l) else l)
+        every, hit = round_trips(fw), blocked_trades(fw, lw)
+        pooled_all.append(every)
+        pooled_hit.append(hit)
+        verdicts = lw[lw["action"].isin(["block", "scale"])] if len(lw) else lw
+        line(win, "every entry", _trip_stats(every))
+        line(win, "refused by the filter", _trip_stats(hit))
+        for tag in FILTER_TAGS:
+            if len(hit) and hit[tag].any():
+                line(win, f"  … for {tag}", _trip_stats(hit[hit[tag]]))
+        n_new  = int((~verdicts["held"].astype(bool)).sum()) if len(verdicts) else 0
+        n_held = int(verdicts["held"].astype(bool).sum()) if len(verdicts) else 0
+        print(f"{'':<8}verdicts: {len(verdicts)} ({n_new} on a symbol not held, of which {len(hit)} had an "
+              f"entry behind them; {n_held} on a held symbol = adds refused)")
+    if len(pooled_all) > 1:
+        line("all", "every entry", _trip_stats(pd.concat(pooled_all)))
+        line("all", "refused by the filter", _trip_stats(pd.concat(pooled_hit)))
 
 
 def _percentile(value: float, null: np.ndarray) -> float:
@@ -533,8 +850,14 @@ def paired_delta(ra: np.ndarray, rb: np.ndarray, m: np.ndarray, rf: float) -> tu
 
 
 def compare(navs: pd.DataFrame, a: str, b: str, mode: str, windows: list[str], rf: float,
-            n_boot: int = 2000, block: int = 20, seed: int = 0) -> dict | None:
-    """Paired block bootstrap of :func:`paired_delta`, the mean over ``windows``, same days for A and B."""
+            n_boot: int = 2000, block: int = 20, seed: int = 0,
+            universes: dict | None = None) -> dict | None:
+    """
+    Paired block bootstrap of :func:`paired_delta`, the mean over ``windows``, same days for A and B.
+
+    ``universes`` maps a variant run with ``--universe config`` to its own
+    symbols; the market the betas are taken against is then A's universe.
+    """
     from main import load_config
 
     cfg, data = load_config(str(ROOT / "config" / "settings.yaml")), []
@@ -543,7 +866,8 @@ def compare(navs: pd.DataFrame, a: str, b: str, mode: str, windows: list[str], r
         if ka not in navs or kb not in navs:
             continue
         spec = WINDOWS[w]
-        bars = load_bars(UNIVERSES[spec["universe"]], spec["start"], spec["end"], cfg)
+        syms = (universes or {}).get(a) or UNIVERSES[spec["universe"]]
+        bars = load_bars(list(syms), spec["start"], spec["end"], cfg)
         df   = pd.concat([navs[ka], navs[kb]], axis=1, keys=["a", "b"]).dropna()
         r    = df.pct_change().dropna()
         m    = _market_returns(bars, df.index).reindex(r.index).fillna(0.0)
@@ -732,6 +1056,17 @@ def main() -> None:
     p.add_argument("--mode", default="alloc", help="Mode the --compare pairs are read in.")
     p.add_argument("--forward", action="store_true",
                    help="With --report: forward return / vol by regime of the first hmm variant (alloc).")
+    p.add_argument("--universe", default="window", choices=["window", "config"],
+                   help="window: the windows' fixed universes (default).  config: each variant's own "
+                        "broker.symbols over the windows' dates.")
+    p.add_argument("--risk-table", action="store_true",
+                   help="Print the risk-profile table (return, beta to SPY, drawdown and recovery, costs).")
+    p.add_argument("--blocked", metavar="VARIANT", default=None,
+                   help="With --report: what became of the entries the news filter refuses, read off the "
+                        "run of VARIANT (the filter in shadow mode, news.enforce: false).")
+    p.add_argument("--budget", type=float, default=None, metavar="X",
+                   help="With --report: admit the variants whose max drawdown stays within X (e.g. 0.30) "
+                        "in every selection window and stress scenario; pick the highest beta to SPY.")
     args = p.parse_args()
     if hasattr(sys.stdout, "reconfigure"):        # box-drawing / Greek on a cp1252 console
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -742,6 +1077,16 @@ def main() -> None:
             fs = [pd.read_csv(Path(d) / name) for d in args.report if (Path(d) / name).exists()]
             return pd.concat(fs, ignore_index=True) if fs else None
         frames, sframes, nframes = read("windows.csv"), read("stress.csv"), read("null.csv")
+        universes: dict = {}
+        for d in args.report:
+            if (Path(d) / "universes.json").exists():
+                universes.update(json.loads((Path(d) / "universes.json").read_text()))
+        if args.blocked:
+            fills, flog = read("fills.csv"), read("filter_log.csv")
+            if fills is None:
+                p.error("--blocked needs fills.csv (a run made with this version of the evaluator)")
+            print_blocked(fills, flog if flog is not None else pd.DataFrame(), args.blocked)
+            return
         if args.compare or args.forward:
             roles = [w for w in WINDOWS if args.windows in ("all", WINDOWS[w]["role"])] \
                 if args.windows in ("all", "select", "validate") else args.windows.split(",")
@@ -754,7 +1099,8 @@ def main() -> None:
                 a, b = pair.split(":")
                 for role in ("select", "validate"):
                     wins = [w for w in roles if WINDOWS[w]["role"] == role]
-                    res = compare(navs, a, b, args.mode, wins, 0.045) if wins else None
+                    res = compare(navs, a, b, args.mode, wins, 0.045,
+                                  universes=universes) if wins else None
                     if res:
                         rows.append(res)
             print_compare(rows)
@@ -775,10 +1121,14 @@ def main() -> None:
             return
         if frames is not None:
             print_windows(frames)
+        if frames is not None and args.risk_table:
+            print_risk_table(frames)
         if nframes is not None and frames is not None:
             print_null(nframes, frames)
         if sframes is not None:
             print_stress(sframes)
+        if frames is not None and args.budget is not None:
+            print_budget(budget_table(frames, sframes, args.budget), args.budget)
         return
 
     variants = sorted({f for v in args.variants for f in (glob.glob(v) or [v])})
@@ -800,14 +1150,30 @@ def main() -> None:
     # Download (or load) every data set once, in this process, before fanning out.
     from main import load_config
     base_cfg = load_config(variants[0])
+    own      = args.universe == "config"
+    own_syms = {Path(v).stem: _symbols_for(load_config(v), "stocks", True) for v in variants} if own else {}
+    if own:
+        # On the variant's own symbols a window is only its dates: two with
+        # the same dates are one run.
+        seen, kept = set(), []
+        for w in windows:
+            span = (WINDOWS[w]["start"], WINDOWS[w]["end"])
+            if span in seen:
+                print(f"  {w}: same dates as an earlier window — skipped with --universe config")
+                continue
+            seen.add(span)
+            kept.append(w)
+        windows = kept
     for w in windows:
         s = WINDOWS[w]
-        load_bars(UNIVERSES[s["universe"]], s["start"], s["end"], base_cfg)
+        for syms in (own_syms.values() if own else [UNIVERSES[s["universe"]]]):
+            load_bars(list(syms), s["start"], s["end"], base_cfg)
     designs = (["spy10", "universe"] if args.stress == "both" else [args.stress]) if args.stress else []
     if "spy10" in designs:
         load_bars(["SPY"], *STRESS_SPAN, base_cfg)
     if "universe" in designs:
-        load_bars(UNIVERSES["stocks"], *STRESS_SPAN, base_cfg)
+        for syms in (own_syms.values() if own else [UNIVERSES["stocks"]]):
+            load_bars(list(syms), *STRESS_SPAN, base_cfg)
 
     modes = ["full"] if args.no_alloc else ["full", "alloc"]
     tasks = [("w", v, w, m) for v in variants for w in windows for m in modes]
@@ -828,9 +1194,9 @@ def main() -> None:
     with ProcessPoolExecutor(max_workers=args.jobs) as pool:
         def submit(kind, v, w, m):
             if kind == "w":
-                return pool.submit(run_window, v, w, m)
+                return pool.submit(run_window, v, w, m, own)
             if kind == "s":
-                return pool.submit(run_stress, v, w, m)
+                return pool.submit(run_stress, v, w, m, own)
             return pool.submit(run_null, v, w, m[0], m[1])
         futs = {submit(*t): t for t in tasks}
         for i, fut in enumerate(as_completed(futs), 1):
@@ -855,10 +1221,22 @@ def main() -> None:
             for r in rows for x in [r.pop("_regimes", None)] if x is not None and len(x)]
     evs  = [e.assign(variant=r["variant"], window=r["window"], mode=r["mode"])
             for r in rows for e in [r.pop("_events")] if e is not None and len(e)]
+    stamp = lambda r, x: x.assign(variant=r["variant"], window=r["window"], mode=r["mode"])
+    fls  = [stamp(r, x) for r in rows for x in [r.pop("_fills", None)] if x is not None and len(x)]
+    flt  = [stamp(r, x) for r in rows for x in [r.pop("_filter", None)] if x is not None and len(x)]
+    snav = {f"{r['variant']}|{r['scenario']}|{r['design']}": r.pop("_nav") for r in stress_rows}
     df, sdf, ndf = pd.DataFrame(rows), pd.DataFrame(stress_rows), pd.DataFrame(null_rows)
     if args.out:                       # saved first: a report that fails must not lose the runs
         out = Path(args.out)
         out.mkdir(parents=True, exist_ok=True)
+        if fls:
+            pd.concat(fls, ignore_index=True).to_csv(out / "fills.csv", index=False)
+        if flt:
+            pd.concat(flt, ignore_index=True).to_csv(out / "filter_log.csv", index=False)
+        if snav:
+            pd.DataFrame(snav).to_csv(out / "stress_navs.csv")
+        if own_syms:
+            (out / "universes.json").write_text(json.dumps(own_syms, indent=2))
         if navs:
             pd.DataFrame(navs).to_csv(out / "navs.csv")
         if expo:
@@ -877,10 +1255,14 @@ def main() -> None:
         print(f"\nWritten to {out.resolve()}")
     if rows:
         print_windows(df)
+    if rows and args.risk_table:
+        print_risk_table(df)
     if null_rows and rows:
         print_null(ndf, df)
     if stress_rows:
         print_stress(sdf)
+    if rows and args.budget is not None:
+        print_budget(budget_table(df, sdf, args.budget), args.budget)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,92 @@
+# Profile for a small account that takes MORE MARKET RISK than
+# settings_small.yaml.  It is not a default and nothing switches it on: it is
+# used only when named on the command line.
+#
+#   python main.py --config config/settings_aggressive.yaml --dry-run
+#   python tools/evaluate.py config/settings_aggressive.yaml --universe config \
+#          --windows select --stress universe --risk-table --budget 0.30
+#
+# READ THIS FIRST
+# ---------------
+# * More risk here means more BETA: a larger share of the account moving with
+#   the market, down as well as up.  It is not a better strategy.  The bot has
+#   no timing edge (docs/reports/allocation_edge.md); what this profile adds
+#   is exposure, and in the back-tests it paid for that exposure: 2.4-2.9% of
+#   the capital a year in slippage and 0.7-0.9% in fees on a 230 USD account
+#   (the stops trade a position out and back in 75-90 times a year).  Against
+#   simply holding SPY at the same beta it made 6.1% and 2.6% a year LESS in
+#   two of the three windows, and 1.6% more in the third.
+# * It was chosen by a rule fixed beforehand, not by its return: among six
+#   variants, the one with the highest beta to SPY whose max drawdown stays
+#   within a 30% budget in both selection windows and in the 2008, Covid,
+#   dot-com and overnight-gap stress scenarios.  Measured: beta 0.37, worst
+#   drawdown 21.9% (the 2008 scenario).  docs/reports/risk_and_news.md has
+#   every variant, including the ones not chosen.
+# * NOT VALIDATED.  The validation windows had been used by earlier studies;
+#   its one run on 2023-26 is reported as weak evidence only.  Paper-trade it
+#   forward before any real money — and on a paper account funded like the
+#   real one (a 100,000 USD paper account hides the pattern-day-trader limit,
+#   the minimum order sizes and the cent-rounded fees).
+# * SSO and QLD are 2× daily-reset funds.  They lose more than twice the
+#   index over a falling stretch that is also volatile, and pay financing and
+#   a 0.9% fee inside their price: over 2016-2026 SSO returned 8.9× where
+#   "SPY × 2 compounded daily" would have given 13.3×.  The back-tests use
+#   their real prices.  Alpaca lists both as tradable in fractions (checked
+#   through the API on the paper endpoint, 2026-11-15).
+#
+# Everything not listed is inherited from settings_small.yaml (and through it
+# from settings.yaml): fractional shares, 5 USD order and position floors,
+# leverage 1.0 on the account itself (no margin), the 1%-per-trade and 2.5%
+# whole-book risk rules, the weekly breakers.  The same values, pinned, are
+# config/variants/ra6_lev2.yaml — tests/test_risk_profile.py keeps the two in
+# step.
+
+extends: settings_small.yaml
+
+broker:
+  # Lever 2 and 3 — the universe.  SPY stays first: the HMM is fitted on it.
+  # One rung down (no leveraged fund): [SPY, QQQ, IWM].
+  symbols:
+    - SPY
+    - SSO     # ProShares Ultra S&P 500, 2× daily
+    - QLD     # ProShares Ultra QQQ, 2× daily
+  # What the stress scenarios need to know: a crash hits these at twice the
+  # daily move, compounded.  Sizing and the caps below stay in NAV terms.
+  leverage_factors:
+    SSO: 2.0
+    QLD: 2.0
+
+risk:
+  # Lever 1 — exposure caps.  settings.yaml: 0.80 with 1.0 / 0.6 / 0.3.
+  # 0.98, not 1.00: an account without margin needs room for slippage and fees.
+  max_exposure: 0.98
+  regime_exposure_mult:
+    low:  1.0     # → 98% of NAV in the calm regime
+    mid:  0.8     # → 78%
+    high: 0.5     # → 49%
+  max_single_position: 0.33     # three positions may fill the book (0.15 in settings.yaml)
+  max_concurrent: 3
+
+  # The two gates that keep a book of index funds near-empty, lifted.  With
+  # SPY held the correlation check refuses SSO on 98% of days and QLD on 84%;
+  # a value above 1.0 switches it off.  The funds hold the same market on
+  # purpose, so the exposure caps above are what limits this book.
+  correlation_reject: 1.01
+  correlation_reduce: 1.01
+  max_sector_exposure: 1.0
+
+  # Lever 4 — circuit breakers: NOT loosened in the chosen variant.  These
+  # are settings.yaml's values, written out so that loosening them is an edit
+  # to THIS file and never to settings.yaml.  The variant that loosened them
+  # (0.03 / 0.05 / 0.15: config/variants/ra4_caps_high_cb.yaml) stayed inside
+  # the budget too, with the deepest drawdown of the six (25% in the dot-com
+  # scenario).  Note what max_dd_from_peak is not: a cap on the drawdown.
+  # After a HALT_ALL the book restarts from a fresh peak, so two halts in a
+  # row cost 19% at 0.10 and 27.75% at 0.15.
+  daily_dd_reduce: 0.02
+  daily_dd_halt: 0.03
+  max_dd_from_peak: 0.10
+
+backtest:
+  # The regulatory fee Alpaca passes on, rounded up to the cent, on every sell.
+  sell_fee_usd: 0.01

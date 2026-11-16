@@ -608,6 +608,17 @@ class LiveTrader:
         self._dry_book: Dict[str, dict] = {}
         self._dry_realised_today: float = 0.0
 
+        # News / event entry filter (news.* in settings.yaml).  None while
+        # news.enabled is false, which is the default: every hook below is
+        # then a no-op.  See _init_news_filter().
+        self._entry_filter = None
+        self._news_feed    = None
+        self._news_scorer  = None
+        self._news_rows: Deque[dict] = collections.deque(maxlen=100)   # the filter's verdicts, newest last
+        self._news_status: Dict[str, dict] = {}                         # source → last outcome
+        self._news_ok: Dict[str, bool] = {}                             # source → was it usable last time
+        self._news_warned: set = set()                                  # (session, source) already logged
+
         # Telegram notifier (optional — no-op if credentials absent)
         from monitoring.telegram_notifier import TelegramNotifier
         self.telegram = TelegramNotifier.from_env()
@@ -649,6 +660,7 @@ class LiveTrader:
         # ── 4. RiskManager ────────────────────────────────────────────────────
         logger.info("[4/9] Initialising RiskManager …")
         self._init_risk_manager()
+        self._init_news_filter()
 
         # ── 5. PositionTracker sync ────────────────────────────────────────────
         logger.info("[5/9] Syncing positions from Alpaca …")
@@ -1277,6 +1289,207 @@ class LiveTrader:
         # (validate_signal, fill handler, main loop) triggers forced close on
         # halt — not only the main-loop call that used to pass a callback.
         self.circuit_breaker.set_force_close_callback(self._force_close_positions)
+
+    # ── News / event entry filter ─────────────────────────────────────────────
+
+    def _init_news_filter(self) -> None:
+        """
+        Build the entry filter (``news.*``) and start the thread that keeps
+        its cache fresh.  Never fatal: with the filter broken or off the bot
+        trades exactly as before.
+
+        The split is deliberate.  The refresh thread is the only thing that
+        talks to a news source; the trading loop only ever READS the disk
+        cache through the filter.  A source that hangs, throttles or dies can
+        therefore cost the loop neither time nor an exception — and the
+        filter itself is consulted in one place only, the session plan, where
+        a failure leaves the signal untouched.  Stops, trailing ratchets,
+        exits and the circuit breakers never go near it.
+        """
+        try:
+            from core.news_filter import EntryFilter
+            from data.news_feed import NewsFeed
+            feed = NewsFeed.from_config(self.config)
+            flt  = EntryFilter.from_config(self.config, feed=feed)
+        except Exception as exc:
+            logger.error("News filter could not be set up (%s) — trading without it.", exc)
+            return
+        if flt is None:
+            logger.info("News / event filter: off (news.enabled is false).")
+            return
+
+        self._entry_filter, self._news_feed = flt, feed
+        s = flt.settings
+        logger.warning(
+            "News / event filter: ON — %s; calendar=%s sentiment=%s action=%s",
+            "ENFORCED" if s.enforce else "shadow mode (verdicts are logged, never acted on)",
+            s.calendar_enabled, s.sentiment_enabled, s.action,
+        )
+        minutes  = float((self.config.get("news") or {}).get("refresh_minutes", 30) or 30)
+        interval = max(5.0, minutes) * 60.0
+
+        def _loop() -> None:
+            while not self._shutdown.is_set():
+                self._refresh_news_once()
+                self._shutdown.wait(interval)
+
+        threading.Thread(target=_loop, name="news-refresh", daemon=True).start()
+
+    def _refresh_news_once(self) -> None:
+        """One pass of the news-refresh thread: fetch, score, note what is down.  Never raises."""
+        feed, flt = self._news_feed, self._entry_filter
+        if feed is None or flt is None:
+            return
+        try:
+            now    = pd.Timestamp.now(tz="UTC")
+            needed = flt.sources_needed(self.symbols)
+            status = feed.refresh(
+                self.symbols, now - pd.Timedelta(days=5), now,
+                sources=[n for n in ("alpaca_news", "sec_edgar", "finnhub") if n in needed],
+            )
+            if "news_sentiment" in needed:
+                status["news_sentiment"] = self._score_new_headlines(now)
+            self._note_news_status(status, needed)
+        except Exception as exc:
+            logger.error("News refresh failed: %s", exc)
+
+    def _score_new_headlines(self, now: pd.Timestamp) -> dict:
+        """
+        Score the headlines the sentiment rule will read, with the model
+        already on disk (a download does not belong in a trading process:
+        ``python tools/news_cache.py … --score`` fetches it once).
+        """
+        stamp = now.isoformat(timespec="seconds")
+        out   = {"name": "news_sentiment", "configured": True, "ok": True,
+                 "checked_at": stamp, "last_ok": stamp, "error": ""}
+        try:
+            from data.news_sentiment import FinBertScorer, score_symbol
+            if self._news_scorer is None:
+                self._news_scorer = FinBertScorer(local_only=True, threads=2).load()
+            flt = self._entry_filter
+            for sym in self.symbols:
+                score_symbol(self._news_feed, flt.scores, self._news_scorer, sym,
+                             now - pd.Timedelta(days=5), now, flt.settings.max_symbols)
+        except Exception as exc:
+            out.update({"ok": False, "last_ok": None, "error": str(exc)[:300]})
+        return out
+
+    def _note_news_status(self, status: Dict[str, dict], needed: set) -> None:
+        """
+        Remember what each source came to and say so when one the filter
+        needs goes down or comes back — once per change, in the log, in the
+        event feed and on Telegram.
+        """
+        for name in sorted(needed):
+            st  = status.get(name) or {}
+            ok  = bool(st.get("ok")) and bool(st.get("configured", True))
+            was = self._news_ok.get(name)
+            self._news_ok[name] = ok
+            if ok and was is False:
+                logger.info("News source %s is back.", name)
+                self._record_event("news", f"source {name} is back")
+                self.telegram.notify_news_source(name, True, "")
+            elif not ok and was is not False:
+                error = str(st.get("error") or ("not configured" if not st.get("configured", True)
+                                                else "no answer"))
+                logger.warning(
+                    "News source %s is DOWN (%s) — the filter stands aside for the rules "
+                    "that need it; trading continues without them.", name, error,
+                )
+                self._record_event("news", f"source {name} down: {error}")
+                self.telegram.notify_news_source(name, False, error)
+        self._news_status = status
+
+    def _annotate_news(self, sym: str, signals: list, decision_day, session: pd.Timestamp) -> bool:
+        """
+        Ask the entry filter about ``sym``'s signals for this session and
+        record what it said.  Returns True when it forbids a NEW entry — the
+        symbol then sits the session out and gets no slot in the plan.
+
+        Returns False, and leaves the signals alone, when the filter is off
+        or fails: a broken filter must never stop a trade, let alone an exit.
+        """
+        flt = getattr(self, "_entry_filter", None)
+        if flt is None or not signals:
+            return False
+        try:
+            from core.news_filter import entry_blocked
+            pos  = self.position_tracker.positions.get(sym) if self.position_tracker else None
+            held = pos is not None and float(getattr(pos, "qty", 0.0) or 0.0) > 0
+            rows = flt.annotate(signals, decision_day, session, held=[sym] if held else [])
+        except Exception as exc:
+            logger.error("News filter failed for %s (%s) — signals left as they are.", sym, exc)
+            return False
+        for row in rows:
+            self._on_news_verdict(row)
+        return (not held) and any(entry_blocked(sg) for sg in signals)
+
+    def _on_news_verdict(self, row: dict) -> None:
+        """Log one verdict of the filter everywhere an operator looks.  Never raises."""
+        try:
+            row = {**row, "time": utcnow().isoformat(timespec="seconds"), "mode": self._mode_label()}
+            self._news_rows.append(row)
+            try:
+                from monitoring.web_dashboard import append_news_filter
+                append_news_filter(row)
+            except Exception as exc:
+                logger.debug("News filter log append failed: %s", exc)
+
+            symbol, session = row.get("symbol", "?"), row.get("exec_session", "?")
+            if row.get("action") in ("block", "scale"):
+                enforced = bool(row.get("enforced"))
+                verb = {"block": "held back", "scale": "sized down"}[row["action"]]
+                if not enforced:
+                    verb = f"would be {verb} (shadow mode — nothing changed)"
+                target = "add" if row.get("held") else "entry"
+                logger.info("NEWS FILTER  %s %s %s for session %s — %s",
+                            symbol, target, verb, session, row.get("reasons", ""))
+                self._record_event("news", f"{symbol} {target} {verb}: {row.get('reasons', '')}")
+                self.telegram.notify_news_filter(
+                    symbol=symbol, action=str(row["action"]), reasons=str(row.get("reasons", "")),
+                    enforced=enforced, held=bool(row.get("held")), dry_run=self.dry_run,
+                )
+            for source in filter(None, str(row.get("unavailable") or "").split(",")):
+                key = (session, source)
+                if key not in self._news_warned:
+                    self._news_warned.add(key)
+                    logger.warning(
+                        "News filter: %s could not vouch for session %s (first seen on %s) — "
+                        "that rule did not act; the signal goes on without it.",
+                        source, session, symbol,
+                    )
+        except Exception as exc:
+            logger.debug("News verdict logging failed: %s", exc)
+
+    def _news_block(self) -> dict:
+        """What the filter is, what it is waiting for and what it stopped — for the snapshot."""
+        flt = getattr(self, "_entry_filter", None)
+        if flt is None:
+            return {"enabled": False}
+        try:
+            s      = flt.settings
+            today  = _ny_today()
+            needed = flt.sources_needed(self.symbols)
+            status = self._news_status or (self._news_feed.status() if self._news_feed else {})
+            sources = [
+                {"name": name, "needed": name in needed,
+                 "configured": bool(st.get("configured", True)), "ok": st.get("ok"),
+                 "last_ok": st.get("last_ok"), "error": str(st.get("error") or "")}
+                for name, st in sorted(status.items())
+            ]
+            return {
+                "enabled":  True,
+                "enforce":  bool(s.enforce),
+                "action":   s.action,
+                "rules":    {"calendar": bool(s.calendar_enabled), "sentiment": bool(s.sentiment_enabled)},
+                "sources":  sources,
+                "upcoming": flt.upcoming(today, sessions=5, symbols=self.symbols)[:15],
+                "today":    [r for r in self._news_rows if r.get("exec_session") == str(today.date())],
+                "recent":   list(self._news_rows)[-20:],
+            }
+        except Exception as exc:
+            logger.debug("News block failed: %s", exc)
+            return {"enabled": True, "error": str(exc)[:200]}
 
     def _recover_snapshot(self) -> None:
         snap = _load_snapshot()
@@ -1940,7 +2153,7 @@ class LiveTrader:
         (an entry that never fills), the cap still never divides by fewer
         slots than are held.
         """
-        from core.risk_manager import plan_slots
+        from core.risk_manager import CORRELATION_REJECT, plan_slots
 
         wanted: List[str] = []
         for sym in self.symbols:
@@ -1958,7 +2171,14 @@ class LiveTrader:
                 logger.warning("Signal generation failed for %s: %s", sym, exc)
                 continue
             signals = list(signals or [])
+            # The news / event filter judges the session's signals here, once,
+            # on the bar they were generated from — the call the back-test
+            # makes on the same bar.  The verdict travels in the signals'
+            # metadata to the RiskManager; nothing else reads it.
+            news_blocked = self._annotate_news(sym, signals, completed.index[-1], session)
             self._day_signals[sym] = (session, signals)
+            if news_blocked:
+                continue                     # no entry today — no slot for it
             if self._reentry_blocked(sym, session):
                 logger.info(
                     "Session %s plan: %s held back — stopped out on %s, re-entry "
@@ -1978,7 +2198,12 @@ class LiveTrader:
             )
         price_hist = self._build_price_history()
         book = [s for s, v in self.position_tracker.get_notionals().items() if abs(v) > 0]
-        slots, refused = plan_slots(wanted, book, price_hist)
+        # The risk manager's own threshold (risk.correlation_reject), so the
+        # plan leaves out exactly the names the check will turn away.
+        reject = getattr(getattr(self, "risk_manager", None), "correlation_reject", None)
+        if not isinstance(reject, (int, float)):
+            reject = CORRELATION_REJECT
+        slots, refused = plan_slots(wanted, book, price_hist, float(reject))
         for sym, corr, other in refused:
             logger.info(
                 "Session %s plan: %s left out — correlation %.2f with %s "
@@ -3022,6 +3247,7 @@ class LiveTrader:
                                    for s, (d, px) in self._stop_outs.items()},
             "positions_detail":   self._positions_detail(metrics),
             "recent_events":      list(self._recent_events),
+            "news":               self._news_block(),
         }
         _save_snapshot(state)
         self._append_state_history(state)
@@ -3213,6 +3439,7 @@ class LiveTrader:
             "dry_run":          self.dry_run,
             "positions":        positions_keys,
             "positions_detail": positions_detail,
+            "news":             self._news_block(),
         }
 
     def _pause_signals(self) -> None:

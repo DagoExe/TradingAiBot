@@ -1,0 +1,9 @@
+# Risk-profile study, rung 4: rung 3 with the circuit breakers loosened.
+# 15% from the peak because two halts in a row (the book restarts from a
+# fresh peak 21 bars after a HALT_ALL) then cost 27.75%: what a 30% budget
+# can hold.  The weekly breakers stay where they are.
+extends: ra3_caps_high.yaml
+risk:
+  daily_dd_reduce: 0.03
+  daily_dd_halt: 0.05
+  max_dd_from_peak: 0.15

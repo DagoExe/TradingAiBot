@@ -74,6 +74,7 @@ BARS_PATH      = ROOT / "state_bars.json"
 HISTORY_PATH   = ROOT / "logs" / "state_history.jsonl"
 TRADES_PATH    = ROOT / "logs" / "trade_log.jsonl"
 FILLS_PATH     = ROOT / "logs" / "fill_log.jsonl"
+NEWS_LOG_PATH  = ROOT / "logs" / "news_filter.jsonl"
 INDEX_PATH     = Path(__file__).resolve().parent / "web_static" / "index.html"
 
 # RiskManager writes this on a HALT_ALL and nothing deletes it automatically.
@@ -460,6 +461,8 @@ def build_state_payload(
         },
 
         "events": list(snap.get("recent_events") or [])[-25:],
+
+        "news": _news_block(snap.get("news")),
     })
 
     # Open P&L summed from the rows, not read from pnl_today: that field is
@@ -1127,6 +1130,57 @@ def read_trades(
     if limit and limit > 0:
         rows = rows[-limit:]
     return rows
+
+
+def append_news_filter(
+    record: dict,
+    path: Path = NEWS_LOG_PATH,
+    retention_days: int = TRADES_RETENTION_DAYS,
+    force_prune: bool = False,
+) -> None:
+    """
+    Append one verdict of the news / event filter to ``logs/news_filter.jsonl``:
+    an entry it held back (or, in shadow mode, would have), or a source it
+    could not use.  This is the record a forward paper run is judged on —
+    which entries the filter stopped, why, and (joined with the fill log)
+    what became of the ones it only watched.
+
+    Never raises: it is written from the trading loop's session plan.
+    """
+    _append_jsonl(record, Path(path), retention_days, force_prune, "news filter log")
+
+
+def _news_block(raw: Any) -> dict:
+    """
+    The snapshot's ``news`` block, shaped for the page: always the same keys,
+    lists capped, nothing but plain values.  ``{"enabled": False}`` when the
+    filter is off or the snapshot predates it.
+    """
+    if not isinstance(raw, dict) or not raw.get("enabled"):
+        return {"enabled": False, "enforce": False, "action": "block",
+                "rules": {"calendar": False, "sentiment": False},
+                "sources": [], "upcoming": [], "today": [], "recent": []}
+
+    def rows(key: str, keep: tuple, cap: int) -> List[dict]:
+        out = []
+        for item in list(raw.get(key) or [])[-cap:]:
+            if isinstance(item, dict):
+                out.append({k: item.get(k) for k in keep})
+        return out
+
+    rules = raw.get("rules") if isinstance(raw.get("rules"), dict) else {}
+    verdict = ("time", "decision", "exec_session", "symbol", "action", "enforced", "held",
+               "reasons", "unavailable")
+    return {
+        "enabled":  True,
+        "enforce":  bool(raw.get("enforce", False)),
+        "action":   str(raw.get("action") or "block"),
+        "rules":    {"calendar": bool(rules.get("calendar")), "sentiment": bool(rules.get("sentiment"))},
+        "sources":  rows("sources", ("name", "needed", "configured", "ok", "last_ok", "error"), 10),
+        "upcoming": rows("upcoming", ("kind", "symbol", "label", "session", "timing", "time", "blocks"), 15),
+        "today":    rows("today", verdict, 30),
+        "recent":   rows("recent", verdict, 20),
+    }
 
 
 def append_fill(

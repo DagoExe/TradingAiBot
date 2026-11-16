@@ -379,6 +379,58 @@ def render_events(payload: Dict[str, Any]) -> str:
     )
 
 
+_NEWS_SOURCE_NAMES = {
+    "calendar_file":  "macro calendar file",
+    "alpaca_news":    "Alpaca news",
+    "sec_edgar":      "SEC EDGAR",
+    "finnhub":        "Finnhub",
+    "news_sentiment": "sentiment model",
+}
+
+
+def render_news(news: Optional[Dict[str, Any]]) -> str:
+    """
+    The news / event filter in a few lines: what is coming, what it held back
+    today, which source it cannot use.  Empty string while the filter is off,
+    so callers can append it unconditionally.
+    """
+    if not isinstance(news, dict) or not news.get("enabled"):
+        return ""
+    mode  = "enforced" if news.get("enforce") else "shadow — logs only"
+    lines = [f"🗞 <b>News / event filter</b> <i>({_esc(mode)})</i>"]
+
+    upcoming = [e for e in (news.get("upcoming") or []) if isinstance(e, dict)]
+    if upcoming:
+        lines.append("<b>Coming up</b>")
+        for ev in upcoming[:8]:
+            stops = ", ".join(str(d)[5:] for d in (ev.get("blocks") or []))
+            tail  = f" — no entries {_esc(stops)}" if stops else ""
+            lines.append(f"  • <code>{_esc(str(ev.get('session', ''))[5:])}</code> "
+                         f"{_esc(ev.get('label') or ev.get('kind') or '?')}{tail}")
+    else:
+        lines.append("<i>No scheduled event in the next 5 sessions.</i>")
+
+    today = [r for r in (news.get("today") or [])
+             if isinstance(r, dict) and r.get("action") in ("block", "scale")]
+    if today:
+        lines.append("<b>Held back today</b>" if news.get("enforce")
+                     else "<b>Would have been held back today</b>")
+        for row in today[:10]:
+            what = "add" if row.get("held") else "entry"
+            lines.append(f"  • <code>{_esc(row.get('symbol', '?'))}</code> {what}: "
+                         f"{_esc(row.get('reasons') or '')}")
+    else:
+        lines.append("<i>Nothing held back today.</i>")
+
+    down = [s for s in (news.get("sources") or [])
+            if isinstance(s, dict) and s.get("needed") and not (s.get("ok") and s.get("configured", True))]
+    for src in down:
+        name = _NEWS_SOURCE_NAMES.get(str(src.get("name")), str(src.get("name")))
+        lines.append(f"⚠️ {_esc(name)} unavailable — that rule is standing aside"
+                     f"{': ' + _esc(str(src.get('error'))[:80]) if src.get('error') else ''}")
+    return "\n".join(lines)
+
+
 def _age_line(payload: Dict[str, Any]) -> str:
     """``updated 14s ago · 2026-08-09 15:04 UTC`` footer shared by every view."""
     age = payload.get("age_seconds")
@@ -480,6 +532,7 @@ class TelegramNotifier:
         "circuit_breaker": "circuit_breaker",
         "daily_summary":  "daily_summary",
         "error":          "errors",
+        "news":           "news",
     }
 
     def __init__(self, bot_token: str = "", chat_id: str = "") -> None:
@@ -844,6 +897,50 @@ class TelegramNotifier:
             f"\n<i>{_ts_utc()}</i>"
         )
 
+    def notify_news_filter(
+        self,
+        symbol:   str,
+        action:   str,
+        reasons:  str,
+        enforced: bool,
+        held:     bool = False,
+        dry_run:  bool = False,
+    ) -> None:
+        """An entry or add the news / event filter held back — or, in shadow mode, would have."""
+        if not self._alert_enabled("news"):
+            return
+        what    = "add" if held else "entry"
+        verb    = "held back" if action == "block" else "sized down"
+        dry_tag = " <i>[DRY-RUN]</i>" if dry_run else ""
+        if enforced:
+            title, note = f"🗞 <b>{_esc(symbol)} {what} {verb}{dry_tag}</b>", \
+                "No new buying in this symbol this session. Stops and exits are unaffected."
+        else:
+            title, note = f"🗞 <b>{_esc(symbol)} {what} would be {verb}{dry_tag}</b>", \
+                "Shadow mode: logged only, the bot trades as usual."
+        self._send(
+            f"{title}\n\n"
+            f"<b>Why:</b> {_esc(reasons)}\n"
+            f"<i>{note}</i>\n"
+            f"\n<i>{_ts_short()}</i>"
+        )
+
+    def notify_news_source(self, name: str, ok: bool, error: str = "") -> None:
+        """A source the news / event filter needs went down, or came back."""
+        if not self._alert_enabled("news"):
+            return
+        label = _NEWS_SOURCE_NAMES.get(str(name), str(name))
+        if ok:
+            self._send(f"🗞 <b>News filter: {_esc(label)} is back</b>\n\n<i>{_ts_short()}</i>")
+            return
+        self._send(
+            f"⚠️ <b>News filter: {_esc(label)} unavailable</b>\n\n"
+            f"<b>Error:</b> {_esc(str(error)[:200])}\n"
+            f"<i>The rules that need it stand aside; the bot keeps trading without them. "
+            f"Stops, exits and circuit breakers do not depend on it.</i>\n"
+            f"\n<i>{_ts_short()}</i>"
+        )
+
     def notify_daily_summary(
         self,
         nav:          float,
@@ -853,6 +950,7 @@ class TelegramNotifier:
         positions:    List[str],
         daily_trades: int,
         dry_run:      bool = False,
+        news:         Optional[Dict[str, Any]] = None,
     ) -> None:
         if not self._alert_enabled("daily_summary"):
             return
@@ -863,6 +961,7 @@ class TelegramNotifier:
             "\n".join(f"  • <code>{_esc(p)}</code>" for p in positions)
             or "  <i>—</i>"
         )
+        news_block = render_news(news)
         self._send(
             f"📊 <b>Daily Summary — {date_str}</b>\n\n"
             f"<pre>"
@@ -874,6 +973,7 @@ class TelegramNotifier:
             f"{'Mode':<16} {'DRY-RUN' if dry_run else 'PAPER':>12}\n"
             f"</pre>\n"
             f"{pnl_icon} <b>Open positions:</b>\n{pos_lines}"
+            + (f"\n\n{news_block}" if news_block else "")
         )
         self.send_equity_chart(caption=f"📊 Session equity — {date_str}")
 
@@ -1687,6 +1787,7 @@ class TelegramNotifier:
                     positions    = list(state.get("positions", [])),
                     daily_trades = _i(state.get("daily_trades")),
                     dry_run      = bool(state.get("dry_run", False)),
+                    news         = state.get("news"),
                 )
             except Exception as exc:
                 logger.error("Telegram daily-summary callback failed: %s", exc)

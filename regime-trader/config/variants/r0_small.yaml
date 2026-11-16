@@ -1,0 +1,23 @@
+# Risk-profile study (docs/reports/risk_and_news.md) — the REFERENCE: today's
+# small-account profile, with every value the study varies pinned explicitly
+# so this line does not move if settings.yaml or settings_small.yaml change.
+# The regulatory fee Alpaca passes on is charged on every sell.
+extends: ../settings_small.yaml
+broker:
+  symbols: [SPY, QQQ, IWM]
+  leverage_factors: {}
+risk:
+  max_exposure: 0.80
+  regime_exposure_mult: {low: 1.0, mid: 0.6, high: 0.3}
+  max_single_position: 0.15
+  max_concurrent: 3
+  exposure_split: first_come
+  correlation_reject: 0.85
+  correlation_reduce: 0.70
+  max_sector_exposure: 0.30
+  daily_dd_reduce: 0.02
+  daily_dd_halt: 0.03
+  max_dd_from_peak: 0.10
+backtest:
+  sizing: per_symbol
+  sell_fee_usd: 0.01

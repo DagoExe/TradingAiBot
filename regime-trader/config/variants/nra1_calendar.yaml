@@ -1,0 +1,6 @@
+# News-filter study on the riskier profile, B1: the event calendar ENFORCED.
+extends: nra0_shadow.yaml
+news:
+  enforce: true
+  sentiment:
+    enabled: false

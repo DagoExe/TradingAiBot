@@ -1,0 +1,6 @@
+# Risk-profile study, rung 5: rung 3 with one slot in a 2x S&P 500 fund (SSO)
+# instead of IWM.  The account itself stays unleveraged.
+extends: ra3_caps_high.yaml
+broker:
+  symbols: [SPY, QQQ, SSO]
+  leverage_factors: {SSO: 2.0}
