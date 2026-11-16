@@ -8,6 +8,7 @@ its own data.  No test here touches the network.
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 import pandas as pd
@@ -69,11 +70,30 @@ class Session:
         return item
 
 
+class DownSession:
+    """
+    Every GET fails the way ``requests`` fails when the network is down: the
+    text of the error carries the whole URL, query string included.
+    """
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        import requests
+        asked = requests.Request("GET", url, params=params).prepare().url
+        raise requests.ConnectionError(
+            f"HTTPSConnectionPool(host='x.test', port=443): Max retries exceeded with url: {asked}")
+
+
 def _http(*responses, retries=4):
     clock = Clock()
     http  = HttpClient(RateLimiter(1000, 1.0, clock, clock.sleep), Session(*responses),
                        max_retries=retries, sleep=clock.sleep, clock=clock)
     return http, clock
+
+
+def _down_http(retries=1):
+    clock = Clock()
+    return HttpClient(RateLimiter(1000, 1.0, clock, clock.sleep), DownSession(),
+                      max_retries=retries, sleep=clock.sleep, clock=clock)
 
 
 # ── rate limiter ─────────────────────────────────────────────────────────────
@@ -248,7 +268,24 @@ class TestFinnhub:
         rows = FinnhubProvider("k", http).fetch("AAPL", pd.Timestamp("2024-05-01").date(),
                                                 pd.Timestamp("2024-08-31").date())
         assert rows == [{"date": "2024-05-02", "hour": ""}, {"date": "2024-08-01", "hour": "amc"}]
-        assert http._session.calls[0]["params"]["token"] == "k"
+
+    def test_the_key_travels_in_a_header_never_in_the_url(self):
+        http, _ = _http(Response(200, {"earningsCalendar": []}))
+        FinnhubProvider("k3y", http).fetch("AAPL", pd.Timestamp("2024-05-01").date(),
+                                           pd.Timestamp("2024-08-31").date())
+        call = http._session.calls[0]
+        assert call["headers"] == {"X-Finnhub-Token": "k3y"}
+        assert call["params"] == {"from": "2024-05-01", "to": "2024-08-31", "symbol": "AAPL"}
+        assert "k3y" not in call["url"]
+
+    def test_a_network_error_does_not_carry_the_key(self):
+        # requests names the URL it was asking for in the error.  The key used
+        # to be in that URL, and the error is logged and shown as it is.
+        with pytest.raises(SourceUnavailable) as err:
+            FinnhubProvider("s3cr3t-k3y", _down_http()).fetch(
+                "AAPL", pd.Timestamp("2024-05-01").date(), pd.Timestamp("2024-08-31").date())
+        assert "symbol=AAPL" in str(err.value)          # the URL is in the text…
+        assert "s3cr3t-k3y" not in str(err.value)       # …and the key is not in the URL
 
     def test_without_a_key_it_is_not_configured(self):
         with pytest.raises(SourceUnavailable, match="FINNHUB_API_KEY"):
@@ -518,6 +555,39 @@ class TestCoverageSpans:
         feed = _feed(tmp_path)
         assert feed.news_spans("AAPL") == [(D("2024-01-01"), D("2024-02-01"))]
         assert feed.news_covered("AAPL", D("2024-01-10"), D("2024-01-11"))
+
+
+class TestCredentialsStayOutOfTheUrl:
+    """
+    The text of a network error names the URL that was asked for, and the feed
+    logs that text and hands it to the dashboard and to Telegram as it is.  A
+    credential must therefore never be part of a URL.
+    """
+
+    def test_every_provider_sends_its_credential_in_a_header(self):
+        day = pd.Timestamp("2024-05-01", tz="UTC")
+        http, _ = _http(Response(200, {"news": [], "next_page_token": None}),
+                        Response(200, {"0": {"cik_str": 320193, "ticker": "AAPL", "title": "Apple"}}),
+                        Response(200, {"filings": {"recent": BLOCK, "files": []}}),
+                        Response(200, {"earningsCalendar": []}))
+        AlpacaNewsProvider("id-s3cr3t", "key-s3cr3t", http).fetch("AAPL", day, day + pd.Timedelta(days=1))
+        edgar = EdgarProvider("Jane Doe s3cr3t@example.com", http)
+        edgar.tickers()
+        edgar.fetch(320193)
+        FinnhubProvider("finnhub-s3cr3t", http).fetch("AAPL", day.date(), day.date())
+        calls = http._session.calls
+        assert len(calls) == 4
+        for call in calls:
+            assert "s3cr3t" not in call["url"] and "s3cr3t" not in json.dumps(call["params"])
+            assert "s3cr3t" in json.dumps(call["headers"])
+
+    def test_a_network_error_keeps_the_key_out_of_the_status_and_the_log(self, tmp_path, caplog):
+        feed = _feed(tmp_path, finnhub=FinnhubProvider("s3cr3t-k3y", _down_http()))
+        with caplog.at_level(logging.INFO):
+            assert feed.refresh_earnings(["AAPL"], "2024-01-01", "2024-02-01") is False
+        error = feed.status()["finnhub"]["error"]
+        assert "symbol=AAPL" in error and "s3cr3t-k3y" not in error
+        assert "Finnhub refresh failed" in caplog.text and "s3cr3t-k3y" not in caplog.text
 
 
 class TestRefusedSources:

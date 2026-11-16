@@ -243,6 +243,10 @@ class HttpClient:
     * Any other 4xx (a bad key, a malformed request): no retry.
 
     After ``max_retries`` further attempts it raises :class:`SourceUnavailable`.
+
+    A credential belongs in ``headers``, never in ``url`` or ``params``: the
+    text of a network error names the whole URL, query string included, and
+    callers log that text and show it (dashboard, Telegram) as it is.
     """
 
     def __init__(
@@ -457,8 +461,14 @@ class FinnhubProvider:
         """Earnings dates of ``symbol``: ``{date, hour}`` with hour bmo / amc / dmh / ''."""
         if not self.configured:
             raise SourceUnavailable("FINNHUB_API_KEY not set")
-        data = self.http.get_json(self.URL, params={
-            "from": str(start), "to": str(end), "symbol": symbol, "token": self._key})
+        # The key goes in a header, never in the URL (see HttpClient): as
+        # ``?token=`` a network error would carry it into the log, the
+        # dashboard and the Telegram alert.
+        data = self.http.get_json(
+            self.URL,
+            params={"from": str(start), "to": str(end), "symbol": symbol},
+            headers={"X-Finnhub-Token": self._key},
+        )
         return self.parse(data, symbol)
 
     @staticmethod
