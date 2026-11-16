@@ -18,9 +18,30 @@ That is not hypothetical: moving the dashboard's public URL into .env on
 code.  Clearing the variables here keeps every test's starting point the
 same everywhere.  A test that wants one of them set does it explicitly with
 ``monkeypatch``, which applies after this fixture.
+
+The bot's real logs/ stay out of the tests
+------------------------------------------
+The bot appends to ``logs/fill_log.jsonl``, ``logs/trade_log.jsonl``,
+``logs/state_history.jsonl``, ``logs/news_filter.jsonl`` and
+``logs/dry_run_trades.jsonl``, and the dashboard reads the first four back.
+Until 2026-11-16 two tests wrote into them on every run — a simulated SPY
+round trip (10 shares, 500 → 550) into the fill log, and a 0.016 SPY dry-run
+buy into the dry-run log — in the folder of whoever ran the suite, where the
+dashboard's fills chart would read them as the bot's own.
+
+``_bot_logs_go_to_tmp`` (autouse) points those writers, and the readers that go
+with them, at a folder under the test's ``tmp_path``.  The dashboard's paths
+are default arguments, evaluated once when the module is imported, so patching
+the module constant alone changes nothing: it is each function's ``__defaults__``
+that gets replaced.  They are found by looking for paths under ``<root>/logs``,
+so a new ``ROOT / "logs" / ...`` constant in that module is covered without
+being listed here.
 """
 
 from __future__ import annotations
+
+import inspect
+from pathlib import Path
 
 import pytest
 
@@ -39,3 +60,65 @@ def _isolate_dashboard_env(monkeypatch):
     """Every test starts from a clean dashboard environment."""
     for name in _DASHBOARD_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+
+
+def _functions_of(module):
+    """Every function defined in *module*, at the top level or as a method."""
+    for obj in list(vars(module).values()):
+        if getattr(obj, "__module__", None) != module.__name__:
+            continue
+        if inspect.isfunction(obj):
+            yield obj
+        elif inspect.isclass(obj):
+            for member in list(vars(obj).values()):
+                func = getattr(member, "__func__", member)      # static / class methods
+                if inspect.isfunction(func):
+                    yield func
+
+
+def _swap_path_defaults(monkeypatch, module, moved: dict) -> None:
+    """
+    Make every default argument in *module* that names a key of *moved* name
+    its value instead.
+
+    A default is evaluated once, when the ``def`` runs.  Replacing
+    ``web_dashboard.FILLS_PATH`` afterwards does nothing for
+    ``def append_fill(record, path=FILLS_PATH)``: the call reads the function's
+    own ``__defaults__`` (or ``__kwdefaults__`` for a keyword-only parameter).
+    """
+    def swapped(value):
+        return moved.get(value, value) if isinstance(value, Path) else value
+
+    for func in _functions_of(module):
+        defaults = func.__defaults__
+        if defaults and any(swapped(d) is not d for d in defaults):
+            monkeypatch.setattr(func, "__defaults__", tuple(swapped(d) for d in defaults))
+        keyword = func.__kwdefaults__
+        if keyword and any(swapped(v) is not v for v in keyword.values()):
+            monkeypatch.setattr(func, "__kwdefaults__", {k: swapped(v) for k, v in keyword.items()})
+
+
+@pytest.fixture(autouse=True)
+def _bot_logs_go_to_tmp(monkeypatch, tmp_path):
+    """The logs the bot appends to land in this test's tmp_path, not in the real logs/."""
+    logs = tmp_path / "bot-logs"        # created by the writers, when they first write
+
+    try:
+        from broker import order_executor
+    except ImportError:                 # a test that needs it fails on its own import
+        pass
+    else:
+        # Read when the trade is written, so replacing the constant is enough.
+        monkeypatch.setattr(order_executor, "_DRY_RUN_TRADES_PATH", logs / "dry_run_trades.jsonl")
+
+    try:
+        from monitoring import web_dashboard
+    except ImportError:
+        return
+    real = web_dashboard.ROOT / "logs"
+    moved = {}
+    for name, value in list(vars(web_dashboard).items()):
+        if isinstance(value, Path) and real in value.parents:
+            moved[value] = logs / value.relative_to(real)
+            monkeypatch.setattr(web_dashboard, name, moved[value])
+    _swap_path_defaults(monkeypatch, web_dashboard, moved)
