@@ -32,8 +32,9 @@ before and after the run, on purpose: a bot running in the same folder while
 the suite runs changes ``logs/`` as well, and that must not turn the suite red.
 
 What it cannot see: a child process, and a C library that opens files itself.
-No test starts a subprocess today.  pytest's own output files (``--junitxml``,
-``--log-file``) must not be pointed into a protected folder.
+None of the bot's tests starts a subprocess that could write there.  pytest's
+own output files (``--junitxml``, ``--log-file``) must not be pointed into a
+protected folder.
 
 Only operations that can create, change or remove something are refused.
 Reading is never touched.

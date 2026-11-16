@@ -9,7 +9,7 @@ fails the test that made it.
         names the real folder (a new one added later in a form the redirect does
         not know is caught here)
   RG-2  the guard refuses every way of creating, changing or removing a file in
-        a protected folder, and never refuses a read
+        a protected folder, never refuses a read, and ignores other processes
   RG-3  a refusal is recorded against the test that caused it, and one that
         belongs to no test is still reported at the end of the run
 
@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import importlib
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -148,6 +150,21 @@ class TestGuardRefusesWrites:
         (twin / "fine.txt").write_bytes(b"fine")
         (fenced.outside / "fine.txt").write_bytes(b"fine")
 
+        assert not fenced.refused
+
+    def test_another_process_is_not_the_suites_business(self, fenced):
+        """RG-2: a bot running in the same folder while the suite runs writes to it
+        too, and that must not turn the suite red — the guard watches this process,
+        it does not compare the folder before and after.  Anyone tempted to make it
+        do that should read why this test is here."""
+        target = fenced.path / "from-another-process.jsonl"
+
+        subprocess.run(
+            [sys.executable, "-I", "-c", "import sys; open(sys.argv[1], 'ab').write(b'x')", str(target)],
+            check=True,
+        )
+
+        assert target.read_bytes() == b"x"
         assert not fenced.refused
 
     def test_protection_ends_with_the_block(self, tmp_path):
