@@ -306,3 +306,17 @@ class TestInTheBacktest:
         bt = Backtester(cfg, SYMS)
         assert bt._entry_filter is None
         assert len(bt.run(bars, verbose=False).metadata["filter_log"]) == 0
+
+
+def test_every_position_in_the_fills_log_is_closed_before_it_is_opened_again(baseline):
+    """Stops, breaker exits and the end of a fold all leave a line: the log alone gives each position's life."""
+    for name in ("off", "enforced"):
+        fills = baseline[name][2]
+        assert "fold" in set(fills["kind"])
+        for symbol, g in fills.groupby("symbol", sort=False):
+            qty = 0.0
+            for f in g.itertuples():
+                qty += f.qty if f.side == "buy" else -f.qty
+                assert qty > -1e-6, (name, symbol, f.timestamp)
+                if f.kind in ("stop", "breaker", "fold"):
+                    assert abs(qty) < 1e-6, (name, symbol, f.timestamp, f.kind)

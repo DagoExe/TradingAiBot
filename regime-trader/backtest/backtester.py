@@ -1010,6 +1010,22 @@ class Backtester:
 
         self._halt_left = halt_left if sim_cb else 0
 
+        # The next fold starts flat, from this fold's last NAV: whatever is
+        # still held is let go at the last close, for nothing.  That has
+        # always been so; it is now WRITTEN DOWN (kind "fold"), because
+        # without it the fills log shows a position bought in one fold and
+        # bought again in the next with no sale between.  It is not a trade:
+        # no slippage, no fee, and the cost figures leave it out.
+        if nav_records:
+            for sym in self.symbols:
+                qty = state.positions.get(sym, 0.0)
+                if qty > 1e-9:
+                    self._fills.append({
+                        "timestamp": ts, "symbol": sym, "side": "sell", "qty": qty,
+                        "price": close_prices[sym], "notional": qty * close_prices[sym],
+                        "slippage": 0.0, "fee": 0.0, "kind": "fold", "opens": False,
+                    })
+
         nav_series = pd.Series(
             [r["nav"] for r in nav_records],
             index=pd.DatetimeIndex([r["timestamp"] for r in nav_records]),

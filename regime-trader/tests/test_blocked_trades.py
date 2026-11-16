@@ -100,3 +100,22 @@ def test_the_report_prints(capsys):
     out = capsys.readouterr().out
     assert "refused by the filter" in out and "… for sentiment" in out and "… for earnings" in out
     assert "verdicts: 4 (3 on a symbol not held, of which 2 had an entry behind them; 1 on a held symbol" in out
+
+
+def test_a_position_held_at_the_end_of_a_fold_ends_there():
+    """The walk-forward starts each fold flat; the log says so, and the costs leave that line out."""
+    fills = pd.DataFrame([
+        _fill("2024-03-04", "AAPL", "buy", 10, 100.0),
+        _fill("2024-03-08", "AAPL", "sell", 10, 103.0, "fold"),        # last close of the fold
+        _fill("2024-03-12", "AAPL", "buy", 10, 104.0),                 # bought again in the next
+        _fill("2024-03-13", "AAPL", "sell", 10, 101.0, "stop"),
+    ])
+    trips = ev.round_trips(fills)
+    assert [(r.entry, r.exit, r.exit_kind) for r in trips.itertuples()] == [
+        ("2024-03-04", "2024-03-08", "fold"), ("2024-03-12", "2024-03-13", "stop")]
+    assert trips["pnl"].iloc[0] == pytest.approx(0.03)
+    nav = pd.Series(1000.0, index=pd.bdate_range("2024-03-01", periods=253))
+    with_fold = ev.cost_metrics(fills.assign(timestamp=pd.to_datetime(fills["timestamp"])), nav)
+    without   = ev.cost_metrics(fills[fills["kind"] != "fold"].assign(
+        timestamp=lambda d: pd.to_datetime(d["timestamp"])), nav)
+    assert with_fold == without and with_fold["sells_yr"] == pytest.approx(1.0)

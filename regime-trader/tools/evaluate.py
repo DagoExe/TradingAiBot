@@ -233,6 +233,8 @@ def cost_metrics(fills: pd.DataFrame | None, nav: pd.Series) -> dict:
     out = {"slip_yr": 0.0, "fee_yr": 0.0, "turnover_yr": 0.0, "fills_yr": 0.0,
            "sells_yr": 0.0, "day_trades": 0, "day_trades_5d": 0}
     nav = nav.dropna()
+    if fills is not None and len(fills) and "kind" in fills:
+        fills = fills[fills["kind"] != "fold"]       # the end of a fold is a bookkeeping line, not a trade
     if fills is None or len(fills) == 0 or len(nav) < 2:
         return out
     years = max(len(nav) - 1, 1) / 252.0
@@ -647,10 +649,11 @@ def round_trips(fills: pd.DataFrame) -> pd.DataFrame:
     """
     The positions a run opened and closed, one row each, from its fills in
     the order they happened: ``symbol``, ``entry`` and ``exit`` (New York
-    dates), ``exit_kind`` (the fill that closed it: stop / breaker / order),
-    ``pnl`` (everything received over everything paid, minus one; adds and
-    partial sales included, fees taken off).  A position still open at the
-    end has no exit and no P&L.
+    dates), ``exit_kind`` (the fill that closed it: stop / breaker / order,
+    or ``fold`` — the walk-forward starts every fold flat, so a position held
+    at a fold's last close ends there), ``pnl`` (everything received over
+    everything paid, minus one; adds and partial sales included, fees taken
+    off).  A position still open at the end has no exit and no P&L.
     """
     cols = ["symbol", "entry", "exit", "exit_kind", "pnl"]
     if fills is None or not len(fills):
