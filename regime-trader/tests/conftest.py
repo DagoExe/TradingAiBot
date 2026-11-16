@@ -29,21 +29,29 @@ round trip (10 shares, 500 → 550) into the fill log, and a 0.016 SPY dry-run
 buy into the dry-run log — in the folder of whoever ran the suite, where the
 dashboard's fills chart would read them as the bot's own.
 
-``_bot_logs_go_to_tmp`` (autouse) points those writers, and the readers that go
-with them, at a folder under the test's ``tmp_path``.  The dashboard's paths
-are default arguments, evaluated once when the module is imported, so patching
-the module constant alone changes nothing: it is each function's ``__defaults__``
-that gets replaced.  They are found by looking for paths under ``<root>/logs``,
-so a new ``ROOT / "logs" / ...`` constant in that module is covered without
-being listed here.
+Two layers keep that from coming back:
+
+* ``_bot_logs_go_to_tmp`` (autouse) points those writers, and the readers that
+  go with them, at a folder under the test's ``tmp_path``.  The dashboard's
+  paths are default arguments, evaluated once when the module is imported, so
+  patching the module constant alone changes nothing: it is each function's
+  ``__defaults__`` that gets replaced.  They are found by looking for paths
+  under ``<root>/logs``, so a new ``ROOT / "logs" / ...`` constant in that
+  module is covered without being listed here.
+* ``real_logs_guard`` (its docstring has the details) refuses any write that
+  still reaches the real folder and fails the test that made it.  That is what
+  finds a writer nobody has redirected yet.
 """
 
 from __future__ import annotations
 
-import inspect
 from pathlib import Path
 
 import pytest
+
+import real_logs_guard
+
+real_logs_guard.install()
 
 
 #: Environment variables that override monitoring.web_dashboard settings.
@@ -62,20 +70,6 @@ def _isolate_dashboard_env(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
-def _functions_of(module):
-    """Every function defined in *module*, at the top level or as a method."""
-    for obj in list(vars(module).values()):
-        if getattr(obj, "__module__", None) != module.__name__:
-            continue
-        if inspect.isfunction(obj):
-            yield obj
-        elif inspect.isclass(obj):
-            for member in list(vars(obj).values()):
-                func = getattr(member, "__func__", member)      # static / class methods
-                if inspect.isfunction(func):
-                    yield func
-
-
 def _swap_path_defaults(monkeypatch, module, moved: dict) -> None:
     """
     Make every default argument in *module* that names a key of *moved* name
@@ -89,7 +83,7 @@ def _swap_path_defaults(monkeypatch, module, moved: dict) -> None:
     def swapped(value):
         return moved.get(value, value) if isinstance(value, Path) else value
 
-    for func in _functions_of(module):
+    for func in real_logs_guard.iter_functions(module):
         defaults = func.__defaults__
         if defaults and any(swapped(d) is not d for d in defaults):
             monkeypatch.setattr(func, "__defaults__", tuple(swapped(d) for d in defaults))
@@ -122,3 +116,29 @@ def _bot_logs_go_to_tmp(monkeypatch, tmp_path):
             moved[value] = logs / value.relative_to(real)
             monkeypatch.setattr(web_dashboard, name, moved[value])
     _swap_path_defaults(monkeypatch, web_dashboard, moved)
+
+
+@pytest.fixture(autouse=True)
+def _real_logs_stay_untouched():
+    """Fail a test that wrote to the bot's real logs/ (the write itself was refused)."""
+    mark = real_logs_guard.GUARD.mark()
+    yield
+    problem = real_logs_guard.GUARD.report_since(mark)
+    if problem:
+        pytest.fail(problem, pytrace=False)
+
+
+def pytest_sessionfinish(session, exitstatus):
+    """A refused write that no test was failed for — made while collecting, or by
+    a thread that outlived its test — still fails the run."""
+    if real_logs_guard.GUARD.strays() and session.exitstatus in (
+        pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED,
+    ):
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+def pytest_terminal_summary(terminalreporter):
+    strays = real_logs_guard.GUARD.strays()
+    if strays:
+        terminalreporter.section("writes to the bot's real logs/", sep="!", red=True)
+        terminalreporter.write_line(real_logs_guard.format_violations(strays, name_tests=True))
