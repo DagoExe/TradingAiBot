@@ -1,0 +1,51 @@
+# Trend-core profile — one moving-average rule instead of the regime pipeline.
+#
+#   python main.py --config config/settings_trend_core.yaml --dry-run
+#   python tools/trend_core_backtest.py --config config/settings_trend_core.yaml
+#
+# Hold SSO (2× daily SPY) while SPY closes above its 200-day average by more
+# than 2 %, hold cash once it closes below it by more than 2 %; in between,
+# keep what is held.  Decided once per session on completed bars, like the
+# rest of the daily pipeline.  See core/trend_core.py and
+# docs/reports/trend_core.md for why.
+#
+# Expect large swings: 2006-2026 with the real SSO this rule made 13.6 %/yr
+# with a worst drawdown of −41.9 % (buy & hold SPY 10.8 %, −55 %).  That is
+# above the 30 % drawdown budget set in November 2026 — the user chose the
+# leveraged version knowing it (14/12/2026).
+#
+# Everything not listed here comes from settings_small.yaml / settings.yaml.
+
+extends: settings_small.yaml
+
+broker:
+  # SPY first: it carries the signal (and stays the HMM's primary symbol,
+  # which this mode loads but never consults).  SSO is what is held.
+  symbols:
+    - SPY
+    - SSO
+
+strategy:
+  mode: trend_core
+  trend_core:
+    signal_symbol: SPY
+    sma_days: 200
+    band: 0.02
+    holdings:
+      SSO: 1.0
+    # Kept in cash so a limit buy priced 0.1 % over the mid is never refused
+    # for want of buying power.
+    cash_buffer: 0.02
+
+risk:
+  # The circuit breaker sees every fill.  At the default thresholds (−3 % in a
+  # day, −10 % from the peak) a 2× fund would trip it on an ordinary bad day
+  # and liquidate the book with a lock file — the opposite of what the rule
+  # is for.  The moving average is the exit here; the daily and weekly levels
+  # are switched off and the peak level is kept as an emergency brake beyond
+  # the rule's worst historical drawdown (−42 %).
+  daily_dd_reduce:  0.99
+  daily_dd_halt:    0.99
+  weekly_dd_reduce: 0.99
+  weekly_dd_halt:   0.99
+  max_dd_from_peak: 0.50

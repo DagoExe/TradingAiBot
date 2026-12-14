@@ -476,6 +476,31 @@ class LiveTrader:
         # Feeds the RiskManager 30% sector-exposure cap.
         self._sector_map: Dict[str, str] = self._broker_cfg.get("sectors", {}) or {}
 
+        # strategy.mode: "regime" (the HMM pipeline, default) or "trend_core"
+        # (one moving-average rule, core/trend_core.py).  In trend_core the
+        # HMM, the RiskManager sizing and the protective stops are bypassed:
+        # see _trend_core_step().
+        self._mode = str(self._strategy_cfg.get("mode", "regime")).lower()
+        self._trend_cfg = None
+        # (session, TrendDecision) of the last session the rule decided for
+        self._trend_decision: Optional[tuple] = None
+        if self._mode == "trend_core":
+            from core.trend_core import TrendCoreConfig
+            self._trend_cfg = TrendCoreConfig.from_config(config)
+            needed  = [self._trend_cfg.signal_symbol, *self._trend_cfg.holdings]
+            missing = [s for s in needed if s not in self.symbols]
+            if missing:
+                raise ValueError(
+                    f"strategy.mode trend_core needs {missing} in broker.symbols "
+                    "(the poller only fetches bars for those)"
+                )
+            if self._broker_cfg.get("timeframe", "1Day") != "1Day":
+                raise ValueError("strategy.mode trend_core runs on daily bars only (timeframe: 1Day)")
+        elif self._mode != "regime":
+            raise ValueError(
+                f"strategy.mode must be 'regime' or 'trend_core', got {self._mode!r}"
+            )
+
         # ── Core components (set during startup) ──────────────────────────────
         self.alpaca_client   = None
         self.market_data     = None
@@ -1092,7 +1117,9 @@ class LiveTrader:
         base_path = _latest_model_path()
         loaded    = False
 
-        if base_path and _model_is_fresh(base_path):
+        # trend_core never reads the regime, and never reaches the weekly
+        # retrain: any saved model will do, rather than a refit at every start.
+        if base_path and (_model_is_fresh(base_path) or getattr(self, "_trend_cfg", None) is not None):
             try:
                 self.hmm_fit_result = self.hmm_engine.load_model(str(base_path))
                 self._last_train_date = utcfromtimestamp(
@@ -1925,6 +1952,17 @@ class LiveTrader:
         if new_bar:
             self.position_tracker.increment_holding_bars(sym)
 
+        # strategy.mode trend_core: the moving-average rule replaces steps
+        # 2-9 entirely — no HMM, no risk sizing, no stops, no circuit-breaker
+        # pass from here (its thresholds live in the profile).
+        if getattr(self, "_trend_cfg", None) is not None:
+            self._trend_core_step(ts_key)
+            self._bar_count += 1
+            if self._bar_count % 5 == 0:
+                self._refresh_dashboard()
+                self._save_snapshot_now()
+            return
+
         # Not enough bars yet for features
         if buf_len < _FEATURE_MIN_BARS:
             if buf_len % 50 == 0:
@@ -2386,50 +2424,173 @@ class LiveTrader:
                     current_positions = positions,
                     portfolio_nav     = nav,
                 )
-                if records:
-                    # The daily budget is spent by FILLS, counted in
-                    # _on_trade_event — not by submissions.  Counting these
-                    # charged the bot for orders that never traded: on
-                    # 2026-09-11, 11 of 38 limit orders expired unfilled, the
-                    # 20/day cap was reached at 18:43, and the last 1h15m of
-                    # the session was blocked — including any re-entry after
-                    # GOOGL stopped out.  A limit nobody hit is not a trade.
-                    for rec in records:
-                        logger.info(
-                            "ORDER%s  %s %s  qty=%.4f  type=%s  trade_id=%.8s…",
-                            " (DRY-RUN)" if self.dry_run else "",
-                            rec.side, rec.symbol, rec.quantity,
-                            rec.order_type, rec.trade_id,
-                        )
-                        self._record_event(
-                            "order",
-                            f"{rec.side} {rec.symbol} qty={rec.quantity:.4f} "
-                            f"({rec.order_type}{' · DRY-RUN' if self.dry_run else ''})",
-                        )
-                        # Telegram: order submitted to Alpaca
-                        self.telegram.notify_order_executed(
-                            symbol     = rec.symbol,
-                            side       = str(rec.side),
-                            quantity   = float(rec.quantity),
-                            order_type = str(rec.order_type),
-                            trade_id   = str(rec.trade_id),
-                            price      = float(
-                                current_prices.get(rec.symbol, 0.0) or 0.0
-                            ),
-                            dry_run    = self.dry_run,
-                        )
-                        # Dry-run has no broker fills — mirror the position
-                        # lifecycle from the simulated book so the alerts match
-                        if self.dry_run:
-                            self._emit_dry_run_trade_event(
-                                rec, float(current_prices.get(rec.symbol, 0.0) or 0.0)
-                            )
-                        # Tag position with regime at entry
-                        self.position_tracker.set_regime_at_entry(
-                            rec.symbol, self._last_regime_name
-                        )
+                # The daily budget is spent by FILLS, counted in
+                # _on_trade_event — not by submissions.  Counting these
+                # charged the bot for orders that never traded: on
+                # 2026-09-11, 11 of 38 limit orders expired unfilled, the
+                # 20/day cap was reached at 18:43, and the last 1h15m of
+                # the session was blocked — including any re-entry after
+                # GOOGL stopped out.  A limit nobody hit is not a trade.
+                self._report_orders(records, current_prices)
             except Exception as exc:
                 logger.error("Order execution error for %s: %s", sig.symbol, exc)
+
+    def _report_orders(self, records, current_prices: Dict[str, float]) -> None:
+        """Log, record, notify (and in dry-run simulate) submitted orders."""
+        for rec in records or []:
+            price = float(current_prices.get(rec.symbol, 0.0) or 0.0)
+            logger.info(
+                "ORDER%s  %s %s  qty=%.4f  type=%s  trade_id=%.8s…",
+                " (DRY-RUN)" if self.dry_run else "",
+                rec.side, rec.symbol, rec.quantity,
+                rec.order_type, rec.trade_id,
+            )
+            self._record_event(
+                "order",
+                f"{rec.side} {rec.symbol} qty={rec.quantity:.4f} "
+                f"({rec.order_type}{' · DRY-RUN' if self.dry_run else ''})",
+            )
+            # Telegram: order submitted to Alpaca
+            self.telegram.notify_order_executed(
+                symbol     = rec.symbol,
+                side       = str(rec.side),
+                quantity   = float(rec.quantity),
+                order_type = str(rec.order_type),
+                trade_id   = str(rec.trade_id),
+                price      = price,
+                dry_run    = self.dry_run,
+            )
+            # Dry-run has no broker fills — mirror the position
+            # lifecycle from the simulated book so the alerts match
+            if self.dry_run:
+                self._emit_dry_run_trade_event(rec, price)
+            # Tag position with regime at entry
+            self.position_tracker.set_regime_at_entry(
+                rec.symbol, self._last_regime_name
+            )
+
+    # ── strategy.mode: trend_core ─────────────────────────────────────────────
+
+    def _trend_core_step(self, session: pd.Timestamp) -> None:
+        """
+        One poll of the trend rule (core/trend_core.py): decide once per
+        session on the signal symbol's COMPLETED bars, then hand the targets
+        to the executor on every poll so an order the market turned away (a
+        limit not hit in its 30 s) goes again five minutes later.  Once the
+        book sits on target the executor's rebalance threshold makes every
+        later pass a no-op.
+
+        Same guards as the regime path's _daily_signals: regular hours only,
+        and only once today's first bar is in — before it the poller still
+        returns yesterday's bar.  The manual halt lock still holds: it blocks
+        buys, never sells.  /pause stops it like it stops the regime path.
+        """
+        from core.trend_core import decide, target_weights
+
+        if not _is_market_hours() or session != _ny_today():
+            return
+        if self._signals_paused:
+            return
+        cfg = self._trend_cfg
+
+        if self._trend_decision is None or self._trend_decision[0] != session:
+            completed = self._completed_bars_df(cfg.signal_symbol, session)
+            closes    = completed["close"] if not completed.empty else pd.Series(dtype=float)
+            decision  = decide(closes, cfg)
+            if decision is None:
+                logger.warning(
+                    "Trend core: %d completed %s bars, %d needed — no decision this poll",
+                    len(closes), cfg.signal_symbol, cfg.min_bars,
+                )
+                return
+            previous = self._trend_decision[1] if self._trend_decision else None
+            self._trend_decision = (session, decision)
+            logger.info(
+                "Trend core %s: %s %s close %.2f vs SMA%d %.2f (in above %.2f, "
+                "out below %.2f; bar %s)",
+                session.date(), decision.label, cfg.signal_symbol, decision.close,
+                cfg.sma_days, decision.sma, decision.upper, decision.lower,
+                decision.asof.date(),
+            )
+            old_label = previous.label if previous else self._last_regime_name
+            if decision.label != old_label:
+                self.telegram.notify_regime_change(
+                    symbol      = cfg.signal_symbol,
+                    old_regime  = old_label,
+                    new_regime  = decision.label,
+                    probability = 1.0,
+                    confirmed   = True,
+                )
+                self._record_event(
+                    "regime",
+                    f"{old_label} → {decision.label} ({cfg.signal_symbol} "
+                    f"{decision.close:.2f} vs SMA{cfg.sma_days} {decision.sma:.2f})",
+                )
+            self._last_regime_name = decision.label
+        decision = self._trend_decision[1]
+
+        positions = self.position_tracker.get_notionals()
+        held      = [s for s, v in positions.items() if abs(v) > 0]
+        targets   = target_weights(decision, cfg, held)
+        nav       = self.position_tracker.get_metrics().total_nav
+        if nav <= 0:
+            return
+
+        try:
+            prices = self.market_data.get_latest_prices(list(targets))
+        except Exception:
+            prices = {}
+        for sym in targets:
+            if not prices.get(sym):
+                buf = self._bar_buffers.get(sym)
+                if buf:
+                    prices[sym] = float(buf[-1].get("close", 0.0) or 0.0)
+
+        halted = self.circuit_breaker is not None and self.circuit_breaker.is_lock_file_present()
+        max_trades = int(self._risk_cfg.get("max_daily_trades", 20))
+
+        from core.regime_strategies import Direction, Signal
+        for sym, weight in targets.items():
+            current = float(positions.get(sym, 0.0) or 0.0)
+            if weight * nav > current and halted:
+                continue                      # halt lock: no buys, sells still go
+            if weight * nav > current and self._daily_trades >= max_trades:
+                continue                      # trade budget spent: no new buys today
+            price = float(prices.get(sym, 0.0) or 0.0)
+            if price <= 0:
+                continue
+            sig = Signal(
+                symbol             = sym,
+                direction          = Direction.LONG if weight > 0 else Direction.FLAT,
+                confidence         = 1.0,
+                entry_price        = price,
+                stop_loss          = None,
+                take_profit        = None,
+                position_size_pct  = weight,
+                leverage           = 1.0,
+                regime_id          = int(decision.invested),
+                regime_name        = decision.label,
+                regime_probability = 1.0,
+                timestamp          = session,
+                reasoning          = (
+                    f"trend_core: {cfg.signal_symbol} {decision.close:.2f} vs "
+                    f"SMA{cfg.sma_days} {decision.sma:.2f} → {decision.label}"
+                ),
+                strategy_name      = "TrendCore",
+            )
+            try:
+                records = self.order_executor.execute_signal(
+                    signal            = sig,
+                    current_prices    = prices,
+                    current_positions = positions,
+                    portfolio_nav     = nav,
+                )
+            except Exception as exc:
+                logger.error("Trend core: order execution error for %s: %s", sym, exc)
+                continue
+            if records:
+                self._last_targets[sym] = weight * nav
+                self._report_orders(records, prices)
 
     def _update_trailing_stops(
         self,
@@ -3669,8 +3830,23 @@ def _print_risk_events(events: "pd.DataFrame") -> None:
         print(f"  Breaker halts    : {len(breaker)}  {by_level}")
 
 
+def _refuse_trend_core(config: dict, what: str) -> bool:
+    """The walk-forward back-tester and the stress suite simulate the HMM pipeline."""
+    mode = str((config.get("strategy") or {}).get("mode", "regime")).lower()
+    if mode != "trend_core":
+        return False
+    logger.error(
+        "%s simulates the regime pipeline, not strategy.mode trend_core — its numbers "
+        "would belong to another strategy.  Use: python tools/trend_core_backtest.py "
+        "--config <this profile>", what,
+    )
+    return True
+
+
 def run_backtest(config: dict, args: argparse.Namespace) -> None:
     """Walk-forward backtester with optional benchmark comparison."""
+    if _refuse_trend_core(config, "--backtest"):
+        return
     from backtest.backtester  import Backtester
     from backtest.performance import PerformanceAnalyzer
 
@@ -3724,6 +3900,8 @@ def run_backtest(config: dict, args: argparse.Namespace) -> None:
 
 def run_stress(config: dict, args: argparse.Namespace) -> None:
     """Comprehensive stress-test suite."""
+    if _refuse_trend_core(config, "--stress-test"):
+        return
     from backtest.stress_test import StressTester
 
     symbols  = config["broker"]["symbols"]
